@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+
+{% block title %}Pergamon · Home{% endblock %}
+
+{% block content %}
+<section class="hero">
+  <h1>Your offline library</h1>
+  <form class="hero-search" action="/search" method="get" role="search">
+    <input type="search" name="q" placeholder="Search every mounted pack" aria-label="Search every mounted pack">
+    <button type="submit" class="btn btn-primary">Search</button>
+  </form>
+  <p class="mounted-summary">{{ total_documents }} documents across {{ pack_count }} mounted packs</p>
+</section>
+
+{% if !emergency_links.is_empty() %}
+<nav class="emergency-strip" aria-label="Emergency quick access">
+  <span class="emergency-strip-label">Quick access</span>
+  {% for link in emergency_links %}
+  <a class="emergency-link" href="{{ link.href }}">{{ link.label }}</a>
+  {% endfor %}
+</nav>
+{% endif %}
+
+<h2 class="section-title">Civilization Pillars</h2>
+<ul class="pillar-grid">
+  {% for p in pillars %}
+  <li class="pillar-card">
+    <div class="pillar-card-header">
+      <h3 class="pillar-title"><a href="/topic/{{ p.slug }}">{{ p.title }}</a></h3>
+      <span class="badge" title="Documents in this pillar">{{ p.doc_count }}</span>
+    </div>
+    <p class="pillar-desc">{{ p.description }}</p>
+  </li>
+  {% endfor %}
+</ul>
+{% endblock %}

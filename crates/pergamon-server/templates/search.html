@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+
+{% block title %}Search · Pergamon{% endblock %}
+
+{% block content %}
+<div class="search-header">
+  <h1>Search results</h1>
+  <p class="muted">{{ hits.len() }} result{% if hits.len() != 1 %}s{% endif %}{% if !query.is_empty() %} for &ldquo;{{ query }}&rdquo;{% endif %}</p>
+</div>
+
+<div class="search-layout">
+  <aside class="facets">
+    <h2>Filter results</h2>
+    <form action="/search" method="get">
+      <input type="hidden" name="q" value="{{ query }}">
+      <input type="hidden" name="taxon" value="{{ selected_taxon }}">
+      <input type="hidden" name="doc_type" value="{{ selected_type }}">
+
+      <fieldset>
+        <legend>Pack</legend>
+        <label for="facet-pack">Mounted pack</label>
+        <select id="facet-pack" name="pack">
+          <option value="">All packs</option>
+          {% for p in packs %}
+          <option value="{{ p.pack_id }}"{% if p.pack_id == selected_pack %} selected{% endif %}>{{ p.title }}</option>
+          {% endfor %}
+        </select>
+      </fieldset>
+
+      <button type="submit" class="btn btn-primary">Apply filters</button>
+    </form>
+    <p class="muted"><a href="/search?q={{ query|urlencode }}">Clear pack filter</a></p>
+  </aside>
+
+  <section class="results">
+    {% if hits.is_empty() %}
+    <p class="empty-state">No documents match this search. Try different words or clear the filters.</p>
+    {% endif %}
+
+    {% for hit in hits %}
+    <article class="result-card">
+      <div class="result-card-meta">
+        <span class="badge">{{ hit.pack_title }}</span>
+        <span class="badge badge-doctype">{{ hit.doc_type }}</span>
+        {% if !hit.author.is_empty() %}
+        <span>{{ hit.author }}</span>
+        {% endif %}
+      </div>
+      <h2><a href="/read/{{ hit.pack_id }}/{{ hit.slug }}">{{ hit.title }}</a></h2>
+      <p class="summary">{{ hit.summary }}</p>
+    </article>
+    {% endfor %}
+  </section>
+</div>
+{% endblock %}

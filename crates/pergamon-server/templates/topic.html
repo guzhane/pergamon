@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+
+{% block title %}{{ title }} · Pergamon{% endblock %}
+
+{% block content %}
+<nav class="muted" aria-label="Breadcrumb">
+  <a href="/">Home</a> / Topic
+</nav>
+
+<h1>{{ title }}</h1>
+{% if !description.is_empty() %}
+<p class="muted">{{ description }}</p>
+{% endif %}
+
+{% if !subtopics.is_empty() %}
+<h2 class="section-title">Subtopics</h2>
+<p>
+  {% for s in subtopics %}
+  <a class="badge" href="/topic/{{ s.slug }}">{{ s.title }}</a>
+  {% endfor %}
+</p>
+{% endif %}
+
+<h2 class="section-title">Documents</h2>
+{% if docs.is_empty() %}
+<p class="empty-state">No documents in this topic yet.</p>
+{% endif %}
+
+<section class="results">
+  {% for d in docs %}
+  <article class="result-card">
+    <div class="result-card-meta">
+      <span class="badge">{{ d.pack_title }}</span>
+      <span class="badge badge-doctype">{{ d.doc_type }}</span>
+      {% if !d.author.is_empty() %}
+      <span>{{ d.author }}</span>
+      {% endif %}
+    </div>
+    <h3><a href="/read/{{ d.pack_id }}/{{ d.slug }}">{{ d.title }}</a></h3>
+    <p class="summary">{{ d.summary }}</p>
+  </article>
+  {% endfor %}
+</section>
+
+{% if has_prev || has_next %}
+<nav class="pagination" aria-label="Pagination">
+  {% if has_prev %}
+  <a class="btn" href="?page={{ prev_page }}" rel="prev">&larr; Previous</a>
+  {% endif %}
+  <span class="btn muted">Page {{ page }}</span>
+  {% if has_next %}
+  <a class="btn" href="?page={{ next_page }}" rel="next">Next &rarr;</a>
+  {% endif %}
+</nav>
+{% endif %}
+{% endblock %}

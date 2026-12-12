@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+
+{% block title %}Admin · Pergamon{% endblock %}
+
+{% block content %}
+<h1>Admin</h1>
+
+<section class="stat-grid" aria-label="Library statistics">
+  <div class="stat-card">
+    <div class="stat-label">Mounted Packs</div>
+    <div class="stat-value">{{ pack_count }}</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-label">Total Documents</div>
+    <div class="stat-value">{{ total_documents }}</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-label">Hardware Profile</div>
+    <div class="stat-value">{{ profile }}</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-label">Process RSS</div>
+    <div class="stat-value">{{ rss_mb }} MB</div>
+  </div>
+</section>
+
+<p class="muted">Packs directory: <code>{{ packs_dir }}</code></p>
+
+<div class="admin-actions">
+  <form action="/admin/rescan" method="post">
+    <button type="submit" class="btn btn-primary">Rescan packs</button>
+  </form>
+</div>
+
+<h2 class="section-title">Mounted Packs</h2>
+<div class="data-table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th scope="col">Pack</th>
+        <th scope="col">Title</th>
+        <th scope="col" class="num">Documents</th>
+        <th scope="col">Size</th>
+        <th scope="col">Media tier</th>
+        <th scope="col">License</th>
+        <th scope="col">Root hash</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for p in packs %}
+      <tr>
+        <td><code>{{ p.pack_id }}</code></td>
+        <td>{{ p.title }}</td>
+        <td class="num">{{ p.document_count }}</td>
+        <td>{{ p.size_human }}</td>
+        <td>{{ p.media_tier }}</td>
+        <td>{{ p.license }}</td>
+        <td><code>{{ p.root_hash_short }}</code></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

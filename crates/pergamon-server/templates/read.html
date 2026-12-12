@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+
+{% block title %}{{ title }} · Pergamon{% endblock %}
+
+{% block content %}
+<nav class="muted" aria-label="Breadcrumb">
+  <a href="/">Home</a> / {{ pack_title }} / {{ title }}
+</nav>
+
+<div class="reader-layout">
+  <div class="reader-main">
+    <h1 class="reader-title">{{ title }}</h1>
+    <p class="reader-byline">
+      {% if !author.is_empty() %}{{ author }} &middot; {% endif %}
+      <span class="badge">{{ pack_title }}</span>
+      <span class="badge badge-doctype">{{ doc_type }}</span>
+    </p>
+
+    {% if !taxa.is_empty() %}
+    <p>
+      {% for t in taxa %}
+      <a class="badge" href="/topic/{{ t }}">{{ t }}</a>
+      {% endfor %}
+    </p>
+    {% endif %}
+
+    <div class="reader-actions">
+      <a class="btn btn-primary" href="/export/{{ pack_id }}/{{ slug }}">Download Field Sheet</a>
+      <span class="btn muted">Print: use your browser&rsquo;s print command (Ctrl+P / &#8984;P)</span>
+    </div>
+
+    {% if !toc.is_empty() || !chapters.is_empty() %}
+    <details class="toc-box">
+      <summary>Contents</summary>
+      {% if !toc.is_empty() %}
+      <ol>
+        {% for item in toc %}
+        <li data-level="{{ item.level }}"><a href="#{{ item.id }}">{{ item.title }}</a></li>
+        {% endfor %}
+      </ol>
+      {% endif %}
+      {% if !chapters.is_empty() %}
+      <p class="muted">Chapters</p>
+      <ol>
+        {% for c in chapters %}
+        <li><a href="/read/{{ pack_id }}/{{ c.slug }}">{{ c.title }}</a></li>
+        {% endfor %}
+      </ol>
+      {% endif %}
+    </details>
+    {% endif %}
+
+    <article class="prose">{{ body_html|safe }}</article>
+
+    {% if prev_chapter.is_some() || next_chapter.is_some() %}
+    <nav class="chapter-nav" aria-label="Chapter navigation">
+      {% if let Some(prev) = prev_chapter %}
+      <a href="/read/{{ pack_id }}/{{ prev.slug }}" rel="prev">&larr; {{ prev.title }}</a>
+      {% endif %}
+      {% if let Some(next) = next_chapter %}
+      <a class="next" href="/read/{{ pack_id }}/{{ next.slug }}" rel="next">{{ next.title }} &rarr;</a>
+      {% endif %}
+    </nav>
+    {% endif %}
+  </div>
+
+  <aside class="related-sidebar">
+    <h2>Related Across Your Library</h2>
+    {% if related.is_empty() %}
+    <p class="muted">No related documents yet.</p>
+    {% endif %}
+    <ul>
+      {% for r in related %}
+      <li>
+        <a href="/read/{{ r.pack_id }}/{{ r.slug }}">{{ r.title }}</a>
+        <span class="pack-name">{{ r.pack_title }} &middot; {{ r.doc_type }}</span>
+      </li>
+      {% endfor %}
+    </ul>
+  </aside>
+</div>
+{% endblock %}
+
+{% block print_footer %}Pergamon Field Sheet · {{ pack_title }} ({{ pack_id }}) · License: {{ pack_license }} · Root: {{ pack_root_hash }}{% endblock %}
