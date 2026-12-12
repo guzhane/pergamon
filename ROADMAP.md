@@ -55,35 +55,35 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 
 ## Section 1 — `.perg` Archival Format & Extreme Compression Engine
 
-### `[ ]` PGM-101 — `.perg` v1 SQLite Schema & Manifest API
+### `[x]` PGM-101 — `.perg` v1 SQLite Schema & Manifest API
 - **Priority**: `P0` · **Size**: `M` · **Depends on**: `PGM-001`
 - **Scope**: Implement `.perg` SQLite v1 DDL (`pack_meta`, `zstd_dicts`, `solid_blocks`, `documents`, `blobs`, `asset_paths`, `document_taxonomy`, contentless `fts_documents`, `integrity_chunks`) with `application_id = 0x50455247` (`"PERG"`).
 - **Acceptance Criteria**:
   - Creating and opening a `.perg` file validates `application_id` and `format_version = "1"`.
   - Read-only opener enforces `SQLITE_OPEN_READONLY` and configurable `PRAGMA cache_size`.
 
-### `[ ]` PGM-102 — Topic-Sorted Solid-Block Zstd Writer & Dictionary Trainer
+### `[x]` PGM-102 — Topic-Sorted Solid-Block Zstd Writer & Dictionary Trainer
 - **Priority**: `P0` · **Size**: `L` · **Depends on**: `PGM-101`
 - **Scope**: Build streaming pack writer that trains a domain Zstd dictionary (`zstd::dict::from_samples`, ~112KB), sorts documents by `(taxon_slug, slug)`, packs them into 64KB–256KB solid Zstd frames (level 19–22), and records `(block_id, block_offset, block_length)` per document.
 - **Acceptance Criteria**:
   - Benchmarks demonstrate substantial compression gains over per-article gzip/zstd on a sample Wikipedia/Gutenberg corpus.
   - Every written document round-trips byte-for-byte identically.
 
-### `[ ]` PGM-103 — Low-RAM Solid-Block Reader & Bounded LRU Cache
+### `[x]` PGM-103 — Low-RAM Solid-Block Reader & Bounded LRU Cache
 - **Priority**: `P0` · **Size**: `M` · **Depends on**: `PGM-102`
 - **Scope**: Implement fast random-access document decompression from `solid_blocks` with a tiny, byte-bounded LRU cache of decompressed blocks (e.g., 4MB max on Pi 3).
 - **Acceptance Criteria**:
   - Single-article read + decompress completes in `< 5ms` on ARMv7/Pi 3 hardware.
   - Peak memory stays strictly within configured LRU byte cap under concurrent reads.
 
-### `[ ]` PGM-104 — Content-Addressed BLAKE3 Blob Store & `pergamon verify`
+### `[x]` PGM-104 — Content-Addressed BLAKE3 Blob Store & `pergamon verify`
 - **Priority**: `P0` · **Size**: `M` · **Depends on**: `PGM-101`
 - **Scope**: Implement deduplicated BLAKE3 blob storage (`blobs` + `asset_paths`), pack `root_hash` calculation, `integrity_chunks` population, and the `pergamon verify <path>` CLI command (verifying both `.perg` blocks and companion `.media/` files).
 - **Acceptance Criteria**:
   - Identical assets inserted twice are stored once.
   - Flipping a single byte in a `.perg` solid block or media file causes `pergamon verify` to fail with a clear diagnostic pointing to the corrupted chunk.
 
-### `[ ]` PGM-105 — HTML Semantic Distiller & Media-Tier Classifier
+### `[x]` PGM-105 — HTML Semantic Distiller & Media-Tier Classifier
 - **Priority**: `P0` · **Size**: `L` · **Depends on**: `PGM-104`
 - **Scope**: Build HTML sanitizer/distiller (strips navboxes, inline styles, tracking/chrome -> minimal semantic HTML) and media pipeline supporting `text`, `diagrams`, `standard`, and `full` tiers (SVG minification, 1-bit/4-bit lossless WebP/PNG for line art, capped AVIF/WebP for essential ID photos, alt-text fallback for dropped decorative photos).
 - **Acceptance Criteria**:

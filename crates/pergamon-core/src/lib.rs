@@ -1,6 +1,8 @@
 //! Core domain types, errors, and configuration for Pergamon.
 
 pub mod config;
+pub mod error;
+pub mod pack;
 
 #[cfg(test)]
 mod tests {

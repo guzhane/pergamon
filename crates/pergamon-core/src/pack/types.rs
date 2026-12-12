@@ -1,0 +1,369 @@
+//! Core `.perg` pack metadata, document, search, and verification types.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::str::FromStr;
+
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{PergamonError, Result};
+
+/// Media fidelity tier bundled inside a `.perg` pack.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MediaTier {
+    Text,
+    Diagrams,
+    Standard,
+    Full,
+}
+
+impl fmt::Display for MediaTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::Text => "text",
+            Self::Diagrams => "diagrams",
+            Self::Standard => "standard",
+            Self::Full => "full",
+        };
+        f.write_str(s)
+    }
+}
+
+impl FromStr for MediaTier {
+    type Err = PergamonError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "text" => Ok(Self::Text),
+            "diagrams" => Ok(Self::Diagrams),
+            "standard" => Ok(Self::Standard),
+            "full" => Ok(Self::Full),
+            _ => Err(PergamonError::InvalidPack(format!(
+                "unknown media_tier '{s}'"
+            ))),
+        }
+    }
+}
+
+/// Semantic kind of a canonical document stored in a `.perg` pack.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DocType {
+    Article,
+    Book,
+    Chapter,
+    Qa,
+    Manual,
+    Video,
+    Place,
+}
+
+impl fmt::Display for DocType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::Article => "article",
+            Self::Book => "book",
+            Self::Chapter => "chapter",
+            Self::Qa => "qa",
+            Self::Manual => "manual",
+            Self::Video => "video",
+            Self::Place => "place",
+        };
+        f.write_str(s)
+    }
+}
+
+impl FromStr for DocType {
+    type Err = PergamonError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "article" => Ok(Self::Article),
+            "book" => Ok(Self::Book),
+            "chapter" => Ok(Self::Chapter),
+            "qa" => Ok(Self::Qa),
+            "manual" => Ok(Self::Manual),
+            "video" => Ok(Self::Video),
+            "place" => Ok(Self::Place),
+            _ => Err(PergamonError::InvalidPack(format!(
+                "unknown doc_type '{s}'"
+            ))),
+        }
+    }
+}
+
+/// Representation format of a document's stored body.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentFormat {
+    Html,
+    Markdown,
+    PdfRef,
+    VideoRef,
+}
+
+impl fmt::Display for ContentFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::Html => "html",
+            Self::Markdown => "markdown",
+            Self::PdfRef => "pdf_ref",
+            Self::VideoRef => "video_ref",
+        };
+        f.write_str(s)
+    }
+}
+
+impl FromStr for ContentFormat {
+    type Err = PergamonError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "html" => Ok(Self::Html),
+            "markdown" => Ok(Self::Markdown),
+            "pdf_ref" => Ok(Self::PdfRef),
+            "video_ref" => Ok(Self::VideoRef),
+            _ => Err(PergamonError::InvalidPack(format!(
+                "unknown content_format '{s}'"
+            ))),
+        }
+    }
+}
+
+/// Storage encoding used for a media blob row.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BlobEncoding {
+    Zstd,
+    Raw,
+}
+
+impl fmt::Display for BlobEncoding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::Zstd => "zstd",
+            Self::Raw => "raw",
+        };
+        f.write_str(s)
+    }
+}
+
+impl FromStr for BlobEncoding {
+    type Err = PergamonError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "zstd" => Ok(Self::Zstd),
+            "raw" => Ok(Self::Raw),
+            _ => Err(PergamonError::InvalidPack(format!(
+                "unknown blob encoding '{s}'"
+            ))),
+        }
+    }
+}
+
+/// Pack-level metadata stored in the `pack_meta` key-value table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackMeta {
+    pub pack_id: String,
+    pub title: String,
+    pub description: String,
+    pub source_url: String,
+    pub license: String,
+    pub language: String,
+    pub media_tier: MediaTier,
+    pub created_at: String,
+    pub document_count: u64,
+    pub raw_bytes: u64,
+    pub compressed_bytes: u64,
+    pub root_hash: String,
+}
+
+/// Author-supplied metadata provided at pack build time before computed totals are known.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackMetaInput {
+    pub pack_id: String,
+    pub title: String,
+    pub description: String,
+    pub source_url: String,
+    pub license: String,
+    pub language: String,
+    pub media_tier: MediaTier,
+    pub created_at: String,
+}
+
+impl PackMetaInput {
+    /// Promotes build-time metadata into a complete [`PackMeta`] once totals and hashes are computed.
+    #[must_use]
+    pub fn into_meta(
+        self,
+        document_count: u64,
+        raw_bytes: u64,
+        compressed_bytes: u64,
+        root_hash: String,
+    ) -> PackMeta {
+        PackMeta {
+            pack_id: self.pack_id,
+            title: self.title,
+            description: self.description,
+            source_url: self.source_url,
+            license: self.license,
+            language: self.language,
+            media_tier: self.media_tier,
+            created_at: self.created_at,
+            document_count,
+            raw_bytes,
+            compressed_bytes,
+            root_hash,
+        }
+    }
+}
+
+impl PackMeta {
+    /// Reads all pack metadata fields from an open `.perg` SQLite connection.
+    pub fn read_from_conn(conn: &Connection) -> Result<Self> {
+        let mut stmt = conn.prepare("SELECT key, value FROM pack_meta")?;
+        let mut rows = stmt.query([])?;
+        let mut map = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let value: String = row.get(1)?;
+            map.insert(key, value);
+        }
+
+        let get_str = |key: &str| -> Result<String> {
+            map.get(key)
+                .cloned()
+                .ok_or_else(|| PergamonError::InvalidPack(format!("missing pack_meta key '{key}'")))
+        };
+        let get_u64 = |key: &str| -> Result<u64> {
+            let raw = get_str(key)?;
+            raw.parse::<u64>().map_err(|err| {
+                PergamonError::InvalidPack(format!("invalid integer for pack_meta '{key}': {err}"))
+            })
+        };
+
+        Ok(Self {
+            pack_id: get_str("pack_id")?,
+            title: get_str("title")?,
+            description: get_str("description")?,
+            source_url: get_str("source_url")?,
+            license: get_str("license")?,
+            language: get_str("language")?,
+            media_tier: MediaTier::from_str(&get_str("media_tier")?)?,
+            created_at: get_str("created_at")?,
+            document_count: get_u64("document_count")?,
+            raw_bytes: get_u64("raw_bytes")?,
+            compressed_bytes: get_u64("compressed_bytes")?,
+            root_hash: get_str("root_hash")?,
+        })
+    }
+
+    /// Writes all pack metadata fields into the `pack_meta` table on `conn`.
+    pub fn write_to_conn(&self, conn: &Connection) -> Result<()> {
+        let media_tier = self.media_tier.to_string();
+        let document_count = self.document_count.to_string();
+        let raw_bytes = self.raw_bytes.to_string();
+        let compressed_bytes = self.compressed_bytes.to_string();
+
+        let entries = [
+            ("pack_id", self.pack_id.as_str()),
+            ("title", self.title.as_str()),
+            ("description", self.description.as_str()),
+            ("source_url", self.source_url.as_str()),
+            ("license", self.license.as_str()),
+            ("language", self.language.as_str()),
+            ("media_tier", media_tier.as_str()),
+            ("created_at", self.created_at.as_str()),
+            ("document_count", document_count.as_str()),
+            ("raw_bytes", raw_bytes.as_str()),
+            ("compressed_bytes", compressed_bytes.as_str()),
+            ("root_hash", self.root_hash.as_str()),
+        ];
+
+        let mut stmt =
+            conn.prepare("INSERT OR REPLACE INTO pack_meta (key, value) VALUES (?1, ?2)")?;
+        for (key, value) in entries {
+            stmt.execute(params![key, value])?;
+        }
+        Ok(())
+    }
+}
+
+/// Document payload submitted to the pack writer during `.perg` construction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentInput {
+    pub slug: String,
+    pub parent_slug: Option<String>,
+    pub doc_type: DocType,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub author: Option<String>,
+    pub published_year: Option<i64>,
+    pub language: String,
+    pub summary: Option<String>,
+    pub content_format: ContentFormat,
+    pub body: Vec<u8>,
+    pub plain_text: String,
+    pub toc_json: Option<String>,
+    pub metadata_json: Option<String>,
+    pub word_count: u64,
+    pub taxonomy: Vec<String>,
+}
+
+/// Stored document row returned by the `.perg` pack reader.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentRecord {
+    pub doc_id: i64,
+    pub slug: String,
+    pub parent_doc_id: Option<i64>,
+    pub doc_type: DocType,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub author: Option<String>,
+    pub published_year: Option<i64>,
+    pub language: String,
+    pub summary: Option<String>,
+    pub content_format: ContentFormat,
+    pub block_id: Option<i64>,
+    pub block_offset: Option<u64>,
+    pub block_length: Option<u64>,
+    pub toc_json: Option<String>,
+    pub metadata_json: Option<String>,
+    pub word_count: u64,
+}
+
+/// Full-text search hit returned from `fts_documents`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub doc_id: i64,
+    pub slug: String,
+    pub title: String,
+    pub author: Option<String>,
+    pub doc_type: DocType,
+    pub summary: Option<String>,
+    pub score: f64,
+}
+
+/// Integrity verification summary produced by checking a `.perg` pack.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyReport {
+    pub path: PathBuf,
+    pub pack_id: String,
+    pub blocks_checked: usize,
+    pub blobs_checked: usize,
+    pub media_files_checked: usize,
+    pub root_hash: String,
+    pub errors: Vec<String>,
+}
+
+impl VerifyReport {
+    /// Returns `true` when no integrity or format errors were detected.
+    #[must_use]
+    pub fn is_ok(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
