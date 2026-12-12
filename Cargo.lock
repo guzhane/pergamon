@@ -728,6 +728,8 @@ dependencies = [
  "askama",
  "axum",
  "pergamon-core",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]

@@ -141,27 +141,7 @@ impl PackReader {
                  FROM documents
                  WHERE slug = ?1",
                 params![slug],
-                |r| {
-                    Ok(RawDocumentRow {
-                        doc_id: r.get(0)?,
-                        slug: r.get(1)?,
-                        parent_doc_id: r.get(2)?,
-                        doc_type: r.get(3)?,
-                        title: r.get(4)?,
-                        subtitle: r.get(5)?,
-                        author: r.get(6)?,
-                        published_year: r.get(7)?,
-                        language: r.get(8)?,
-                        summary: r.get(9)?,
-                        content_format: r.get(10)?,
-                        block_id: r.get(11)?,
-                        block_offset: r.get(12)?,
-                        block_length: r.get(13)?,
-                        toc_json: r.get(14)?,
-                        metadata_json: r.get(15)?,
-                        word_count: r.get(16)?,
-                    })
-                },
+                raw_document_from_row,
             )
             .optional()?;
 
@@ -283,6 +263,95 @@ impl PackReader {
         Ok(hits)
     }
 
+    /// Lists distinct documents matching exact `taxon_slug` or prefix `"{taxon_slug}/%"`,
+    /// ordered by `title ASC` with pagination.
+    pub fn list_documents_by_taxon(
+        &self,
+        taxon_slug: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<DocumentRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let prefix = format!("{taxon_slug}/%");
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
+
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT d.doc_id, d.slug, d.parent_doc_id, d.doc_type, d.title, d.subtitle,
+                             d.author, d.published_year, d.language, d.summary, d.content_format,
+                             d.block_id, d.block_offset, d.block_length, d.toc_json,
+                             d.metadata_json, d.word_count
+             FROM documents d
+             JOIN document_taxonomy dt ON dt.doc_id = d.doc_id
+             WHERE dt.taxon_slug = ?1 OR dt.taxon_slug LIKE ?2
+             ORDER BY d.title ASC
+             LIMIT ?3 OFFSET ?4",
+        )?;
+
+        let mut rows = stmt.query(params![taxon_slug, prefix, limit_i64, offset_i64])?;
+        let mut docs = Vec::new();
+        while let Some(row) = rows.next()? {
+            docs.push(raw_document_from_row(row)?.into_record()?);
+        }
+        Ok(docs)
+    }
+
+    /// Counts distinct documents matching exact `taxon_slug` or prefix `"{taxon_slug}/%"`.
+    pub fn count_documents_by_taxon(&self, taxon_slug: &str) -> Result<u64> {
+        let prefix = format!("{taxon_slug}/%");
+        let conn = self.lock_conn();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT dt.doc_id)
+             FROM document_taxonomy dt
+             WHERE dt.taxon_slug = ?1 OR dt.taxon_slug LIKE ?2",
+            params![taxon_slug, prefix],
+            |r| r.get(0),
+        )?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    /// Lists child documents of `parent_doc_id`, ordered by `doc_id ASC`.
+    pub fn list_child_documents(&self, parent_doc_id: i64) -> Result<Vec<DocumentRecord>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT doc_id, slug, parent_doc_id, doc_type, title, subtitle, author,
+                    published_year, language, summary, content_format,
+                    block_id, block_offset, block_length, toc_json, metadata_json, word_count
+             FROM documents
+             WHERE parent_doc_id = ?1
+             ORDER BY doc_id ASC",
+        )?;
+
+        let mut rows = stmt.query(params![parent_doc_id])?;
+        let mut docs = Vec::new();
+        while let Some(row) = rows.next()? {
+            docs.push(raw_document_from_row(row)?.into_record()?);
+        }
+        Ok(docs)
+    }
+
+    /// Lists all taxonomy slugs associated with `doc_id`, ordered by `taxon_slug ASC`.
+    pub fn list_document_taxa(&self, doc_id: i64) -> Result<Vec<String>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT taxon_slug
+             FROM document_taxonomy
+             WHERE doc_id = ?1
+             ORDER BY taxon_slug ASC",
+        )?;
+
+        let mut rows = stmt.query(params![doc_id])?;
+        let mut taxa = Vec::new();
+        while let Some(row) = rows.next()? {
+            taxa.push(row.get(0)?);
+        }
+        Ok(taxa)
+    }
+
     fn load_solid_block(&self, block_id: i64) -> Result<Arc<Vec<u8>>> {
         if let Some(cached) = self.lock_cache().get(block_id) {
             return Ok(cached);
@@ -347,6 +416,28 @@ struct RawDocumentRow {
     toc_json: Option<String>,
     metadata_json: Option<String>,
     word_count: i64,
+}
+
+fn raw_document_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawDocumentRow> {
+    Ok(RawDocumentRow {
+        doc_id: r.get(0)?,
+        slug: r.get(1)?,
+        parent_doc_id: r.get(2)?,
+        doc_type: r.get(3)?,
+        title: r.get(4)?,
+        subtitle: r.get(5)?,
+        author: r.get(6)?,
+        published_year: r.get(7)?,
+        language: r.get(8)?,
+        summary: r.get(9)?,
+        content_format: r.get(10)?,
+        block_id: r.get(11)?,
+        block_offset: r.get(12)?,
+        block_length: r.get(13)?,
+        toc_json: r.get(14)?,
+        metadata_json: r.get(15)?,
+        word_count: r.get(16)?,
+    })
 }
 
 impl RawDocumentRow {
@@ -724,5 +815,132 @@ mod tests {
         let report = verify_pack(&guard.path).expect("verify_pack");
         assert!(!report.is_ok(), "tampered pack must fail verification");
         assert!(report.errors.iter().any(|e| e.contains("solid_block:1")));
+    }
+
+    #[test]
+    fn taxonomy_and_child_document_helpers() {
+        let guard = TempFileGuard::new("taxonomy_children");
+        let meta_input = PackMetaInput {
+            pack_id: "tax-test-pack".to_owned(),
+            title: "Taxonomy Test Pack".to_owned(),
+            description: "Tests taxonomy and child document queries".to_owned(),
+            source_url: "https://example.org/tax-test".to_owned(),
+            license: "CC-BY-SA-4.0".to_owned(),
+            language: "en".to_owned(),
+            media_tier: MediaTier::Text,
+            created_at: "2026-12-13T00:00:00Z".to_owned(),
+        };
+        let config = SolidBlockConfig {
+            target_block_bytes: 2048,
+            compression_level: 3,
+            train_dict: false,
+            dict_max_bytes: 0,
+        };
+
+        let mut writer =
+            PackWriter::create(&guard.path, meta_input, config).expect("create writer");
+
+        let mut book = make_doc(
+            "field-med-book",
+            "Field Medicine Manual",
+            "Overview of field medicine.",
+            &["medicine", "medicine/first-aid"],
+            false,
+        );
+        book.doc_type = DocType::Book;
+        writer.add_document(book);
+
+        let mut ch1 = make_doc(
+            "field-med-ch1",
+            "Chapter 1: Bleeding Control",
+            "Apply direct pressure to wounds.",
+            &["medicine/first-aid", "trauma"],
+            false,
+        );
+        ch1.doc_type = DocType::Chapter;
+        ch1.parent_slug = Some("field-med-book".to_owned());
+        writer.add_document(ch1);
+
+        let mut ch2 = make_doc(
+            "field-med-ch2",
+            "Chapter 2: Splinting Fractures",
+            "Immobilize the joint above and below.",
+            &["medicine/orthopedics"],
+            false,
+        );
+        ch2.doc_type = DocType::Chapter;
+        ch2.parent_slug = Some("field-med-book".to_owned());
+        writer.add_document(ch2);
+
+        let other = make_doc(
+            "water-boiling",
+            "Boiling Water",
+            "Bring water to a rolling boil.",
+            &["water/purification"],
+            false,
+        );
+        writer.add_document(other);
+
+        writer.finish().expect("finish pack");
+
+        let reader = PackReader::open(&guard.path, 1024, 2).expect("open reader");
+
+        // Exact + prefix matching ("medicine" matches "medicine", "medicine/first-aid", "medicine/orthopedics")
+        // Book has both "medicine" and "medicine/first-aid", so DISTINCT must return 3 unique docs.
+        assert_eq!(
+            reader.count_documents_by_taxon("medicine").expect("count"),
+            3
+        );
+        assert_eq!(
+            reader
+                .count_documents_by_taxon("medicine/first-aid")
+                .expect("count sub"),
+            2
+        );
+        assert_eq!(
+            reader
+                .count_documents_by_taxon("nonexistent")
+                .expect("count empty"),
+            0
+        );
+
+        let med_docs = reader
+            .list_documents_by_taxon("medicine", 10, 0)
+            .expect("list medicine");
+        let titles: Vec<&str> = med_docs.iter().map(|d| d.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "Chapter 1: Bleeding Control",
+                "Chapter 2: Splinting Fractures",
+                "Field Medicine Manual",
+            ]
+        );
+
+        // Pagination check
+        let page2 = reader
+            .list_documents_by_taxon("medicine", 1, 1)
+            .expect("list page 2");
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].title, "Chapter 2: Splinting Fractures");
+
+        // Child documents ordered by doc_id ASC
+        let book_doc = reader
+            .get_document_by_slug("field-med-book")
+            .expect("get book");
+        let children = reader
+            .list_child_documents(book_doc.doc_id)
+            .expect("list children");
+        let child_slugs: Vec<&str> = children.iter().map(|d| d.slug.as_str()).collect();
+        assert_eq!(child_slugs, vec!["field-med-ch1", "field-med-ch2"]);
+
+        // Document taxa ordered by taxon_slug ASC
+        let ch1_doc = reader
+            .get_document_by_slug("field-med-ch1")
+            .expect("get ch1");
+        let ch1_taxa = reader
+            .list_document_taxa(ch1_doc.doc_id)
+            .expect("list ch1 taxa");
+        assert_eq!(ch1_taxa, vec!["medicine/first-aid", "trauma"]);
     }
 }

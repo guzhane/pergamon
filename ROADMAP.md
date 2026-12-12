@@ -152,7 +152,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 
 ## Section 3 — Core Web Server, Unified Search & Archival UI
 
-### `[ ]` PGM-301 — Pack Auto-Discovery, Hot-Mount Registry & Bounded Handle Pool
+### `[x]` PGM-301 — Pack Auto-Discovery, Hot-Mount Registry & Bounded Handle Pool
 - **Priority**: `P0` · **Size**: `M` · **Depends on**: `PGM-103`, `PGM-003`
 - **Scope**: Scan configured `/packs/` directory on startup (and via admin rescan), validate `.perg` headers, mount read-only SQLite handles behind an LRU pool with strict per-handle cache caps.
 - **Acceptance Criteria**:
