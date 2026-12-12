@@ -12,6 +12,13 @@ pub const THEME_COOKIE_NAME: &str = "pergamon_theme";
 /// Archival stylesheet, embedded at compile time and served at `/static/archival.css`.
 pub const ARCHIVAL_CSS: &str = include_str!("../static/archival.css");
 
+/// Pergamon Doric column brand mark, embedded at compile time and served at `/static/logo.svg`.
+pub const LOGO_SVG: &str = include_str!("../static/logo.svg");
+
+/// Self-hosted Manrope Bold (Latin subset, SIL OFL 1.1) for the header wordmark,
+/// served at `/static/fonts/manrope-700-latin.woff2`.
+pub const MANROPE_700_WOFF2: &[u8] = include_bytes!("../static/fonts/manrope-700-latin.woff2");
+
 /// One year, in seconds.
 const COOKIE_MAX_AGE_SECS: u64 = 31_536_000;
 
@@ -231,5 +238,19 @@ mod tests {
         assert!(ARCHIVAL_CSS.contains("body.theme-light"));
         assert!(ARCHIVAL_CSS.contains("body.theme-dark"));
         assert!(ARCHIVAL_CSS.contains("body.theme-eink"));
+    }
+
+    #[test]
+    fn logo_svg_is_self_contained_svg() {
+        assert!(LOGO_SVG.starts_with("<svg "));
+        assert!(LOGO_SVG.contains("viewBox=\"0 0 120 120\""));
+        assert!(!LOGO_SVG.contains("https://"));
+        assert!(!LOGO_SVG.contains("href=\"http"));
+        assert!(!LOGO_SVG.contains("url(http"));
+    }
+
+    #[test]
+    fn manrope_font_is_valid_woff2() {
+        assert!(MANROPE_700_WOFF2.starts_with(b"wOF2"));
     }
 }

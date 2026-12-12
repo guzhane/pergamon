@@ -1,13 +1,24 @@
 /*
  * Pergamon — Warm Archival UI
- * Zero external requests: no web fonts, no CDNs, no imports.
+ * Zero external requests: no CDNs, no imports; brand font is self-hosted locally.
  * Themes are selected by a class on <body>: theme-light (default), theme-dark, theme-eink.
  */
 
 /* ------------------------------------------------------------------
-   1. Font stacks (system fonts only)
+   1. Font stacks (self-hosted Manrope for brand wordmark + system fonts)
    ------------------------------------------------------------------ */
+/* Manrope Bold (Latin subset) — SIL Open Font License 1.1 */
+@font-face {
+  font-family: "Manrope";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("/static/fonts/manrope-700-latin.woff2") format("woff2");
+}
+
 :root {
+  --font-brand: "Manrope", system-ui, -apple-system, "Segoe UI", "Helvetica Neue",
+    Arial, "Liberation Sans", "DejaVu Sans", sans-serif;
   --font-serif: Georgia, "Liberation Serif", "DejaVu Serif", serif;
   --font-sans: system-ui, -apple-system, "Segoe UI", "Helvetica Neue", Arial,
     "Liberation Sans", "DejaVu Sans", sans-serif;
@@ -185,13 +196,28 @@ hr {
 }
 
 .brand {
-  font-family: var(--font-serif);
-  font-size: 1.4rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  font-family: var(--font-brand);
+  font-size: 1.45rem;
   font-weight: 700;
-  letter-spacing: 0.02em;
+  letter-spacing: -0.025em;
+  line-height: 1;
   color: var(--ink);
   text-decoration: none;
   margin-right: auto;
+}
+
+.brand:hover {
+  text-decoration: none;
+}
+
+.brand-mark {
+  width: 1.65rem;
+  height: 1.65rem;
+  flex-shrink: 0;
+  display: block;
 }
 
 .header-search {
