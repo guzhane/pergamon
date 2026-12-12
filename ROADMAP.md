@@ -173,7 +173,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
   - Emergency Quick-Access items are configurable in `pergamon.toml` and gracefully link to matching mounted docs/maps.
   - Taxonomy pages paginate cleanly and show content across all mounted packs.
 
-### `[ ]` PGM-304 — Warm Archival UI System & Themes (Light / Dark / E-Ink)
+### `[x]` PGM-304 — Warm Archival UI System & Themes (Light / Dark / E-Ink)
 - **Priority**: `P0` · **Size**: `M` · **Depends on**: `PGM-001`
 - **Scope**: Create `askama` base layout, self-hosted typography (serif/sans/mono embedded via `rust-embed`), and zero-CDN CSS implementing **Archival Light**, **Night Study Dark**, and **E-Ink High Contrast** themes (cookie-persisted, server-rendered toggle).
 - **Acceptance Criteria**:

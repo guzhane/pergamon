@@ -1,0 +1,235 @@
+//! Theme selection for the Pergamon web UI.
+//!
+//! Theme switching is zero-JavaScript: the header links point at
+//! `GET /theme?mode=<light|dark|eink>`, which responds with
+//! [`Theme::set_cookie_header_value`] and redirects back. Every later request
+//! carries the choice in the `pergamon_theme` cookie, parsed by
+//! [`Theme::from_cookie_header`].
+
+/// Cookie that stores the user's chosen theme.
+pub const THEME_COOKIE_NAME: &str = "pergamon_theme";
+
+/// Archival stylesheet, embedded at compile time and served at `/static/archival.css`.
+pub const ARCHIVAL_CSS: &str = include_str!("../static/archival.css");
+
+/// One year, in seconds.
+const COOKIE_MAX_AGE_SECS: u64 = 31_536_000;
+
+/// The three supported reading themes.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum Theme {
+    /// Archival Light: warm paper and ink. Default.
+    #[default]
+    Light,
+    /// Night Study Dark: warm charcoal and parchment ink.
+    Dark,
+    /// E-Ink High Contrast: pure black on white, no transitions, shadows or gradients.
+    Eink,
+}
+
+impl Theme {
+    /// CSS class placed on `<body>`; matches the selectors in `archival.css`.
+    pub fn css_class(&self) -> &'static str {
+        match self {
+            Theme::Light => "theme-light",
+            Theme::Dark => "theme-dark",
+            Theme::Eink => "theme-eink",
+        }
+    }
+
+    /// Short mode name used in URLs and cookie values.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Theme::Light => "light",
+            Theme::Dark => "dark",
+            Theme::Eink => "eink",
+        }
+    }
+
+    /// Parses a mode name (`light`, `dark`, `eink`). Case-insensitive, surrounding
+    /// whitespace ignored. Returns `None` for anything else.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "light" => Some(Theme::Light),
+            "dark" => Some(Theme::Dark),
+            "eink" => Some(Theme::Eink),
+            _ => None,
+        }
+    }
+
+    /// Reads the theme from a raw `Cookie` request header.
+    ///
+    /// Tolerates missing headers, other cookies, extra whitespace and quoted
+    /// values. If several `pergamon_theme` cookies are present, the first one
+    /// with a recognised value wins. Anything unrecognised falls back to
+    /// [`Theme::default`] (`Light`).
+    pub fn from_cookie_header(header: Option<&str>) -> Self {
+        header
+            .into_iter()
+            .flat_map(|h| h.split(';'))
+            .filter_map(|pair| pair.split_once('='))
+            .filter(|(name, _)| name.trim() == THEME_COOKIE_NAME)
+            .find_map(|(_, value)| Theme::parse(value.trim().trim_matches('"')))
+            .unwrap_or_default()
+    }
+
+    /// Value for a `Set-Cookie` header that persists this theme for one year.
+    pub fn set_cookie_header_value(&self) -> String {
+        format!(
+            "{THEME_COOKIE_NAME}={}; Path=/; Max-Age={COOKIE_MAX_AGE_SECS}; SameSite=Lax",
+            self.as_str()
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_cookie_header_defaults_to_light() {
+        assert_eq!(Theme::from_cookie_header(None), Theme::Light);
+    }
+
+    #[test]
+    fn empty_cookie_header_defaults_to_light() {
+        assert_eq!(Theme::from_cookie_header(Some("")), Theme::Light);
+    }
+
+    #[test]
+    fn unrelated_cookies_default_to_light() {
+        assert_eq!(
+            Theme::from_cookie_header(Some("session=abc; other=dark")),
+            Theme::Light
+        );
+    }
+
+    #[test]
+    fn reads_theme_among_multiple_cookies() {
+        let header = "session=abc; pergamon_theme=dark; lang=en";
+        assert_eq!(Theme::from_cookie_header(Some(header)), Theme::Dark);
+    }
+
+    #[test]
+    fn reads_eink_among_multiple_cookies() {
+        let header = "a=1;pergamon_theme=eink;b=2";
+        assert_eq!(Theme::from_cookie_header(Some(header)), Theme::Eink);
+    }
+
+    #[test]
+    fn tolerates_whitespace() {
+        assert_eq!(
+            Theme::from_cookie_header(Some("  pergamon_theme =  dark  ; x=1")),
+            Theme::Dark
+        );
+        assert_eq!(
+            Theme::from_cookie_header(Some("x=1;   pergamon_theme=eink   ")),
+            Theme::Eink
+        );
+    }
+
+    #[test]
+    fn tolerates_quoted_value() {
+        assert_eq!(
+            Theme::from_cookie_header(Some(r#"pergamon_theme="dark""#)),
+            Theme::Dark
+        );
+    }
+
+    #[test]
+    fn unknown_value_defaults_to_light() {
+        assert_eq!(
+            Theme::from_cookie_header(Some("pergamon_theme=neon")),
+            Theme::Light
+        );
+        assert_eq!(
+            Theme::from_cookie_header(Some("pergamon_theme=")),
+            Theme::Light
+        );
+    }
+
+    #[test]
+    fn similarly_named_cookie_is_ignored() {
+        assert_eq!(
+            Theme::from_cookie_header(Some("xpergamon_theme=dark; pergamon_theme_old=eink")),
+            Theme::Light
+        );
+    }
+
+    #[test]
+    fn first_recognised_theme_cookie_wins() {
+        assert_eq!(
+            Theme::from_cookie_header(Some("pergamon_theme=bogus; pergamon_theme=dark")),
+            Theme::Dark
+        );
+        assert_eq!(
+            Theme::from_cookie_header(Some("pergamon_theme=eink; pergamon_theme=dark")),
+            Theme::Eink
+        );
+    }
+
+    #[test]
+    fn parse_accepts_known_modes_only() {
+        assert_eq!(Theme::parse("light"), Some(Theme::Light));
+        assert_eq!(Theme::parse("DARK"), Some(Theme::Dark));
+        assert_eq!(Theme::parse(" eink "), Some(Theme::Eink));
+        assert_eq!(Theme::parse("sepia"), None);
+        assert_eq!(Theme::parse(""), None);
+    }
+
+    #[test]
+    fn default_is_light() {
+        assert_eq!(Theme::default(), Theme::Light);
+    }
+
+    #[test]
+    fn css_class_and_as_str_mapping() {
+        assert_eq!(Theme::Light.css_class(), "theme-light");
+        assert_eq!(Theme::Dark.css_class(), "theme-dark");
+        assert_eq!(Theme::Eink.css_class(), "theme-eink");
+        assert_eq!(Theme::Light.as_str(), "light");
+        assert_eq!(Theme::Dark.as_str(), "dark");
+        assert_eq!(Theme::Eink.as_str(), "eink");
+    }
+
+    #[test]
+    fn set_cookie_header_value_format() {
+        assert_eq!(
+            Theme::Dark.set_cookie_header_value(),
+            "pergamon_theme=dark; Path=/; Max-Age=31536000; SameSite=Lax"
+        );
+        assert_eq!(
+            Theme::Eink.set_cookie_header_value(),
+            "pergamon_theme=eink; Path=/; Max-Age=31536000; SameSite=Lax"
+        );
+    }
+
+    #[test]
+    fn set_cookie_round_trips_through_parser() {
+        for theme in [Theme::Light, Theme::Dark, Theme::Eink] {
+            let set = theme.set_cookie_header_value();
+            // The Set-Cookie value's first segment is the cookie pair itself.
+            let pair = set.split(';').next().unwrap();
+            assert_eq!(Theme::from_cookie_header(Some(pair)), theme);
+        }
+    }
+
+    #[test]
+    fn archival_css_has_no_external_urls() {
+        assert!(
+            !ARCHIVAL_CSS.contains("http://"),
+            "external http:// URL in CSS"
+        );
+        assert!(
+            !ARCHIVAL_CSS.contains("https://"),
+            "external https:// URL in CSS"
+        );
+    }
+
+    #[test]
+    fn archival_css_defines_all_theme_scopes() {
+        assert!(ARCHIVAL_CSS.contains("body.theme-light"));
+        assert!(ARCHIVAL_CSS.contains("body.theme-dark"));
+        assert!(ARCHIVAL_CSS.contains("body.theme-eink"));
+    }
+}
