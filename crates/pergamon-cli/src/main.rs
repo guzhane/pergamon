@@ -2,10 +2,17 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
+use pergamon_build::builder::{BuildOptions, BuildStats};
+use pergamon_build::folder::build_folder_pack;
+use pergamon_build::gutenberg::build_gutenberg_pack;
+use pergamon_build::wikipedia::build_wikipedia_pack;
 use pergamon_core::config::{Config, HardwareProfile};
+use pergamon_core::pack::types::{MediaTier, PackMetaInput};
 use pergamon_core::pack::verify::verify_pack;
+use pergamon_core::pack::writer::SolidBlockConfig;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
@@ -34,7 +41,75 @@ enum Commands {
         path: PathBuf,
     },
     /// Build a .perg pack from source content (Section 2).
-    Build,
+    Build {
+        #[command(subcommand)]
+        source: BuildSource,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum BuildSource {
+    /// Build a pack from a directory of Markdown, HTML, text, PDF, and media files.
+    Folder(BuildCommonArgs),
+    /// Build a pack from Project Gutenberg / Standard Ebooks EPUB or HTML files.
+    Gutenberg(BuildCommonArgs),
+    /// Build a pack from a Wikimedia XML dump.
+    Wikipedia(BuildCommonArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+struct BuildCommonArgs {
+    /// Input directory or dump file path.
+    #[arg(long, value_name = "PATH")]
+    input: PathBuf,
+
+    /// Output .perg pack file path.
+    #[arg(long, value_name = "PATH")]
+    output: PathBuf,
+
+    /// Unique pack identifier.
+    #[arg(long, value_name = "ID")]
+    pack_id: String,
+
+    /// Human-readable pack title.
+    #[arg(long, value_name = "TITLE")]
+    title: String,
+
+    /// Short pack description.
+    #[arg(long, default_value = "", value_name = "TEXT")]
+    description: String,
+
+    /// Upstream source URL.
+    #[arg(long, default_value = "", value_name = "URL")]
+    source_url: String,
+
+    /// Content license identifier.
+    #[arg(long, default_value = "CC-BY-SA-4.0", value_name = "LICENSE")]
+    license: String,
+
+    /// Primary ISO 639-1 language code.
+    #[arg(long, default_value = "en", value_name = "LANG")]
+    language: String,
+
+    /// Media fidelity tier (text, diagrams, standard, full).
+    #[arg(long, default_value_t = MediaTier::Diagrams, value_name = "TIER")]
+    media_tier: MediaTier,
+
+    /// Zstd compression level.
+    #[arg(long, default_value_t = 19, value_name = "LEVEL")]
+    level: i32,
+
+    /// Disable Zstd dictionary training.
+    #[arg(long)]
+    no_dict: bool,
+
+    /// Default taxonomy tag(s) applied to documents (repeatable).
+    #[arg(long, value_name = "SLUG")]
+    taxonomy: Vec<String>,
+
+    /// Maximum number of documents to pack.
+    #[arg(long, value_name = "N")]
+    max_documents: Option<usize>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -211,6 +286,91 @@ fn verify_one(path: &Path) -> bool {
     }
 }
 
+fn utc_now_iso8601() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+fn build_pack(source: BuildSource) -> Result<(), Box<dyn std::error::Error>> {
+    enum SourceKind {
+        Folder,
+        Gutenberg,
+        Wikipedia,
+    }
+
+    let (kind, args) = match source {
+        BuildSource::Folder(args) => (SourceKind::Folder, args),
+        BuildSource::Gutenberg(args) => (SourceKind::Gutenberg, args),
+        BuildSource::Wikipedia(args) => (SourceKind::Wikipedia, args),
+    };
+
+    let meta = PackMetaInput {
+        pack_id: args.pack_id,
+        title: args.title,
+        description: args.description,
+        source_url: args.source_url,
+        license: args.license,
+        language: args.language,
+        media_tier: args.media_tier,
+        created_at: utc_now_iso8601(),
+    };
+    let options = BuildOptions {
+        solid_block: SolidBlockConfig {
+            compression_level: args.level,
+            train_dict: !args.no_dict,
+            ..SolidBlockConfig::default()
+        },
+        media_tier: args.media_tier,
+        default_taxonomy: args.taxonomy,
+        max_documents: args.max_documents,
+    };
+
+    let stats: BuildStats = match kind {
+        SourceKind::Folder => build_folder_pack(&args.input, &args.output, meta, options)?,
+        SourceKind::Gutenberg => build_gutenberg_pack(&args.input, &args.output, meta, options)?,
+        SourceKind::Wikipedia => build_wikipedia_pack(&args.input, &args.output, meta, options)?,
+    };
+
+    let root: String = stats.meta.root_hash.chars().take(16).collect();
+    println!(
+        "Built {} (pack_id={}, docs={}, blobs={} stored / {} dropped, skipped={})",
+        args.output.display(),
+        stats.meta.pack_id,
+        stats.meta.document_count,
+        stats.blobs_stored,
+        stats.blobs_dropped,
+        stats.skipped_files,
+    );
+    println!(
+        "Size: {} B -> {} B ({:.2}x, root={root}...)",
+        stats.meta.raw_bytes,
+        stats.meta.compressed_bytes,
+        stats.compression_ratio(),
+    );
+
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Commands::Serve(args) => {
@@ -245,11 +405,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
         },
         Commands::Verify { path } => verify_path(&path)?,
-        Commands::Build => {
-            println!(
-                "pergamon build: pack builder is not implemented yet (scheduled for Section 2)."
-            );
-        }
+        Commands::Build { source } => build_pack(source)?,
     }
 
     Ok(())
@@ -324,13 +480,166 @@ mod tests {
     }
 
     #[test]
-    fn parses_verify_and_build_stubs() {
+    fn parses_verify() {
         let verify =
             Cli::try_parse_from(["pergamon", "verify", "medical.perg"]).expect("parse verify");
         assert!(matches!(verify.command, Commands::Verify { .. }));
+    }
 
-        let build = Cli::try_parse_from(["pergamon", "build"]).expect("parse build");
-        assert!(matches!(build.command, Commands::Build));
+    #[test]
+    fn parses_build_folder_with_defaults_and_flags() {
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "build",
+            "folder",
+            "--input",
+            "/tmp/src",
+            "--output",
+            "/tmp/out.perg",
+            "--pack-id",
+            "field-guide",
+            "--title",
+            "Field Guide",
+        ])
+        .expect("parse build folder with defaults");
+
+        match cli.command {
+            Commands::Build {
+                source: BuildSource::Folder(args),
+            } => {
+                assert_eq!(args.input, PathBuf::from("/tmp/src"));
+                assert_eq!(args.output, PathBuf::from("/tmp/out.perg"));
+                assert_eq!(args.pack_id, "field-guide");
+                assert_eq!(args.title, "Field Guide");
+                assert_eq!(args.description, "");
+                assert_eq!(args.source_url, "");
+                assert_eq!(args.license, "CC-BY-SA-4.0");
+                assert_eq!(args.language, "en");
+                assert_eq!(args.media_tier, MediaTier::Diagrams);
+                assert_eq!(args.level, 19);
+                assert!(!args.no_dict);
+                assert!(args.taxonomy.is_empty());
+                assert_eq!(args.max_documents, None);
+            }
+            other => panic!("expected Build::Folder, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "build",
+            "folder",
+            "--input",
+            "/tmp/src",
+            "--output",
+            "/tmp/out.perg",
+            "--pack-id",
+            "field-guide",
+            "--title",
+            "Field Guide",
+            "--description",
+            "Offline notes",
+            "--source-url",
+            "https://example.org",
+            "--license",
+            "CC0-1.0",
+            "--language",
+            "fr",
+            "--media-tier",
+            "full",
+            "--level",
+            "9",
+            "--no-dict",
+            "--taxonomy",
+            "medical",
+            "--taxonomy",
+            "water",
+            "--max-documents",
+            "42",
+        ])
+        .expect("parse build folder with all flags");
+
+        match cli.command {
+            Commands::Build {
+                source: BuildSource::Folder(args),
+            } => {
+                assert_eq!(args.description, "Offline notes");
+                assert_eq!(args.source_url, "https://example.org");
+                assert_eq!(args.license, "CC0-1.0");
+                assert_eq!(args.language, "fr");
+                assert_eq!(args.media_tier, MediaTier::Full);
+                assert_eq!(args.level, 9);
+                assert!(args.no_dict);
+                assert_eq!(args.taxonomy, vec!["medical", "water"]);
+                assert_eq!(args.max_documents, Some(42));
+            }
+            other => panic!("expected Build::Folder, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_build_gutenberg() {
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "build",
+            "gutenberg",
+            "--input",
+            "/tmp/books",
+            "--output",
+            "/tmp/books.perg",
+            "--pack-id",
+            "classics",
+            "--title",
+            "Public Domain Classics",
+            "--media-tier",
+            "text",
+        ])
+        .expect("parse build gutenberg");
+
+        match cli.command {
+            Commands::Build {
+                source: BuildSource::Gutenberg(args),
+            } => {
+                assert_eq!(args.input, PathBuf::from("/tmp/books"));
+                assert_eq!(args.output, PathBuf::from("/tmp/books.perg"));
+                assert_eq!(args.pack_id, "classics");
+                assert_eq!(args.title, "Public Domain Classics");
+                assert_eq!(args.media_tier, MediaTier::Text);
+            }
+            other => panic!("expected Build::Gutenberg, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_build_wikipedia() {
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "build",
+            "wikipedia",
+            "--input",
+            "/tmp/wiki.xml",
+            "--output",
+            "/tmp/wiki.perg",
+            "--pack-id",
+            "enwiki-mini",
+            "--title",
+            "Wikipedia Mini",
+            "--max-documents",
+            "100",
+        ])
+        .expect("parse build wikipedia");
+
+        match cli.command {
+            Commands::Build {
+                source: BuildSource::Wikipedia(args),
+            } => {
+                assert_eq!(args.input, PathBuf::from("/tmp/wiki.xml"));
+                assert_eq!(args.output, PathBuf::from("/tmp/wiki.perg"));
+                assert_eq!(args.pack_id, "enwiki-mini");
+                assert_eq!(args.title, "Wikipedia Mini");
+                assert_eq!(args.max_documents, Some(100));
+            }
+            other => panic!("expected Build::Wikipedia, got {other:?}"),
+        }
     }
 
     #[test]
@@ -441,6 +750,76 @@ mod tests {
 
             let err = verify_path(&scratch.0).expect_err("empty directory should fail");
             assert!(err.to_string().contains("no .perg files found"));
+        }
+
+        #[test]
+        fn build_folder_then_verify_and_read_end_to_end() {
+            use pergamon_core::pack::reader::PackReader;
+
+            let scratch = Scratch::new("build_folder_e2e");
+            let input_dir = scratch.0.join("src");
+            fs::create_dir_all(&input_dir).expect("create input dir");
+            fs::write(
+                input_dir.join("water-purification.md"),
+                "# Water Purification\n\nBoiling water for one minute kills pathogens.\n\n![Filter](diagram.svg)\n",
+            )
+            .expect("write markdown");
+            fs::write(
+                input_dir.join("diagram.svg"),
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><circle cx="5" cy="5" r="4"/></svg>"#,
+            )
+            .expect("write svg");
+
+            let output_path = scratch.0.join("guide.perg");
+
+            let build_cli = Cli::try_parse_from([
+                "pergamon",
+                "build",
+                "folder",
+                "--input",
+                input_dir.to_str().expect("utf8 input"),
+                "--output",
+                output_path.to_str().expect("utf8 output"),
+                "--pack-id",
+                "e2e-guide",
+                "--title",
+                "E2E Survival Guide",
+                "--taxonomy",
+                "water",
+                "--no-dict",
+            ])
+            .expect("parse build cli");
+            run(build_cli).expect("run build folder");
+
+            let verify_cli = Cli::try_parse_from([
+                "pergamon",
+                "verify",
+                output_path.to_str().expect("utf8 output"),
+            ])
+            .expect("parse verify cli");
+            run(verify_cli).expect("run verify");
+
+            let reader = PackReader::open(&output_path, 1024, 4).expect("open built pack");
+            assert_eq!(reader.meta().pack_id, "e2e-guide");
+            assert_eq!(reader.meta().document_count, 1);
+
+            let doc = reader
+                .get_document_by_slug("water-purification")
+                .expect("fetch document by slug");
+            assert_eq!(doc.title, "Water Purification");
+            let body = reader.read_document_body(&doc).expect("read document body");
+            let body_str = String::from_utf8(body).expect("utf8 body");
+            assert!(body_str.contains("Boiling water for one minute kills pathogens."));
+
+            let hits = reader.search_fts("pathogens", 5).expect("search fts");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].slug, "water-purification");
+
+            let (mime, svg_bytes) = reader
+                .get_asset_by_path("diagram.svg")
+                .expect("fetch stored svg asset");
+            assert_eq!(mime, "image/svg+xml");
+            assert!(!svg_bytes.is_empty());
         }
     }
 }

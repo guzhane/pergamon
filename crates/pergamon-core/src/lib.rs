@@ -3,6 +3,7 @@
 pub mod config;
 pub mod error;
 pub mod pack;
+pub mod taxonomy;
 
 #[cfg(test)]
 mod tests {

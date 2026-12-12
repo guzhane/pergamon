@@ -100,25 +100,25 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 
 ## Section 2 — Pack Builders & Civilization Corpus Ingestion
 
-### `[ ]` PGM-201 — Shared Builder SDK & Civilization Taxonomy Mapper
+### `[x]` PGM-201 — Shared Builder SDK & Civilization Taxonomy Mapper
 - **Priority**: `P0` · **Size**: `M` · **Depends on**: `PGM-102`, `PGM-105`
 - **Scope**: Define the canonical 10-Pillar Civilization Taxonomy tree in `pergamon-core` and a reusable builder pipeline (parallel parsing, progress reporting, taxonomy keyword/category mapping, FTS5 indexing, `VACUUM` + `ANALYZE` finalization).
 - **Acceptance Criteria**:
   - All builders share one consistent CLI progress UI, metadata schema, and taxonomy validation.
 
-### `[ ]` PGM-202 — `pergamon build folder` (Markdown, HTML & PDF Manuals)
+### `[x]` PGM-202 — `pergamon build folder` (Markdown, HTML & PDF Manuals)
 - **Priority**: `P0` · **Size**: `M` · **Depends on**: `PGM-201`
 - **Scope**: Generic directory packager for survival/medical/engineering collections (e.g., Hesperian guides, FEMA/USDA manuals, local docs). Supports Markdown, HTML, plain text, and PDF text extraction (plus optional OCR hook).
 - **Acceptance Criteria**:
   - Pointing `pergamon build folder` at a mixed directory of Markdown + PDFs produces a searchable, verified `.perg` pack with auto-generated TOC.
 
-### `[ ]` PGM-203 — `pergamon build gutenberg` (Project Gutenberg & Standard Ebooks)
+### `[x]` PGM-203 — `pergamon build gutenberg` (Project Gutenberg & Standard Ebooks)
 - **Priority**: `P0` · **Size**: `L` · **Depends on**: `PGM-201`
 - **Scope**: Ingest Project Gutenberg / Standard Ebooks EPUBs & HTML catalogs into normalized `book` + `chapter` documents, preserving author, year, cover art (compressed), TOC, and mapping subjects to Literature/History/Science taxonomy.
 - **Acceptance Criteria**:
   - Successfully packages a 100-book test set into a single `.perg` pack with working chapter navigation, cover thumbnails, and full-text search.
 
-### `[ ]` PGM-204 — `pergamon build wikipedia` (ZIM / XML Dump Ingestor)
+### `[x]` PGM-204 — `pergamon build wikipedia` (ZIM / XML Dump Ingestor)
 - **Priority**: `P0` · **Size**: `L` · **Depends on**: `PGM-201`, `PGM-105`
 - **Scope**: Ingest Wikipedia (and Wikimedia sister projects: Wiktionary, WikiMed, Wikibooks, Wikisource, Wikivoyage) from Kiwix ZIM or Wikimedia XML dumps into distilled `.perg` packs with configurable media tier (`text` / `diagrams` / `standard`).
 - **Acceptance Criteria**:
