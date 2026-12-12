@@ -23,28 +23,28 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 
 ## Section 0 — Repository, Licensing & Toolchain Foundation
 
-### `[ ]` PGM-001 — Initialize Rust Workspace & Crate Layout
+### `[x]` PGM-001 — Initialize Rust Workspace & Crate Layout
 - **Priority**: `P0` · **Size**: `S` · **Depends on**: None
 - **Scope**: Create Cargo workspace with `crates/pergamon-core`, `crates/pergamon-build`, `crates/pergamon-server`, and `crates/pergamon-cli` (single unified `pergamon` binary).
 - **Acceptance Criteria**:
   - `cargo check --workspace` and `cargo test --workspace` pass cleanly.
   - Shared workspace dependencies pinned (`rusqlite` with `bundled` + `fts5`, `zstd`, `blake3`, `axum`, `tokio`, `askama`, `serde`, `toml`).
 
-### `[ ]` PGM-002 — AGPL-3.0 License, README & Contributor Docs
+### `[x]` PGM-002 — AGPL-3.0 License, README & Contributor Docs
 - **Priority**: `P0` · **Size**: `S` · **Depends on**: `PGM-001`
 - **Scope**: Add `LICENSE` (AGPL-3.0), `README.md` summarizing the vision/architecture/quick-start, and `CONTRIBUTING.md`.
 - **Acceptance Criteria**:
   - `LICENSE` contains full AGPL-3.0 text; `Cargo.toml` workspace metadata declares `license = "AGPL-3.0-only"`.
   - `README.md` links to `SPEC.md` and `ROADMAP.md`.
 
-### `[ ]` PGM-003 — Configuration System (`pergamon.toml` & CLI Flags)
+### `[x]` PGM-003 — Configuration System (`pergamon.toml` & CLI Flags)
 - **Priority**: `P0` · **Size**: `S` · **Depends on**: `PGM-001`
 - **Scope**: Implement typed config loader (`pergamon.toml` + env vars + CLI overrides) covering bind address/port, packs directory, data directory, RAM/worker limits, Emergency Quick-Access links, and optional Keeper endpoint.
 - **Acceptance Criteria**:
   - Sensible defaults work with zero config file (`pergamon serve --packs ./packs --data ./data`).
   - Hardware presets (`--profile pi-zero`, `pi3`, `pi4`, `pi5`, `desktop`) auto-tune Tokio workers and SQLite cache sizes.
 
-### `[ ]` PGM-004 — Cross-Compilation & CI Pipeline (ARMv7 / AArch64 / x86_64)
+### `[x]` PGM-004 — Cross-Compilation & CI Pipeline (ARMv7 / AArch64 / x86_64)
 - **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-001`
 - **Scope**: Set up GitHub Actions CI (lint, test, fmt) and static release builds via `cargo-zigbuild` / `cross` for `armv7-unknown-linux-musleabihf` (Pi 3), `aarch64-unknown-linux-musl` (Pi 3/4/5/Zero 2W), and `x86_64-unknown-linux-musl`.
 - **Acceptance Criteria**:

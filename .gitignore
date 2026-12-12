@@ -1,0 +1,9 @@
+/target
+*.perg
+*.perg-map
+*.gguf
+packs/
+data/
+models/
+.DS_Store
+*.swp

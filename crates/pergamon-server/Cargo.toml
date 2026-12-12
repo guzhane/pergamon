@@ -1,0 +1,13 @@
+[package]
+name = "pergamon-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pergamon-core.workspace = true
+axum.workspace = true
+tokio.workspace = true
+askama.workspace = true
+tracing.workspace = true

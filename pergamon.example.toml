@@ -1,0 +1,62 @@
+# Pergamon example configuration
+# Copy to `pergamon.toml` in your working directory or pass via `--config <path>`.
+# Environment overrides: PERGAMON_PROFILE, PERGAMON_BIND, PERGAMON_PORT,
+# PERGAMON_PACKS_DIR, PERGAMON_DATA_DIR, PERGAMON_MODELS_DIR,
+# PERGAMON_KEEPER_ENABLED, PERGAMON_KEEPER_ENDPOINT, PERGAMON_KEEPER_MODEL.
+
+# Hardware profile presets:
+#   "pi-zero" -> 1 thread,  1 MiB SQLite cache,  2 MiB block LRU,  6 open packs, tier0
+#   "pi3"     -> 2 threads, 2 MiB SQLite cache,  4 MiB block LRU, 10 open packs, tier0
+#   "pi4"     -> 4 threads, 8 MiB SQLite cache, 16 MiB block LRU, 24 open packs, tier2
+#   "pi5"     -> 4 threads, 16 MiB SQLite cache, 32 MiB block LRU, 32 open packs, tier3
+#   "desktop" -> 8 threads, 32 MiB SQLite cache, 64 MiB block LRU, 64 open packs, tier3
+profile = "pi3"
+
+[server]
+bind = "0.0.0.0"
+port = 8080
+# Optional override for profile worker thread count:
+# worker_threads = 2
+
+[storage]
+packs_dir = "./packs"
+data_dir = "./data"
+models_dir = "./models"
+# Optional overrides for profile cache and pack handle budgets:
+# sqlite_cache_kb = 2048
+# block_lru_mb = 4
+# max_open_packs = 10
+
+[keeper]
+enabled = false
+# Optional override for profile Keeper tier (tier0..tier4):
+# tier = "tier2"
+# endpoint = "http://127.0.0.1:11434"
+# model = "qwen2.5:1.5b"
+timeout_secs = 60
+
+# Quick-access survival strip rendered on the Pergamon home page.
+[[emergency_links]]
+label = "Water Purification"
+query_or_path = "water purification"
+icon = "droplet"
+
+[[emergency_links]]
+label = "Trauma / First Aid"
+query_or_path = "trauma first aid"
+icon = "heart-pulse"
+
+[[emergency_links]]
+label = "Fire & Shelter"
+query_or_path = "fire and shelter"
+icon = "flame"
+
+[[emergency_links]]
+label = "Radio Frequencies"
+query_or_path = "radio frequencies"
+icon = "radio"
+
+[[emergency_links]]
+label = "Local Map"
+query_or_path = "/maps"
+icon = "map"

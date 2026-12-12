@@ -1,0 +1,13 @@
+[package]
+name = "pergamon-build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pergamon-core.workspace = true
+zstd.workspace = true
+blake3.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

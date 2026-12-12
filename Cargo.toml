@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pergamon-core",
+    "crates/pergamon-build",
+    "crates/pergamon-server",
+    "crates/pergamon-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+rust-version = "1.85"
+
+[workspace.dependencies]
+rusqlite = { version = "0.35", features = ["bundled", "modern_sqlite"] }
+zstd = "0.13"
+blake3 = "1.8"
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "fs", "io-util"] }
+askama = "0.13"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+pergamon-core = { path = "crates/pergamon-core" }
+pergamon-build = { path = "crates/pergamon-build" }
+pergamon-server = { path = "crates/pergamon-server" }
