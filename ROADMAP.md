@@ -159,7 +159,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
   - Dropping a new `.perg` file into `/packs/` and triggering rescan makes it immediately searchable without restarting the server.
   - Mounting 15+ packs stays strictly within the Pi 3 RAM budget.
 
-### `[ ]` PGM-302 — Unified Federated FTS5 Search & Faceted Filtering
+### `[x]` PGM-302 — Unified Federated FTS5 Search & Faceted Filtering
 - **Priority**: `P0` · **Size**: `L` · **Depends on**: `PGM-301`
 - **Scope**: Implement bounded-concurrency query fan-out across all mounted `.perg` packs + `library.db`, BM25 cross-pack score normalization, snippet extraction, and filters by Collection, Taxonomy, Media Type, and Language.
 - **Acceptance Criteria**:
