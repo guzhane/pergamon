@@ -88,6 +88,13 @@
         </div>
       </div>
 
+      <div class="catalog-sample-banner" role="note" aria-label="Sample pre-release catalog notice">
+        <div class="catalog-sample-badge">Sample Pre-Release Catalog</div>
+        <p class="catalog-sample-copy">
+          The bundled catalog entries use <strong>pre-release sample URLs and placeholder BLAKE3 digests</strong> for offline preview and sizing. Before deploying to real mirrors, use <code>pergamon publish</code> to generate a signed <code>catalog.toml</code> and <code>.torrent</code> bundle; pre-signed <code>ark-manifest.toml</code> presets verify with <code>pergamon-get --public-key</code>.
+        </p>
+      </div>
+
       <nav class="stepper" id="wizard-stepper" aria-label="Ark configuration steps">
         <button type="button" class="step-tab is-active" data-step="1" aria-current="step">
           <span class="step-num">1</span>
@@ -149,7 +156,7 @@
             </div>
             <div class="field-group">
               <label for="input-dest" class="field-label">Drive Mount Path</label>
-              <input id="input-dest" class="field-input mono" type="text" value="/mnt/pergamon-drive">
+              <input id="input-dest" class="field-input mono" type="text" value="/mnt/pergamon">
               <span class="field-help">Used in <code>pergamon-get</code> and <code>cloud-init.yaml</code>.</span>
             </div>
             <div class="field-group">
@@ -289,7 +296,7 @@
           <div class="inline-form-grid" style="grid-template-columns: repeat(2, minmax(0, 1fr));">
             <div class="field-group">
               <label for="input-keeper-endpoint" class="field-label">Keeper Sidecar Endpoint</label>
-              <input id="input-keeper-endpoint" class="field-input mono" type="text" value="http://127.0.0.1:8081">
+              <input id="input-keeper-endpoint" class="field-input mono" type="text" value="http://127.0.0.1:11434">
               <span class="field-help">Local <code>llama-server</code> or OpenAI-compatible LAN sidecar URL.</span>
             </div>
             <div class="field-group">
@@ -325,7 +332,7 @@
         <div class="cli-box">
           <div style="min-width: 0; flex: 1;">
             <div class="cli-label">One-Line Resumable Downloader Command</div>
-            <code id="cli-command-text" class="cli-cmd">pergamon-get --manifest ark-manifest.toml --dest /mnt/pergamon-drive</code>
+            <code id="cli-command-text" class="cli-cmd">pergamon-get --manifest ark-manifest.toml --dest /mnt/pergamon --target-mount /mnt/pergamon</code>
           </div>
           <button type="button" id="btn-copy-cmd" class="btn btn-sm btn-primary">Copy Command</button>
         </div>

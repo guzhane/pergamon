@@ -491,6 +491,59 @@ main {
   flex-wrap: wrap;
 }
 
+.catalog-sample-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 13px 16px;
+  margin-bottom: 20px;
+  border: 1px solid var(--warn);
+  border-left: 4px solid var(--warn);
+  border-radius: var(--radius-md);
+  background: var(--warn-soft);
+  color: var(--ink);
+}
+
+.catalog-sample-badge {
+  flex-shrink: 0;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--warn);
+  background: var(--surface);
+  color: var(--warn);
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  line-height: 1.5;
+}
+
+.catalog-sample-copy {
+  flex: 1 1 320px;
+  font-size: 0.85rem;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}
+
+.catalog-sample-copy strong {
+  color: var(--ink);
+}
+
+.catalog-sample-copy code {
+  font-size: 0.8rem;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--ink);
+}
+
+body.theme-eink .catalog-sample-banner {
+  border-width: 2px;
+  border-left-width: 4px;
+}
+
 /* ==========================================================================
    SHARED BUTTONS & BADGES
    ========================================================================== */

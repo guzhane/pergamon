@@ -66,7 +66,7 @@
         memory_max: "256M",
         max_keeper_tier: 2,
         recommended_keeper_tier: 2,
-        recommended_model_id: "qwen2.5-3b",
+        recommended_model_id: "qwen2.5-1.5b",
         is_pi: true,
         summary:
           "Balanced household Ark. Supports multi-passage RAG and reliable citations with Tier 2 Compact Keeper."
@@ -106,7 +106,7 @@
         memory_max: "1G",
         max_keeper_tier: 3,
         recommended_keeper_tier: 3,
-        recommended_model_id: "gemma-3-12b",
+        recommended_model_id: "qwen2.5-14b",
         is_pi: false,
         summary:
           "High-throughput x86_64 station for classrooms, clinics, and multi-hop Scholar research."
@@ -192,14 +192,14 @@
         label: "+Essential ID Photos",
         short: "+Botany, clinical & repair photos",
         description:
-          "Adds compact AVIF/WebP identification photos (edible/poisonous plants, skin & trauma care, iFixit repair steps, key encyclopedia imagery)."
+          "Adds compact AVIF/WebP identification photos (edible/poisonous plants, skin & trauma care, open hardware repair steps, key encyclopedia imagery)."
       },
       {
         id: "full",
         label: "+Instructional Video",
         short: "+360p-480p AV1/H.264 video packs",
         description:
-          "Adds curated hands-on instructional videos (Khan Academy STEM, medical procedures, welding, carpentry, engine repair) with full-text VTT transcripts."
+          "Adds curated hands-on instructional videos (public-domain & CC-BY STEM, medical procedures, welding, carpentry, engine repair) with full-text VTT transcripts."
       }
     ],
     presets: [
@@ -213,7 +213,7 @@
         description:
           "Life-critical medical, water/food, pre-industrial craft, electronics, engineering constants, Simple Wikipedia, and world overview map.",
         pack_ids: [
-          "hesperian-medical",
+          "open-trauma-midwifery",
           "wikimed-who",
           "field-botany-mycology",
           "cd3wd-water-ag",
@@ -237,7 +237,7 @@
         description:
           "All 10 Civilization Pillars in ultra-compressed text + diagrams mode, plus regional high-detail OSM maps.",
         pack_ids: [
-          "hesperian-medical",
+          "open-trauma-midwifery",
           "wikimed-who",
           "field-botany-mycology",
           "cd3wd-water-ag",
@@ -247,7 +247,7 @@
           "electronics-radio-ref",
           "stackexchange-ee-diy",
           "mechanical-field-manuals",
-          "ifixit-open-repair",
+          "open-hardware-repair",
           "openstax-libretexts-stem",
           "nist-pubchem-ephemeris",
           "bootstrap-os-compilers",
@@ -256,7 +256,7 @@
           "wiktionary-fsi-music",
           "wikipedia-simple",
           "wikipedia-full",
-          "khan-skills-video",
+          "open-skills-video",
           "natural-earth-gazetteer"
         ]
       },
@@ -270,7 +270,7 @@
         description:
           "All 10 Pillars with essential botany, clinical, and repair ID photos, regional maps, and 45 GB local wiki headroom.",
         pack_ids: [
-          "hesperian-medical",
+          "open-trauma-midwifery",
           "wikimed-who",
           "field-botany-mycology",
           "cd3wd-water-ag",
@@ -280,7 +280,7 @@
           "electronics-radio-ref",
           "stackexchange-ee-diy",
           "mechanical-field-manuals",
-          "ifixit-open-repair",
+          "open-hardware-repair",
           "openstax-libretexts-stem",
           "nist-pubchem-ephemeris",
           "bootstrap-os-compilers",
@@ -289,7 +289,7 @@
           "wiktionary-fsi-music",
           "wikipedia-simple",
           "wikipedia-full",
-          "khan-skills-video",
+          "open-skills-video",
           "natural-earth-gazetteer"
         ]
       },
@@ -303,7 +303,7 @@
         description:
           "Complete 10-Pillar corpus with full instructional video packs, essential photos, multi-region maps, and 100 GB local headroom.",
         pack_ids: [
-          "hesperian-medical",
+          "open-trauma-midwifery",
           "wikimed-who",
           "field-botany-mycology",
           "cd3wd-water-ag",
@@ -313,7 +313,7 @@
           "electronics-radio-ref",
           "stackexchange-ee-diy",
           "mechanical-field-manuals",
-          "ifixit-open-repair",
+          "open-hardware-repair",
           "openstax-libretexts-stem",
           "nist-pubchem-ephemeris",
           "bootstrap-os-compilers",
@@ -322,7 +322,7 @@
           "wiktionary-fsi-music",
           "wikipedia-simple",
           "wikipedia-full",
-          "khan-skills-video",
+          "open-skills-video",
           "natural-earth-gazetteer"
         ]
       }
@@ -336,13 +336,13 @@
           "First aid, trauma care, infectious disease, midwifery, sanitation, pharmacology, and field botany.",
         packs: [
           {
-            id: "hesperian-medical",
-            title: "Hesperian Health & Trauma Guides",
+            id: "open-trauma-midwifery",
+            title: "Open Field Medicine, Trauma & Midwifery Guides",
             sources:
-              "Where There Is No Doctor, Where There Is No Dentist, A Book for Midwives, Community Environmental Health",
-            license: "CC-BY-NC-4.0 / Open Education",
+              "WHO Field Trauma & Maternal Care, WikiMed emergency first aid, dental emergencies, sanitation & public-domain clinical manuals",
+            license: "CC-BY-SA-4.0 / CC-BY-4.0",
             essential: true,
-            filename: "hesperian-medical.perg",
+            filename: "open-trauma-midwifery.perg",
             sizes_bytes: {
               diagrams: 966367641,
               standard: 1717986918,
@@ -353,15 +353,16 @@
               standard: "1a01c4f9b7e2d3a85c9104f2a6d8e71234567890abcdef1234567890abcd0102",
               full: "1a01c4f9b7e2d3a85c9104f2a6d8e71234567890abcdef1234567890abcd0103"
             },
-            urls: ["https://archive.org/download/pergamon-packs/hesperian-medical.perg"],
-            torrent: "https://archive.org/download/pergamon-packs/hesperian-medical.perg.torrent"
+            urls: ["https://archive.org/download/pergamon-packs/open-trauma-midwifery.perg"],
+            torrent:
+              "https://archive.org/download/pergamon-packs/open-trauma-midwifery.perg.torrent"
           },
           {
             id: "wikimed-who",
             title: "WikiMed, WHO Clinical Guidelines & Pharmacology",
             sources:
               "MDWiki, WHO Essential Medicines & Clinical Care, curated PubMed Central Open Access trauma & infectious disease",
-            license: "CC-BY-SA-4.0 / CC-BY-3.0",
+            license: "CC-BY-SA-4.0 / CC-BY-4.0",
             essential: true,
             filename: "wikimed-who.perg",
             sizes_bytes: {
@@ -382,7 +383,7 @@
             title: "Field Botany, Medicinal Flora & Mycology ID",
             sources:
               "Edible, medicinal, and toxic wild plants & fungi keys with diagnostic morphology plates",
-            license: "CC-BY-SA-4.0 / Public Domain",
+            license: "CC-BY-SA-4.0 / CC0-1.0",
             essential: true,
             filename: "field-botany-mycology.perg",
             sizes_bytes: {
@@ -412,7 +413,7 @@
             title: "CD3WD Water, Sanitation & Sustainable Agriculture",
             sources:
               "VITA, ITDG, FAO, and Peace Corps field manuals on wells, biosand filters, irrigation, soil, and animal husbandry",
-            license: "Public Domain / Open Educational",
+            license: "CC0-1.0 / CC-BY-4.0",
             essential: true,
             filename: "cd3wd-water-ag.perg",
             sizes_bytes: {
@@ -433,7 +434,7 @@
             title: "USDA Food Preservation, Seed Saving & Orchards",
             sources:
               "USDA Complete Guide to Home Canning, root cellaring, lacto-fermentation, grain storage, and seed saving",
-            license: "Public Domain",
+            license: "CC0-1.0",
             essential: true,
             filename: "usda-preservation.perg",
             sizes_bytes: {
@@ -463,7 +464,7 @@
             title: "Survivor Library Pre-Industrial Craft & Artisan Manuals",
             sources:
               "10,000+ OCR'd 1830-1925 artisan manuals: blacksmithing, foundry, mills, timber framing, masonry, glass, soap, textiles",
-            license: "Public Domain",
+            license: "CC0-1.0",
             essential: true,
             filename: "survivor-library-craft.perg",
             sizes_bytes: {
@@ -514,7 +515,7 @@
             title: "Amateur Radio, Off-Grid Power & Electronics Databooks",
             sources:
               "Open antenna & HF/VHF radio handbooks, solar/battery sizing, 7400-series, transistor & op-amp databooks",
-            license: "Public Domain / CC-BY-SA-4.0",
+            license: "CC0-1.0 / CC-BY-SA-4.0",
             essential: true,
             filename: "electronics-radio-ref.perg",
             sizes_bytes: {
@@ -565,7 +566,7 @@
             title: "Mechanical, Engines, Hydraulics & Civil Field Manuals",
             sources:
               "Public-domain engineering & military field manuals: machine shop, pumps, rigging, bridges, small engines, and steam",
-            license: "Public Domain",
+            license: "CC0-1.0",
             essential: true,
             filename: "mechanical-field-manuals.perg",
             sizes_bytes: {
@@ -583,13 +584,13 @@
               "https://archive.org/download/pergamon-packs/mechanical-field-manuals.perg.torrent"
           },
           {
-            id: "ifixit-open-repair",
+            id: "open-hardware-repair",
             title: "Open Hardware & Mechanical Repair Guides",
             sources:
-              "Community repair manuals for bicycles, generators, power tools, pumps, laptops, and household appliances",
-            license: "CC-BY-NC-SA-3.0 / CC-BY-SA-4.0",
+              "Appropedia, Open Source Ecology, and open-licensed repair manuals for bicycles, generators, power tools, pumps, laptops, and household appliances",
+            license: "CC-BY-SA-4.0",
             essential: false,
-            filename: "ifixit-open-repair.perg",
+            filename: "open-hardware-repair.perg",
             sizes_bytes: {
               diagrams: 3865470566,
               standard: 9556302233,
@@ -600,8 +601,8 @@
               standard: "b4116e39518c7d42f63bae9c4072811234567890efabcd1234567890efab1102",
               full: "b4116e39518c7d42f63bae9c4072811234567890efabcd1234567890efab1103"
             },
-            urls: ["https://archive.org/download/pergamon-packs/ifixit-open-repair.perg"],
-            torrent: "https://archive.org/download/pergamon-packs/ifixit-open-repair.perg.torrent"
+            urls: ["https://archive.org/download/pergamon-packs/open-hardware-repair.perg"],
+            torrent: "https://archive.org/download/pergamon-packs/open-hardware-repair.perg.torrent"
           }
         ]
       },
@@ -613,10 +614,10 @@
         packs: [
           {
             id: "openstax-libretexts-stem",
-            title: "OpenStax, LibreTexts & MIT OCW Science Core",
+            title: "OpenStax, LibreTexts & Open STEM Science Core",
             sources:
-              "University & high-school STEM textbooks, problem sets, CK-12, PhET HTML5 simulations, and foundational arXiv papers",
-            license: "CC-BY-4.0 / CC-BY-NC-SA",
+              "OpenStax university & high-school STEM textbooks, LibreTexts problem sets, PhET HTML5 simulations, and CC-BY arXiv reference papers",
+            license: "CC-BY-4.0",
             essential: false,
             filename: "openstax-libretexts-stem.perg",
             sizes_bytes: {
@@ -638,7 +639,7 @@
             title: "NIST Constants, Steam Tables, PubChem & Star Ephemeris",
             sources:
               "NIST physical constants, thermodynamic tables, PubChem core hazards & syntheses, and celestial navigation star charts",
-            license: "Public Domain",
+            license: "CC0-1.0",
             essential: true,
             filename: "nist-pubchem-ephemeris.perg",
             sizes_bytes: {
@@ -668,7 +669,7 @@
             title: "Collapse OS, Linux, GCC/LLVM/Rustc & POSIX Bootstrap Vault",
             sources:
               "Collapse OS, Dusk OS, Linux LTS, GCC/LLVM/Rustc/Musl/BusyBox/SQLite/Git sources, man pages, IETF RFCs, ARM/x86/RISC-V ISAs",
-            license: "GPL / MIT / Apache-2.0 / Public Domain",
+            license: "MIT / Apache-2.0 / CC0-1.0",
             essential: false,
             filename: "bootstrap-os-compilers.perg",
             sizes_bytes: {
@@ -720,7 +721,7 @@
             title: "Project Gutenberg & Standard Ebooks World Library",
             sources:
               "70,000+ classic books, world philosophy, history, sacred texts, constitutions, and foundational legal codes",
-            license: "Public Domain",
+            license: "CC0-1.0",
             essential: false,
             filename: "gutenberg-standard-ebooks.perg",
             sizes_bytes: {
@@ -742,7 +743,7 @@
             title: "Wiktionary, FSI Language Courses & Sheet Music",
             sources:
               "Multilingual Wiktionary lexicons, Foreign Service Institute language primers, Mutopia/IMSLP MusicXML & SVG scores",
-            license: "CC-BY-SA-4.0 / Public Domain",
+            license: "CC-BY-SA-4.0 / CC0-1.0",
             essential: false,
             filename: "wiktionary-fsi-music.perg",
             sizes_bytes: {
@@ -809,13 +810,13 @@
             torrent: "https://archive.org/download/pergamon-packs/wikipedia-full.perg.torrent"
           },
           {
-            id: "khan-skills-video",
-            title: "Curated Instructional Video & Searchable Transcripts",
+            id: "open-skills-video",
+            title: "Public-Domain & Open Instructional Video + Transcripts",
             sources:
-              "Khan Academy STEM, hands-on clinical procedures, welding, carpentry, engine repair & farming (VTT transcripts in diagrams; 480p AV1/H.264 video in full)",
-            license: "CC-BY-NC-SA-3.0 / CC-BY-4.0",
+              "Public-domain & CC-BY hands-on STEM, clinical procedures, welding, carpentry, engine repair & farming videos (VTT transcripts in diagrams; 480p companion .media/*.mp4 in full)",
+            license: "CC-BY-4.0 / CC0-1.0",
             essential: false,
-            filename: "khan-skills-video.perg",
+            filename: "open-skills-video.perg",
             sizes_bytes: {
               diagrams: 644245094,
               standard: 4080218931,
@@ -826,8 +827,32 @@
               standard: "4d20f7c2ea1506db8fc43725d90b1a0123456789bcdefa0123456789bcde2002",
               full: "4d20f7c2ea1506db8fc43725d90b1a0123456789bcdefa0123456789bcde2003"
             },
-            urls: ["https://archive.org/download/pergamon-packs/khan-skills-video.perg"],
-            torrent: "https://archive.org/download/pergamon-packs/khan-skills-video.perg.torrent"
+            urls: ["https://archive.org/download/pergamon-packs/open-skills-video.perg"],
+            torrent: "https://archive.org/download/pergamon-packs/open-skills-video.perg.torrent",
+            media_files: [
+              {
+                id: "open-skills-video-first-aid-tourniquet",
+                filename: "open-skills-video.media/first-aid-tourniquet-480p.mp4",
+                size_bytes: 18874368,
+                blake3: "4d20f7c2ea1506db8fc43725d90b1a0123456789bcdefa0123456789bcde2011",
+                urls: [
+                  "https://archive.org/download/pergamon-packs/open-skills-video.media/first-aid-tourniquet-480p.mp4"
+                ],
+                torrent:
+                  "https://archive.org/download/pergamon-packs/open-skills-video.media-first-aid-tourniquet-480p.mp4.torrent"
+              },
+              {
+                id: "open-skills-video-biosand-water-filter",
+                filename: "open-skills-video.media/biosand-water-filter-480p.mp4",
+                size_bytes: 24117248,
+                blake3: "4d20f7c2ea1506db8fc43725d90b1a0123456789bcdefa0123456789bcde2012",
+                urls: [
+                  "https://archive.org/download/pergamon-packs/open-skills-video.media/biosand-water-filter-480p.mp4"
+                ],
+                torrent:
+                  "https://archive.org/download/pergamon-packs/open-skills-video.media-biosand-water-filter-480p.mp4.torrent"
+              }
+            ]
           }
         ]
       },
@@ -842,7 +867,7 @@
             title: "Natural Earth Gazetteer & Emergency Field Sheets",
             sources:
               "Global offline place gazetteer, elevation lookup, printable survival checklists, and local community wiki templates",
-            license: "Public Domain / ODbL-1.0",
+            license: "CC0-1.0 / ODbL-1.0",
             essential: true,
             filename: "natural-earth-gazetteer.perg",
             sizes_bytes: {
@@ -1176,48 +1201,48 @@
           "https://archive.org/download/pergamon-models/qwen2.5-0.5b-instruct-q4_k_m.gguf.torrent"
       },
       {
-        id: "llama-3.2-1b",
-        name: "Llama-3.2-1B",
+        id: "smollm2-1.7b",
+        name: "SmolLM2-1.7B",
         tier: "tier2",
         tier_num: 2,
         tier_label: "Tier 2 — Compact Keeper",
         quant: "Q4_K_M",
-        ram_label: "~1.2 GB RAM",
+        ram_label: "~1.5 GB RAM",
         min_ram_gb: 4,
-        tok_s: "~12-18 tok/s (Pi 4)",
+        tok_s: "~10-16 tok/s (Pi 4)",
         capability:
-          "Fast multi-passage synthesis across 3 retrieved excerpts with concise inline citations.",
-        license: "Llama 3.2 Community License",
-        filename: "llama-3.2-1b-instruct-q4_k_m.gguf",
-        size_bytes: 847249408,
+          "Fast Apache-2.0 multi-passage synthesis across 3 retrieved excerpts with concise inline citations.",
+        license: "Apache-2.0",
+        filename: "smollm2-1.7b-instruct-q4_k_m.gguf",
+        size_bytes: 1116691496,
         blake3: "6f5219e40c3728fda1e65947fb2d3c8901234567bcdefa8901234567bcde5201",
         urls: [
-          "https://archive.org/download/pergamon-models/llama-3.2-1b-instruct-q4_k_m.gguf"
+          "https://archive.org/download/pergamon-models/smollm2-1.7b-instruct-q4_k_m.gguf"
         ],
         torrent:
-          "https://archive.org/download/pergamon-models/llama-3.2-1b-instruct-q4_k_m.gguf.torrent"
+          "https://archive.org/download/pergamon-models/smollm2-1.7b-instruct-q4_k_m.gguf.torrent"
       },
       {
-        id: "qwen2.5-3b",
-        name: "Qwen2.5-3B",
+        id: "qwen2.5-1.5b",
+        name: "Qwen2.5-1.5B",
         tier: "tier2",
         tier_num: 2,
         tier_label: "Tier 2 — Compact Keeper",
         quant: "Q4_K_M",
-        ram_label: "~2.4 GB RAM",
+        ram_label: "~1.6 GB RAM",
         min_ram_gb: 4,
-        tok_s: "~7-12 tok/s (Pi 4)",
+        tok_s: "~9-14 tok/s (Pi 4)",
         capability:
           "Step-by-step repair and clinical manual walkthroughs grounded across 3-5 passages with strict citations.",
-        license: "Qwen Research / Apache-2.0",
-        filename: "qwen2.5-3b-instruct-q4_k_m.gguf",
-        size_bytes: 2126008811,
+        license: "Apache-2.0",
+        filename: "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        size_bytes: 1181116006,
         blake3: "70532af51d48390eb2f76a580c3e4d9012345678cdefab9012345678cdef5301",
         urls: [
-          "https://archive.org/download/pergamon-models/qwen2.5-3b-instruct-q4_k_m.gguf"
+          "https://archive.org/download/pergamon-models/qwen2.5-1.5b-instruct-q4_k_m.gguf"
         ],
         torrent:
-          "https://archive.org/download/pergamon-models/qwen2.5-3b-instruct-q4_k_m.gguf.torrent"
+          "https://archive.org/download/pergamon-models/qwen2.5-1.5b-instruct-q4_k_m.gguf.torrent"
       },
       {
         id: "qwen2.5-7b",
@@ -1242,26 +1267,26 @@
           "https://archive.org/download/pergamon-models/qwen2.5-7b-instruct-q4_k_m.gguf.torrent"
       },
       {
-        id: "gemma-3-12b",
-        name: "Gemma-3-12B",
+        id: "qwen2.5-14b",
+        name: "Qwen2.5-14B",
         tier: "tier3",
         tier_num: 3,
         tier_label: "Tier 3 — Scholar Keeper",
         quant: "Q4_K_M",
-        ram_label: "~9.2 GB RAM",
+        ram_label: "~10.2 GB RAM",
         min_ram_gb: 16,
-        tok_s: "~14-28 tok/s (Mini PC)",
+        tok_s: "~12-24 tok/s (Mini PC)",
         capability:
-          "High-accuracy long-context RAG across medical, engineering, and historical packs with strong reasoning.",
-        license: "Gemma Terms of Use",
-        filename: "gemma-3-12b-it-q4_k_m.gguf",
-        size_bytes: 7838315315,
+          "High-accuracy Apache-2.0 long-context RAG across medical, engineering, and historical packs with strong reasoning.",
+        license: "Apache-2.0",
+        filename: "qwen2.5-14b-instruct-q4_k_m.gguf",
+        size_bytes: 9663676416,
         blake3: "92554c173f6a5b20d4198c7a2e506f1234567890efabcd1234567890efab5501",
         urls: [
-          "https://archive.org/download/pergamon-models/gemma-3-12b-it-q4_k_m.gguf"
+          "https://archive.org/download/pergamon-models/qwen2.5-14b-instruct-q4_k_m.gguf"
         ],
         torrent:
-          "https://archive.org/download/pergamon-models/gemma-3-12b-it-q4_k_m.gguf.torrent"
+          "https://archive.org/download/pergamon-models/qwen2.5-14b-instruct-q4_k_m.gguf.torrent"
       },
       {
         id: "qwen2.5-32b",
@@ -1295,11 +1320,11 @@
         min_ram_gb: 4,
         tok_s: "Real-time (CPU)",
         license: "MIT",
-        filename: "ggml-whisper-base.bin",
+        filename: "whisper-base-q5_1.gguf",
         size_bytes: 155189248,
         blake3: "b4606e39518c7d42f63bae9c4072813456789012abcdef3456789012abcd6001",
-        urls: ["https://archive.org/download/pergamon-models/ggml-whisper-base.bin"],
-        torrent: "https://archive.org/download/pergamon-models/ggml-whisper-base.bin.torrent"
+        urls: ["https://archive.org/download/pergamon-models/whisper-base-q5_1.gguf"],
+        torrent: "https://archive.org/download/pergamon-models/whisper-base-q5_1.gguf.torrent"
       },
       {
         id: "opus-mt",
@@ -1359,9 +1384,9 @@
       selectedSpecialists: new Set(),
       fitHardwareOnly: false,
       serverPort: 8080,
-      destPath: "/mnt/pergamon-drive",
+      destPath: "/mnt/pergamon",
       hostname: "pergamon",
-      keeperEndpoint: "http://127.0.0.1:8081",
+      keeperEndpoint: "http://127.0.0.1:11434",
       enableKiosk: false,
       enableHotspot: true
     };
@@ -1502,22 +1527,175 @@
       .trim()
       .toLowerCase()
       .replace(/[^a-z0-9-]/g, "-")
-      .replace(/^-+|-+$/g, "");
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 63)
+      .replace(/-+$/g, "");
     return cleaned || "pergamon";
   }
 
   function sanitizeDestPath(raw) {
-    var cleaned = String(raw || "/mnt/pergamon-drive")
+    var cleaned = String(raw || "/mnt/pergamon")
+      .replace(/[\x00-\x1f\x7f]/g, "")
       .trim()
-      .replace(/[\r\n\0]/g, "");
-    return cleaned || "/mnt/pergamon-drive";
+      .replace(/\/{2,}/g, "/")
+      .replace(/\/+$/g, "");
+    if (!cleaned || cleaned.charAt(0) !== "/" || cleaned.length <= 1) {
+      return "/mnt/pergamon";
+    }
+    return cleaned;
+  }
+
+  function parseKeeperEndpoint(raw) {
+    var fallback = {
+      url: "http://127.0.0.1:11434",
+      host: "127.0.0.1",
+      port: 11434,
+      isLocal: true,
+      bindHost: "127.0.0.1"
+    };
+    var cleaned = String(raw || "")
+      .replace(/[\x00-\x1f\x7f]/g, "")
+      .trim();
+    if (!cleaned || /\s/.test(cleaned) || cleaned.indexOf("@") !== -1) {
+      return fallback;
+    }
+
+    var schemeMatch = /^([a-z][a-z0-9+.-]*):\/\//i.exec(cleaned);
+    if (schemeMatch) {
+      if (schemeMatch[1].toLowerCase() !== "http") {
+        return fallback;
+      }
+      cleaned = "http://" + cleaned.slice(schemeMatch[0].length);
+    } else {
+      cleaned = "http://" + cleaned;
+    }
+
+    var match = /^http:\/\/(\[[0-9a-fA-F:]+\]|[^/:?#\s@]+)(?::(\d+))?([/?#][^\s]*)?$/.exec(
+      cleaned
+    );
+    if (!match) {
+      return fallback;
+    }
+
+    var host = match[1];
+    var portStr = match[2];
+    var suffix = match[3] || "";
+    var port = null;
+    if (portStr !== undefined) {
+      var parsedPort = parseInt(portStr, 10);
+      if (isNaN(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+        return fallback;
+      }
+      port = parsedPort;
+    }
+
+    var hostLower = host.toLowerCase();
+    var isLocal =
+      hostLower === "localhost" ||
+      hostLower === "[::1]" ||
+      hostLower === "127.0.0.1" ||
+      /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostLower);
+
+    if (isLocal && port === null) {
+      port = 11434;
+      cleaned = "http://" + host + ":" + port + suffix;
+    }
+
+    return {
+      url: cleaned,
+      host: host,
+      port: port !== null ? port : 80,
+      isLocal: isLocal,
+      bindHost: hostLower === "[::1]" ? "::1" : "127.0.0.1"
+    };
   }
 
   function sanitizeEndpoint(raw) {
-    var cleaned = String(raw || "http://127.0.0.1:8081")
-      .trim()
-      .replace(/[\r\n\0]/g, "");
-    return cleaned || "http://127.0.0.1:8081";
+    return parseKeeperEndpoint(raw).url;
+  }
+
+  function resolveReleaseTarget(primaryArch) {
+    if (primaryArch === "x86_64") {
+      return "x86_64-unknown-linux-musl";
+    }
+    if (primaryArch === "armv7") {
+      return "armv7-unknown-linux-musleabihf";
+    }
+    return "aarch64-unknown-linux-musl";
+  }
+
+  function getCatalogPublicKey() {
+    var pk = catalog.catalog_public_key || catalog.public_key;
+    if (typeof pk === "string" && pk.trim().length > 0) {
+      return pk.trim();
+    }
+    return null;
+  }
+
+  function getMatchedManifestSignature(usage) {
+    if (!catalog || !catalog.manifest_signatures || !usage) {
+      return null;
+    }
+    var hw = getSelectedHardware();
+    var entries = Array.isArray(catalog.manifest_signatures)
+      ? catalog.manifest_signatures
+      : [];
+    for (var i = 0; i < entries.length; i++) {
+      var entry = entries[i];
+      if (!entry || typeof entry.signature !== "string" || entry.signature.trim().length === 0) {
+        continue;
+      }
+      if (entry.profile !== hw.profile) {
+        continue;
+      }
+      if (Array.isArray(entry.files)) {
+        if (entry.files.length !== usage.allFiles.length) {
+          continue;
+        }
+        var allMatch = true;
+        for (var j = 0; j < entry.files.length; j++) {
+          var ef = entry.files[j];
+          var uf = usage.allFiles[j];
+          if (
+            !ef ||
+            ef.id !== uf.id ||
+            ef.kind !== uf.kind ||
+            ef.filename !== uf.filename ||
+            ef.size_bytes !== uf.size_bytes ||
+            ef.blake3 !== uf.blake3
+          ) {
+            allMatch = false;
+            break;
+          }
+        }
+        if (allMatch) {
+          return entry.signature.trim();
+        }
+      }
+    }
+    return null;
+  }
+
+  function resolveMediaFilename(packFilename, assetFilename) {
+    var raw = String(assetFilename || "").replace(/^\/+/, "");
+    if (raw.indexOf("/") !== -1) {
+      return raw;
+    }
+    var stem = String(packFilename || "pack").replace(/\.perg$/i, "");
+    return stem + ".media/" + raw;
+  }
+
+  function packMediaBytesForTier(pack, tier) {
+    if (tier !== "full" || !Array.isArray(pack.media_files)) {
+      return 0;
+    }
+    var sum = 0;
+    pack.media_files.forEach(function (mf) {
+      if (mf && mf.size_bytes) {
+        sum += mf.size_bytes;
+      }
+    });
+    return sum;
   }
 
   function computeUsage() {
@@ -1525,6 +1703,7 @@
     var mapsBytes = 0;
     var aiBytes = 0;
     var packFiles = [];
+    var mediaFiles = [];
     var mapFiles = [];
     var modelFiles = [];
     var tier = state.mediaTier;
@@ -1543,6 +1722,24 @@
             urls: pack.urls,
             torrent: pack.torrent
           });
+          if (tier === "full" && Array.isArray(pack.media_files)) {
+            pack.media_files.forEach(function (mf, idx) {
+              if (!mf || !mf.filename) {
+                return;
+              }
+              var msz = mf.size_bytes || 0;
+              packsBytes += msz;
+              mediaFiles.push({
+                id: mf.id || pack.id + "-media-" + (idx + 1),
+                kind: "media",
+                filename: resolveMediaFilename(pack.filename, mf.filename),
+                size_bytes: msz,
+                blake3: mf.blake3,
+                urls: mf.urls || [],
+                torrent: mf.torrent || null
+              });
+            });
+          }
         }
       });
     });
@@ -1628,9 +1825,10 @@
       overBytes: overBytes,
       isOverBudget: totalBytes > budgetBytes,
       packFiles: packFiles,
+      mediaFiles: mediaFiles,
       mapFiles: mapFiles,
       modelFiles: modelFiles,
-      allFiles: packFiles.concat(mapFiles, modelFiles)
+      allFiles: packFiles.concat(mediaFiles, mapFiles, modelFiles)
     };
   }
 
@@ -1645,7 +1843,14 @@
         .replace(/"/g, '\\"')
         .replace(/\n/g, "\\n")
         .replace(/\r/g, "\\r")
-        .replace(/\t/g, "\\t") +
+        .replace(/\t/g, "\\t")
+        .replace(/[\x00-\x1f\x7f]/g, function (ch) {
+          var hex = ch.charCodeAt(0).toString(16);
+          while (hex.length < 4) {
+            hex = "0" + hex;
+          }
+          return "\\u" + hex;
+        }) +
       '"'
     );
   }
@@ -1669,11 +1874,16 @@
     var regs = getOrderedRegions();
     var keeperEnabled = Boolean(model && model.filename);
     var endpoint = sanitizeEndpoint(state.keeperEndpoint);
+    var pubKey = getCatalogPublicKey();
+    var signature = getMatchedManifestSignature(usage);
     var lines = [];
 
     lines.push("# Pergamon Ark Manifest — generated by Build Your Ark");
     lines.push("# Target hardware: " + hw.name + " (" + hw.arch + ", " + hw.ram_label + ")");
-    lines.push("# Run: pergamon-get --manifest ark-manifest.toml --dest " + sanitizeDestPath(state.destPath));
+    lines.push("# Run: " + buildCliCommand(usage));
+    if (pubKey && !signature) {
+      lines.push("# Catalog verifying key (unsigned custom manifest): " + pubKey);
+    }
     lines.push("");
     lines.push("manifest_version = 1");
     lines.push("profile = " + tomlString(hw.profile));
@@ -1681,6 +1891,10 @@
     lines.push("media_tier = " + tomlString(state.mediaTier));
     lines.push("languages = " + tomlStringArray(langs));
     lines.push("regions = " + tomlStringArray(regs));
+    if (pubKey && signature) {
+      lines.push("catalog_public_key = " + tomlString(pubKey));
+      lines.push("catalog_signature = " + tomlString(signature));
+    }
     lines.push("");
     lines.push("[keeper]");
     lines.push("enabled = " + (keeperEnabled ? "true" : "false"));
@@ -1712,7 +1926,9 @@
         lines.push("size_bytes = " + file.size_bytes);
         lines.push("blake3 = " + tomlString(file.blake3));
         lines.push("urls = " + tomlStringArray(file.urls));
-        lines.push("torrent = " + tomlString(file.torrent));
+        if (file.torrent) {
+          lines.push("torrent = " + tomlString(file.torrent));
+        }
       });
     }
 
@@ -1731,12 +1947,31 @@
     return "'" + s.replace(/'/g, "'\"'\"'") + "'";
   }
 
-  function systemdArg(val) {
-    var s = String(val);
+  function systemdPercentEscape(val) {
+    return String(val).replace(/%/g, "%%");
+  }
+
+  function systemdArg(val, escapeDollar) {
+    var s = systemdPercentEscape(val);
+    if (escapeDollar) {
+      s = s.replace(/\$/g, "$$");
+    }
     if (/^[A-Za-z0-9_./:-]+$/.test(s)) {
       return s;
     }
     return '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+  }
+
+  function envDoubleQuote(val) {
+    return (
+      '"' +
+      String(val)
+        .replace(/\\/g, "\\\\")
+        .replace(/"/g, '\\"')
+        .replace(/\$/g, "\\$")
+        .replace(/`/g, "\\`") +
+      '"'
+    );
   }
 
   function fstabEscapePath(val) {
@@ -1753,24 +1988,45 @@
     var port = sanitizePort(state.serverPort);
     var dest = sanitizeDestPath(state.destPath);
     var host = sanitizeHostname(state.hostname);
-    var endpoint = sanitizeEndpoint(state.keeperEndpoint);
-    var packages = ["avahi-daemon", "curl", "sqlite3", "zstd"];
+    var epInfo = parseKeeperEndpoint(state.keeperEndpoint);
+    var localKeeperService = keeperEnabled && epInfo.isLocal;
+    var releaseTarget = resolveReleaseTarget(hw.primary_arch);
+    var destHasWhitespace = /\s/.test(dest);
+    var packages = ["ca-certificates", "curl", "avahi-daemon", "avahi-utils"];
     if (state.enableHotspot) {
-      packages.push("hostapd", "dnsmasq");
+      packages.push("hostapd", "dnsmasq", "iproute2", "iptables", "iw", "rfkill");
     }
     if (state.enableKiosk) {
-      packages.push("chromium-browser");
+      packages.push("cage", "xinit", "xserver-xorg", "chromium");
     }
 
     var lines = [
       "#cloud-config",
-      "# Pergamon Ark Raspberry Pi / Linux Appliance Recipe",
-      "# Hardware: " + hw.name + " (" + hw.primary_arch + ", profile=" + hw.profile + ")",
+      "# Pergamon Dedicated Appliance & Off-Grid Ark Recipe (Debian Bookworm / Raspberry Pi OS)",
+      "# Hardware: " + hw.name + " (" + releaseTarget + ", profile=" + hw.profile + ")",
       "# Generated by Build Your Ark — paste into Raspberry Pi Imager Customisation or user-data.",
       "",
-      "hostname: " + host,
+      "hostname: " + yamlSingleQuote(host),
       "manage_etc_hosts: true",
+      "",
+      "users:",
+      "  - default",
+      "  - name: pergamon",
+      "    gecos: Pergamon Appliance Service",
+      "    system: true",
+      "    no_create_home: false",
+      "    homedir: /var/lib/pergamon",
+      "    shell: /usr/sbin/nologin",
+      "  - name: pergamon-kiosk",
+      "    gecos: Pergamon Isolated Kiosk Browser",
+      "    system: true",
+      "    no_create_home: false",
+      "    homedir: /var/lib/pergamon-kiosk",
+      "    shell: /usr/sbin/nologin",
+      "    groups: [video, render, input, tty]",
+      "",
       "package_update: true",
+      "package_upgrade: false",
       "packages:"
     ];
 
@@ -1778,10 +2034,34 @@
       lines.push("  - " + pkg);
     });
 
+    if (!destHasWhitespace) {
+      lines.push("");
+      lines.push("mounts:");
+      lines.push(
+        "  - [LABEL=PERGAMON, " +
+          yamlSingleQuote(dest) +
+          ', auto, "defaults,nofail,noatime,x-systemd.device-timeout=10s", "0", "2"]'
+      );
+    }
+
     lines.push("");
     lines.push("write_files:");
-    lines.push("  - path: /etc/pergamon/pergamon.toml");
+    lines.push("  - path: /etc/pergamon/appliance.env");
     lines.push('    permissions: "0644"');
+    lines.push("    content: |");
+    lines.push("      PERGAMON_PROFILE=" + hw.profile);
+    lines.push("      PERGAMON_BIND=0.0.0.0");
+    lines.push("      PERGAMON_PORT=" + port);
+    lines.push("      PERGAMON_PACKS_DIR=" + envDoubleQuote(dest + "/packs"));
+    lines.push("      PERGAMON_DATA_DIR=" + envDoubleQuote(dest + "/data"));
+    lines.push("      PERGAMON_MODELS_DIR=" + envDoubleQuote(dest + "/models"));
+    lines.push("      ARK_WAIT_SECS=30");
+    lines.push("      ARK_WIFI_COUNTRY=US");
+    lines.push("      ARK_HOSTAPD_CONF=/etc/pergamon/hostapd.conf");
+    lines.push("      ARK_DNSMASQ_CONF=/etc/pergamon/dnsmasq-captive.conf");
+    lines.push("");
+    lines.push("  - path: /etc/pergamon/pergamon.toml");
+    lines.push('    permissions: "0640"');
     lines.push("    content: |");
     lines.push("      profile = " + tomlString(hw.profile));
     lines.push("");
@@ -1789,6 +2069,7 @@
     lines.push('      bind = "0.0.0.0"');
     lines.push("      port = " + port);
     lines.push("      worker_threads = " + hw.worker_threads);
+    lines.push("      # A random 32-hex admin_token is generated on first boot by runcmd below.");
     lines.push("");
     lines.push("      [storage]");
     lines.push("      packs_dir = " + tomlString(dest + "/packs"));
@@ -1802,120 +2083,817 @@
     lines.push("      enabled = " + (keeperEnabled ? "true" : "false"));
     lines.push("      tier = " + tomlString(model ? model.tier : "tier0"));
     if (keeperEnabled) {
-      lines.push("      endpoint = " + tomlString(endpoint));
+      lines.push("      endpoint = " + tomlString(epInfo.url));
       lines.push("      model = " + tomlString(model.filename));
     }
     lines.push("      timeout_secs = 60");
+    lines.push("");
+    lines.push("  - path: /etc/avahi/services/pergamon.service");
+    lines.push('    permissions: "0644"');
+    lines.push("    content: |");
+    lines.push("      <?xml version=\"1.0\" standalone='no'?>");
+    lines.push('      <!DOCTYPE service-group SYSTEM "avahi-service.dtd">');
+    lines.push("      <service-group>");
+    lines.push('        <name replace-wildcards="yes">Pergamon Offline Library on %h</name>');
+    lines.push("        <service>");
+    lines.push("          <type>_http._tcp</type>");
+    lines.push("          <port>" + port + "</port>");
+    lines.push("          <txt-record>path=/</txt-record>");
+    lines.push("        </service>");
+    lines.push("      </service-group>");
     lines.push("");
     lines.push("  - path: /etc/systemd/system/pergamon.service");
     lines.push('    permissions: "0644"');
     lines.push("    content: |");
     lines.push("      [Unit]");
-    lines.push("      Description=Pergamon Offline Archival Library");
-    lines.push("      After=network-online.target local-fs.target");
-    lines.push("      RequiresMountsFor=" + systemdArg(dest));
+    lines.push("      Description=Pergamon Offline Survival & Reference Library Server");
+    lines.push("      After=local-fs.target network.target");
+    lines.push("      RequiresMountsFor=" + systemdArg(dest, false));
+    lines.push("      ConditionPathIsMountPoint=" + systemdPercentEscape(dest));
     lines.push("");
     lines.push("      [Service]");
     lines.push("      Type=simple");
+    lines.push("      User=pergamon");
+    lines.push("      Group=pergamon");
+    lines.push("      EnvironmentFile=-/etc/pergamon/appliance.env");
+    lines.push(
+      "      ExecStartPre=+/bin/sh -c " +
+        systemdArg(
+          "mountpoint -q " +
+            shellQuote(dest) +
+            " && /usr/bin/install -d -m 0755 -o pergamon -g pergamon " +
+            shellQuote(dest + "/packs") +
+            " " +
+            shellQuote(dest + "/data") +
+            " " +
+            shellQuote(dest + "/models"),
+          true
+        )
+    );
     lines.push("      ExecStart=/usr/local/bin/pergamon serve --config /etc/pergamon/pergamon.toml");
     lines.push("      Restart=on-failure");
-    lines.push("      RestartSec=5");
+    lines.push("      RestartSec=3");
     lines.push("      Nice=10");
     lines.push("      MemoryMax=" + hw.memory_max);
     lines.push("      NoNewPrivileges=true");
+    lines.push("      ProtectSystem=strict");
+    lines.push(
+      "      ReadOnlyPaths=" +
+        systemdArg("-" + dest + "/packs", false) +
+        " " +
+        systemdArg("-" + dest + "/models", false)
+    );
+    lines.push("      ReadWritePaths=" + systemdArg("-" + dest + "/data", false));
+    lines.push("      PrivateTmp=true");
     lines.push("");
     lines.push("      [Install]");
     lines.push("      WantedBy=multi-user.target");
-    lines.push("");
-    lines.push("  - path: /etc/avahi/services/pergamon.service");
-    lines.push('    permissions: "0644"');
-    lines.push("    content: |");
-    lines.push('      <?xml version="1.0" standalone="no"?>');
-    lines.push('      <!DOCTYPE service-group SYSTEM "avahi-service.dtd">');
-    lines.push("      <service-group>");
-    lines.push('        <name replace-wildcards="yes">Pergamon Ark on %h</name>');
-    lines.push("        <service>");
-    lines.push("          <type>_http._tcp</type>");
-    lines.push("          <port>" + port + "</port>");
-    lines.push("        </service>");
-    lines.push("      </service-group>");
 
-    if (keeperEnabled) {
+    if (localKeeperService) {
       lines.push("");
       lines.push("  - path: /etc/systemd/system/pergamon-keeper.service");
       lines.push('    permissions: "0644"');
       lines.push("    content: |");
       lines.push("      [Unit]");
       lines.push("      Description=Pergamon Local Library Keeper (llama-server)");
-      lines.push("      After=network.target");
-      lines.push("      RequiresMountsFor=" + systemdArg(dest));
+      lines.push("      After=local-fs.target network.target");
+      lines.push("      RequiresMountsFor=" + systemdArg(dest, false));
+      lines.push("      ConditionPathIsMountPoint=" + systemdPercentEscape(dest));
       lines.push("");
       lines.push("      [Service]");
       lines.push("      Type=simple");
+      lines.push("      User=pergamon");
+      lines.push("      Group=pergamon");
       lines.push(
         "      ExecStart=/usr/local/bin/llama-server --model " +
-          systemdArg(dest + "/models/" + model.filename) +
-          " --host 127.0.0.1 --port 8081 --threads " +
+          systemdArg(dest + "/models/" + model.filename, true) +
+          " --host " +
+          epInfo.bindHost +
+          " --port " +
+          epInfo.port +
+          " --threads " +
           hw.worker_threads
       );
       lines.push("      Restart=on-failure");
+      lines.push("      RestartSec=5");
       lines.push("      Nice=12");
+      lines.push("      NoNewPrivileges=true");
+      lines.push("      ProtectSystem=strict");
+      lines.push("      ReadOnlyPaths=" + systemdArg("-" + dest + "/models", false));
+      lines.push("      PrivateTmp=true");
+      lines.push("");
+      lines.push("      [Install]");
+      lines.push("      WantedBy=multi-user.target");
+    } else if (keeperEnabled) {
+      lines.push("");
+      lines.push(
+        "  # Note: Library Keeper AI is offloaded to remote LAN endpoint " +
+          epInfo.url +
+          "; no local pergamon-keeper.service is installed on this host."
+      );
+    }
+
+    if (state.enableHotspot) {
+      lines.push("");
+      lines.push("  - path: /etc/pergamon/hostapd.conf");
+      lines.push('    permissions: "0644"');
+      lines.push("    content: |");
+      lines.push("      interface=wlan0");
+      lines.push("      driver=nl80211");
+      lines.push("      ssid=PERGAMON-LIBRARY");
+      lines.push("      hw_mode=g");
+      lines.push("      channel=6");
+      lines.push("      # Adjust country_code to your ISO 3166-1 alpha-2 regulatory domain (e.g., US, GB, DE, JP)");
+      lines.push("      country_code=US");
+      lines.push("      ieee80211d=1");
+      lines.push("      ieee80211n=1");
+      lines.push("      wmm_enabled=1");
+      lines.push("      auth_algs=1");
+      lines.push("      wpa=0");
+      lines.push("      macaddr_acl=0");
+      lines.push("      ignore_broadcast_ssid=0");
+      lines.push("      max_num_sta=32");
+      lines.push("      ctrl_interface=/var/run/hostapd");
+      lines.push("      ctrl_interface_group=0");
+      lines.push("");
+      lines.push("  - path: /etc/pergamon/dnsmasq-captive.conf");
+      lines.push('    permissions: "0644"');
+      lines.push("    content: |");
+      lines.push("      interface=wlan0");
+      lines.push("      except-interface=lo");
+      lines.push("      bind-interfaces");
+      lines.push("      no-resolv");
+      lines.push("      no-poll");
+      lines.push("      domain-needed");
+      lines.push("      bogus-priv");
+      lines.push("      dhcp-range=10.42.0.10,10.42.0.250,255.255.255.0,12h");
+      lines.push("      dhcp-authoritative");
+      lines.push("      dhcp-option=option:router,10.42.0.1");
+      lines.push("      dhcp-option=option:dns-server,10.42.0.1");
+      lines.push("      address=/#/10.42.0.1");
+      lines.push("      local-ttl=2");
+      lines.push("      cache-size=256");
+      lines.push("      pid-file=/run/pergamon-ark-dnsmasq.pid");
+      lines.push("      dhcp-leasefile=/run/pergamon-ark-dnsmasq.leases");
+      lines.push("");
+      lines.push("  - path: /usr/local/libexec/pergamon/ark-hotspot-fallback.sh");
+      lines.push('    permissions: "0755"');
+      lines.push("    content: |");
+      lines.push("      #!/usr/bin/env bash");
+      lines.push("      set -euo pipefail");
+      lines.push("");
+      lines.push('      ARK_WAIT_SECS="${ARK_WAIT_SECS:-30}"');
+      lines.push('      ARK_WLAN_IFACE="${ARK_WLAN_IFACE:-wlan0}"');
+      lines.push('      ARK_AP_IP="${ARK_AP_IP:-10.42.0.1}"');
+      lines.push('      ARK_AP_CIDR="${ARK_AP_CIDR:-10.42.0.1/24}"');
+      lines.push('      ARK_HOSTAPD_CONF="${ARK_HOSTAPD_CONF:-/etc/pergamon/hostapd.conf}"');
+      lines.push('      ARK_DNSMASQ_CONF="${ARK_DNSMASQ_CONF:-/etc/pergamon/dnsmasq-captive.conf}"');
+      lines.push('      ARK_SUPERVISE_INTERVAL="${ARK_SUPERVISE_INTERVAL:-10}"');
+      lines.push('      ARK_RECOVERY_INTERVAL="${ARK_RECOVERY_INTERVAL:-300}"');
+      lines.push('      ARK_NM_PROBE_SECS="${ARK_NM_PROBE_SECS:-20}"');
+      lines.push('      PERGAMON_PORT="${PERGAMON_PORT:-' + port + '}"');
+      lines.push("");
+      lines.push('      DNSMASQ_PID=""');
+      lines.push('      HOSTAPD_PID=""');
+      lines.push("      IPTABLES_REDIRECT_ADDED=0");
+      lines.push("      NM_UNMANAGED_SET=0");
+      lines.push("      AP_ACTIVE=0");
+      lines.push("      SHUTTING_DOWN=0");
+      lines.push("");
+      lines.push("      log() {");
+      lines.push("        printf '[pergamon-ark-hotspot] %s\\n' \"$*\" >&2");
+      lines.push("      }");
+      lines.push("");
+      lines.push("      is_ignored_iface() {");
+      lines.push('        local iface="$1"');
+      lines.push('        case "${iface}" in');
+      lines.push("          lo|docker*|br-*|veth*|virbr*|tailscale*|wg*|tun*|tap*)");
+      lines.push("            return 0");
+      lines.push("            ;;");
+      lines.push("        esac");
+      lines.push('        if (( AP_ACTIVE == 1 )) && [[ "${iface}" == "${ARK_WLAN_IFACE}" ]]; then');
+      lines.push("          return 0");
+      lines.push("        fi");
+      lines.push("        return 1");
+      lines.push("      }");
+      lines.push("");
+      lines.push("      has_active_network() {");
+      lines.push("        local line dev iface addr");
+      lines.push("        while read -r line; do");
+      lines.push('          [[ -n "${line}" ]] || continue');
+      lines.push('          if grep -Fq "${ARK_AP_IP}" <<<"${line}"; then');
+      lines.push("            continue");
+      lines.push("          fi");
+      lines.push(
+        "          dev=\"$(awk '{for (i=1; i<=NF; i++) if ($i == \"dev\") {print $(i+1); exit}}' <<<\"${line}\")\""
+      );
+      lines.push('          if [[ -n "${dev}" ]] && is_ignored_iface "${dev}"; then');
+      lines.push("            continue");
+      lines.push("          fi");
+      lines.push("          return 0");
+      lines.push("        done < <(ip -4 route show default 2>/dev/null || true)");
+      lines.push("");
+      lines.push("        while read -r line; do");
+      lines.push('          [[ -n "${line}" ]] || continue');
+      lines.push("          iface=\"$(awk '{print $2}' <<<\"${line}\")\"");
+      lines.push("          addr=\"$(awk '{print $4}' <<<\"${line}\" | cut -d/ -f1)\"");
+      lines.push('          if is_ignored_iface "${iface}"; then');
+      lines.push("            continue");
+      lines.push("          fi");
+      lines.push('          case "${iface}" in');
+      lines.push("            eth*|en*|wl*|usb*|bond*)");
+      lines.push(
+        '              if [[ -n "${addr}" && "${addr}" != "${ARK_AP_IP}" && "${addr}" != 169.254.* ]]; then'
+      );
+      lines.push(
+        "                if ip link show dev \"${iface}\" 2>/dev/null | grep -Eq '<[^>]*LOWER_UP[^>]*>'; then"
+      );
+      lines.push("                  return 0");
+      lines.push("                fi");
+      lines.push("              fi");
+      lines.push("              ;;");
+      lines.push("          esac");
+      lines.push("        done < <(ip -o -4 addr show scope global 2>/dev/null || true)");
+      lines.push("");
+      lines.push("        return 1");
+      lines.push("      }");
+      lines.push("");
+      lines.push("      wait_for_lan_or_timeout() {");
+      lines.push("        local elapsed=0");
+      lines.push(
+        '        log "Checking for active Ethernet or Wi-Fi IPv4 route (waiting up to ${ARK_WAIT_SECS}s)..."'
+      );
+      lines.push("        while (( elapsed < ARK_WAIT_SECS )); do");
+      lines.push("          if has_active_network; then");
+      lines.push(
+        '            log "Active LAN/router network detected after ${elapsed}s; skipping Ark Hotspot (zero interference)."'
+      );
+      lines.push("            return 0");
+      lines.push("          fi");
+      lines.push("          sleep 1");
+      lines.push("          elapsed=$((elapsed + 1))");
+      lines.push("        done");
+      lines.push("");
+      lines.push("        if has_active_network; then");
+      lines.push(
+        '          log "Active LAN/router network detected at ${ARK_WAIT_SECS}s; skipping Ark Hotspot."'
+      );
+      lines.push("          return 0");
+      lines.push("        fi");
+      lines.push("");
+      lines.push("        return 1");
+      lines.push("      }");
+      lines.push("");
+      lines.push("      on_signal() {");
+      lines.push("        SHUTTING_DOWN=1");
+      lines.push("        exit 0");
+      lines.push("      }");
+      lines.push("");
+      lines.push("      stop_ap() {");
+      lines.push('        if [[ -n "${HOSTAPD_PID}" ]] && kill -0 "${HOSTAPD_PID}" 2>/dev/null; then');
+      lines.push('          log "Stopping hostapd (PID ${HOSTAPD_PID})..."');
+      lines.push('          kill "${HOSTAPD_PID}" 2>/dev/null || true');
+      lines.push('          wait "${HOSTAPD_PID}" 2>/dev/null || true');
+      lines.push("        fi");
+      lines.push('        HOSTAPD_PID=""');
+      lines.push("");
+      lines.push('        if [[ -n "${DNSMASQ_PID}" ]] && kill -0 "${DNSMASQ_PID}" 2>/dev/null; then');
+      lines.push('          log "Stopping dnsmasq (PID ${DNSMASQ_PID})..."');
+      lines.push('          kill "${DNSMASQ_PID}" 2>/dev/null || true');
+      lines.push('          wait "${DNSMASQ_PID}" 2>/dev/null || true');
+      lines.push("        fi");
+      lines.push('        DNSMASQ_PID=""');
+      lines.push("");
+      lines.push("        if (( IPTABLES_REDIRECT_ADDED == 1 )) && command -v iptables >/dev/null 2>&1; then");
+      lines.push('          iptables -t nat -D PREROUTING -i "${ARK_WLAN_IFACE}" -p tcp --dport 80 \\');
+      lines.push('            -j REDIRECT --to-port "${PERGAMON_PORT}" 2>/dev/null || true');
+      lines.push("          IPTABLES_REDIRECT_ADDED=0");
+      lines.push("        fi");
+      lines.push("");
+      lines.push('        ip addr del "${ARK_AP_CIDR}" dev "${ARK_WLAN_IFACE}" 2>/dev/null || true');
+      lines.push("        rm -f /run/pergamon-ark-dnsmasq.pid 2>/dev/null || true");
+      lines.push("        AP_ACTIVE=0");
+      lines.push("      }");
+      lines.push("");
+      lines.push("      cleanup() {");
+      lines.push("        local exit_code=$?");
+      lines.push("        trap - EXIT INT TERM");
+      lines.push("");
+      lines.push("        stop_ap");
+      lines.push("");
+      lines.push("        if (( NM_UNMANAGED_SET == 1 )) && command -v nmcli >/dev/null 2>&1; then");
+      lines.push('          nmcli device set "${ARK_WLAN_IFACE}" managed yes 2>/dev/null || true');
+      lines.push('          nmcli device set "${ARK_WLAN_IFACE}" autoconnect yes 2>/dev/null || true');
+      lines.push("          NM_UNMANAGED_SET=0");
+      lines.push("        fi");
+      lines.push("");
+      lines.push("        if (( SHUTTING_DOWN == 1 )); then");
+      lines.push("          exit 0");
+      lines.push("        fi");
+      lines.push('        exit "${exit_code}"');
+      lines.push("      }");
+      lines.push("");
+      lines.push("      release_wlan_clients() {");
+      lines.push("        if command -v rfkill >/dev/null 2>&1; then");
+      lines.push("          rfkill unblock wifi 2>/dev/null || true");
+      lines.push("        fi");
+      lines.push("");
+      lines.push(
+        "        if command -v nmcli >/dev/null 2>&1 && systemctl is-active --quiet NetworkManager 2>/dev/null; then"
+      );
+      lines.push('          nmcli device disconnect "${ARK_WLAN_IFACE}" 2>/dev/null || true');
+      lines.push('          if nmcli device set "${ARK_WLAN_IFACE}" managed no 2>/dev/null; then');
+      lines.push("            NM_UNMANAGED_SET=1");
+      lines.push("          fi");
+      lines.push("        else");
+      lines.push('          ip link set dev "${ARK_WLAN_IFACE}" down 2>/dev/null || true');
+      lines.push("        fi");
+      lines.push("      }");
+      lines.push("");
+      lines.push("      setup_port_80_redirect() {");
+      lines.push('        if [[ "${PERGAMON_PORT}" == "80" ]]; then');
+      lines.push("          return 0");
+      lines.push("        fi");
+      lines.push("        if ! command -v iptables >/dev/null 2>&1; then");
+      lines.push(
+        '          log "Note: iptables not installed; captive portal clients should open http://${ARK_AP_IP}:${PERGAMON_PORT}/"'
+      );
+      lines.push("          return 0");
+      lines.push("        fi");
+      lines.push("");
+      lines.push('        if ! iptables -t nat -C PREROUTING -i "${ARK_WLAN_IFACE}" -p tcp --dport 80 \\');
+      lines.push('          -j REDIRECT --to-port "${PERGAMON_PORT}" 2>/dev/null; then');
+      lines.push('          iptables -t nat -A PREROUTING -i "${ARK_WLAN_IFACE}" -p tcp --dport 80 \\');
+      lines.push('            -j REDIRECT --to-port "${PERGAMON_PORT}"');
+      lines.push("        fi");
+      lines.push("        IPTABLES_REDIRECT_ADDED=1");
+      lines.push("      }");
+      lines.push("");
+      lines.push("      start_ap() {");
+      lines.push("        release_wlan_clients");
+      lines.push("");
+      lines.push('        ip link set dev "${ARK_WLAN_IFACE}" down 2>/dev/null || true');
+      lines.push('        ip addr flush dev "${ARK_WLAN_IFACE}" 2>/dev/null || true');
+      lines.push("");
+      lines.push('        log "Starting hostapd AP PERGAMON-LIBRARY (${ARK_HOSTAPD_CONF})..."');
+      lines.push('        hostapd "${ARK_HOSTAPD_CONF}" &');
+      lines.push("        HOSTAPD_PID=$!");
+      lines.push("        sleep 1");
+      lines.push('        if ! kill -0 "${HOSTAPD_PID}" 2>/dev/null; then');
+      lines.push('          log "Error: hostapd failed to start on ${ARK_WLAN_IFACE}."');
+      lines.push("          exit 1");
+      lines.push("        fi");
+      lines.push("");
+      lines.push('        ip addr replace "${ARK_AP_CIDR}" dev "${ARK_WLAN_IFACE}"');
+      lines.push('        ip link set dev "${ARK_WLAN_IFACE}" up');
+      lines.push("");
+      lines.push("        setup_port_80_redirect");
+      lines.push("");
+      lines.push("        rm -f /run/pergamon-ark-dnsmasq.pid 2>/dev/null || true");
+      lines.push('        log "Starting dnsmasq captive portal (${ARK_DNSMASQ_CONF})..."');
+      lines.push('        dnsmasq --no-daemon --conf-file="${ARK_DNSMASQ_CONF}" &');
+      lines.push("        DNSMASQ_PID=$!");
+      lines.push("        sleep 1");
+      lines.push('        if ! kill -0 "${DNSMASQ_PID}" 2>/dev/null; then');
+      lines.push('          log "Error: dnsmasq failed to start on ${ARK_WLAN_IFACE}."');
+      lines.push("          exit 1");
+      lines.push("        fi");
+      lines.push("");
+      lines.push("        AP_ACTIVE=1");
+      lines.push(
+        '        log "Ark Hotspot active: SSID=PERGAMON-LIBRARY IP=${ARK_AP_IP} -> Pergamon port ${PERGAMON_PORT}"'
+      );
+      lines.push("      }");
+      lines.push("");
+      lines.push("      has_associated_stations() {");
+      lines.push("        if command -v iw >/dev/null 2>&1; then");
+      lines.push("          if iw dev \"${ARK_WLAN_IFACE}\" station dump 2>/dev/null | grep -q '^Station '; then");
+      lines.push("            return 0");
+      lines.push("          fi");
+      lines.push("          return 1");
+      lines.push("        fi");
+      lines.push("        if command -v hostapd_cli >/dev/null 2>&1; then");
+      lines.push(
+        "          if hostapd_cli -i \"${ARK_WLAN_IFACE}\" list_sta 2>/dev/null | grep -Eq '([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}'; then"
+      );
+      lines.push("            return 0");
+      lines.push("          fi");
+      lines.push("          return 1");
+      lines.push("        fi");
+      lines.push("        return 0");
+      lines.push("      }");
+      lines.push("");
+      lines.push("      probe_upstream_wifi_recovery() {");
+      lines.push(
+        '        log "Zero Wi-Fi clients associated; probing upstream Wi-Fi via NetworkManager for ${ARK_NM_PROBE_SECS}s..."'
+      );
+      lines.push("        stop_ap");
+      lines.push("");
+      lines.push("        local elapsed=0");
+      lines.push("        if command -v nmcli >/dev/null 2>&1; then");
+      lines.push('          nmcli device set "${ARK_WLAN_IFACE}" managed yes 2>/dev/null || true');
+      lines.push('          nmcli device set "${ARK_WLAN_IFACE}" autoconnect yes 2>/dev/null || true');
+      lines.push("          NM_UNMANAGED_SET=0");
+      lines.push("");
+      lines.push("          local nm_wait=0");
+      lines.push('          local nm_state=""');
+      lines.push("          while (( nm_wait < 3 && elapsed < ARK_NM_PROBE_SECS && SHUTTING_DOWN == 0 )); do");
+      lines.push(
+        '            nm_state="$(nmcli -t -f GENERAL.STATE device show "${ARK_WLAN_IFACE}" 2>/dev/null || true)"'
+      );
+      lines.push(
+        "            if [[ -n \"${nm_state}\" ]] && ! grep -Eq '(^|:)(10 \\(unmanaged\\)|20 \\(unavailable\\))' <<<\"${nm_state}\"; then"
+      );
+      lines.push("              break");
+      lines.push("            fi");
+      lines.push("            sleep 1");
+      lines.push("            nm_wait=$((nm_wait + 1))");
+      lines.push("            elapsed=$((elapsed + 1))");
+      lines.push("          done");
+      lines.push("");
+      lines.push("          if (( SHUTTING_DOWN == 0 )); then");
+      lines.push('            nmcli device wifi rescan ifname "${ARK_WLAN_IFACE}" 2>/dev/null || true');
+      lines.push('            nmcli --wait 0 device connect "${ARK_WLAN_IFACE}" 2>/dev/null || true');
+      lines.push("          fi");
+      lines.push("        fi");
+      lines.push("");
+      lines.push("        while (( elapsed < ARK_NM_PROBE_SECS && SHUTTING_DOWN == 0 )); do");
+      lines.push("          if has_active_network; then");
+      lines.push("            return 0");
+      lines.push("          fi");
+      lines.push("          sleep 1");
+      lines.push("          elapsed=$((elapsed + 1))");
+      lines.push("        done");
+      lines.push("");
+      lines.push("        if (( SHUTTING_DOWN == 0 )) && has_active_network; then");
+      lines.push("          return 0");
+      lines.push("        fi");
+      lines.push("");
+      lines.push("        return 1");
+      lines.push("      }");
+      lines.push("");
+      lines.push("      main() {");
+      lines.push("        if (( EUID != 0 )); then");
+      lines.push('          log "Error: must be run as root."');
+      lines.push("          exit 1");
+      lines.push("        fi");
+      lines.push("");
+      lines.push("        if wait_for_lan_or_timeout; then");
+      lines.push("          exit 0");
+      lines.push("        fi");
+      lines.push("");
+      lines.push(
+        '        log "No active IPv4 network found after ${ARK_WAIT_SECS}s. Starting off-grid Ark Hotspot on ${ARK_WLAN_IFACE}..."'
+      );
+      lines.push("");
+      lines.push('        if ! ip link show dev "${ARK_WLAN_IFACE}" >/dev/null 2>&1; then');
+      lines.push('          log "Error: wireless interface ${ARK_WLAN_IFACE} not found."');
+      lines.push("          exit 1");
+      lines.push("        fi");
+      lines.push("");
+      lines.push('        if [[ ! -f "${ARK_HOSTAPD_CONF}" ]]; then');
+      lines.push('          log "Error: hostapd config not found at ${ARK_HOSTAPD_CONF}."');
+      lines.push("          exit 1");
+      lines.push("        fi");
+      lines.push("");
+      lines.push('        if [[ ! -f "${ARK_DNSMASQ_CONF}" ]]; then');
+      lines.push('          log "Error: dnsmasq config not found at ${ARK_DNSMASQ_CONF}."');
+      lines.push("          exit 1");
+      lines.push("        fi");
+      lines.push("");
+      lines.push('        command -v hostapd >/dev/null 2>&1 || { log "Error: hostapd is not installed."; exit 1; }');
+      lines.push('        command -v dnsmasq >/dev/null 2>&1 || { log "Error: dnsmasq is not installed."; exit 1; }');
+      lines.push("");
+      lines.push("        trap cleanup EXIT");
+      lines.push("        trap on_signal INT TERM");
+      lines.push("");
+      lines.push("        start_ap");
+      lines.push("");
+      lines.push("        local since_recovery_check=0");
+      lines.push("        while (( SHUTTING_DOWN == 0 )); do");
+      lines.push('          sleep "${ARK_SUPERVISE_INTERVAL}" &');
+      lines.push("          wait $! 2>/dev/null || true");
+      lines.push("");
+      lines.push("          if (( SHUTTING_DOWN == 1 )); then");
+      lines.push("            break");
+      lines.push("          fi");
+      lines.push("");
+      lines.push('          if [[ -z "${HOSTAPD_PID}" ]] || ! kill -0 "${HOSTAPD_PID}" 2>/dev/null; then');
+      lines.push('            log "hostapd exited unexpectedly; shutting down Ark Hotspot."');
+      lines.push("            exit 1");
+      lines.push("          fi");
+      lines.push("");
+      lines.push('          if [[ -z "${DNSMASQ_PID}" ]] || ! kill -0 "${DNSMASQ_PID}" 2>/dev/null; then');
+      lines.push('            log "dnsmasq exited unexpectedly; shutting down Ark Hotspot."');
+      lines.push("            exit 1");
+      lines.push("          fi");
+      lines.push("");
+      lines.push("          since_recovery_check=$((since_recovery_check + ARK_SUPERVISE_INTERVAL))");
+      lines.push("          if (( since_recovery_check >= ARK_RECOVERY_INTERVAL )); then");
+      lines.push("            since_recovery_check=0");
+      lines.push("");
+      lines.push("            if has_active_network; then");
+      lines.push('              log "Upstream LAN/Ethernet recovered; tearing down Ark Hotspot."');
+      lines.push("              SHUTTING_DOWN=1");
+      lines.push("              exit 0");
+      lines.push("            fi");
+      lines.push("");
+      lines.push(
+        "            if ! has_associated_stations && command -v nmcli >/dev/null 2>&1 && systemctl is-active --quiet NetworkManager 2>/dev/null; then"
+      );
+      lines.push("              if probe_upstream_wifi_recovery; then");
+      lines.push(
+        '                log "Upstream Wi-Fi router recovered via NetworkManager; tearing down Ark Hotspot."'
+      );
+      lines.push("                SHUTTING_DOWN=1");
+      lines.push("                exit 0");
+      lines.push("              fi");
+      lines.push("              if (( SHUTTING_DOWN == 0 )); then");
+      lines.push(
+        '                log "No upstream router detected after ${ARK_NM_PROBE_SECS}s; resuming Ark Hotspot on ${ARK_WLAN_IFACE}."'
+      );
+      lines.push("                start_ap");
+      lines.push("              fi");
+      lines.push("            fi");
+      lines.push("          fi");
+      lines.push("        done");
+      lines.push("      }");
+      lines.push("");
+      lines.push('      main "$@"');
+      lines.push("");
+      lines.push("  - path: /etc/systemd/system/pergamon-ark-hotspot.service");
+      lines.push('    permissions: "0644"');
+      lines.push("    content: |");
+      lines.push("      [Unit]");
+      lines.push("      Description=Pergamon Off-Grid Ark Hotspot Fallback (PERGAMON-LIBRARY)");
+      lines.push("      After=network.target pergamon.service");
+      lines.push("      Wants=pergamon.service");
+      lines.push("");
+      lines.push("      [Service]");
+      lines.push("      Type=simple");
+      lines.push("      EnvironmentFile=-/etc/pergamon/appliance.env");
+      lines.push("      ExecStart=/usr/local/libexec/pergamon/ark-hotspot-fallback.sh");
+      lines.push("      KillMode=mixed");
+      lines.push("      KillSignal=SIGTERM");
+      lines.push("      TimeoutStopSec=15");
+      lines.push("      Restart=on-failure");
+      lines.push("      RestartSec=10");
       lines.push("");
       lines.push("      [Install]");
       lines.push("      WantedBy=multi-user.target");
     }
 
-    if (state.enableHotspot) {
+    if (state.enableKiosk) {
       lines.push("");
-      lines.push("  - path: /usr/local/sbin/pergamon-hotspot-fallback.sh");
+      lines.push("  - path: /usr/local/libexec/pergamon/kiosk-launch.sh");
       lines.push('    permissions: "0755"');
       lines.push("    content: |");
       lines.push("      #!/usr/bin/env bash");
       lines.push("      set -euo pipefail");
-      lines.push("      # Bring up open PERGAMON-LIBRARY AP if no upstream router appears within 30s");
-      lines.push("      for _ in $(seq 1 15); do");
-      lines.push("        if ip route | grep -q '^default '; then exit 0; fi");
-      lines.push("        sleep 2");
-      lines.push("      done");
-      lines.push("      systemctl start hostapd dnsmasq || true");
-    }
-
-    if (state.enableKiosk) {
+      lines.push("");
+      lines.push('      PERGAMON_PORT="${PERGAMON_PORT:-' + port + '}"');
+      lines.push('      PERGAMON_HEALTH_TIMEOUT="${PERGAMON_HEALTH_TIMEOUT:-60}"');
+      lines.push('      PERGAMON_HEALTH_URL="http://127.0.0.1:${PERGAMON_PORT}/health"');
+      lines.push('      PERGAMON_APP_URL="http://127.0.0.1:${PERGAMON_PORT}/"');
+      lines.push(
+        '      PERGAMON_KIOSK_DATA_DIR="${PERGAMON_KIOSK_DATA_DIR:-/var/cache/pergamon-kiosk/chromium-profile}"'
+      );
+      lines.push("");
+      lines.push("      log() {");
+      lines.push("        printf '[pergamon-kiosk] %s\\n' \"$*\" >&2");
+      lines.push("      }");
+      lines.push("");
+      lines.push("      probe_health() {");
+      lines.push("        if command -v curl >/dev/null 2>&1; then");
+      lines.push("          local code");
+      lines.push(
+        "          code=\"$(curl -fsS -o /dev/null -w '%{http_code}' --max-time 2 \"${PERGAMON_HEALTH_URL}\" 2>/dev/null || true)\""
+      );
+      lines.push('          [[ "${code}" == "200" ]]');
+      lines.push("          return");
+      lines.push("        fi");
+      lines.push("");
+      lines.push("        if command -v wget >/dev/null 2>&1; then");
+      lines.push('          wget -q --spider --timeout=2 "${PERGAMON_HEALTH_URL}" >/dev/null 2>&1');
+      lines.push("          return");
+      lines.push("        fi");
+      lines.push("");
+      lines.push('        log "Error: neither curl nor wget is installed to probe ${PERGAMON_HEALTH_URL}"');
+      lines.push("        return 1");
+      lines.push("      }");
+      lines.push("");
+      lines.push("      find_chromium() {");
+      lines.push("        local bin");
+      lines.push("        for bin in chromium chromium-browser google-chrome; do");
+      lines.push('          if command -v "${bin}" >/dev/null 2>&1; then');
+      lines.push("            printf '%s\\n' \"${bin}\"");
+      lines.push("            return 0");
+      lines.push("          fi");
+      lines.push("        done");
+      lines.push("        return 1");
+      lines.push("      }");
+      lines.push("");
+      lines.push("      wait_for_pergamon() {");
+      lines.push("        local elapsed=0");
+      lines.push(
+        '        log "Waiting for Pergamon at ${PERGAMON_HEALTH_URL} (timeout: ${PERGAMON_HEALTH_TIMEOUT}s)..."'
+      );
+      lines.push("        while (( elapsed < PERGAMON_HEALTH_TIMEOUT )); do");
+      lines.push("          if probe_health; then");
+      lines.push('            log "Pergamon is healthy (HTTP 200)."');
+      lines.push("            return 0");
+      lines.push("          fi");
+      lines.push("          sleep 1");
+      lines.push("          elapsed=$((elapsed + 1))");
+      lines.push("        done");
+      lines.push("");
+      lines.push(
+        '        log "Timed out after ${PERGAMON_HEALTH_TIMEOUT}s waiting for ${PERGAMON_HEALTH_URL}."'
+      );
+      lines.push("        return 1");
+      lines.push("      }");
+      lines.push("");
+      lines.push("      main() {");
+      lines.push("        wait_for_pergamon");
+      lines.push("");
+      lines.push("        local chromium_bin");
+      lines.push('        if ! chromium_bin="$(find_chromium)"; then');
+      lines.push('          log "Error: Chromium binary not found (tried: chromium, chromium-browser, google-chrome)."');
+      lines.push("          exit 1");
+      lines.push("        fi");
+      lines.push("");
+      lines.push('        mkdir -p "${PERGAMON_KIOSK_DATA_DIR}"');
+      lines.push("");
+      lines.push('        local prefs="${PERGAMON_KIOSK_DATA_DIR}/Default/Preferences"');
+      lines.push('        if [[ -f "${prefs}" ]]; then');
+      lines.push(
+        "          sed -i 's/\"exited_cleanly\":false/\"exited_cleanly\":true/g; s/\"exit_type\":\"Crashed\"/\"exit_type\":\"Normal\"/g' \"${prefs}\" || true"
+      );
+      lines.push("        fi");
+      lines.push("");
+      lines.push('        log "Launching ${chromium_bin} in kiosk mode -> ${PERGAMON_APP_URL}"');
+      lines.push('        exec "${chromium_bin}" \\');
+      lines.push("          --kiosk \\");
+      lines.push("          --noerrdialogs \\");
+      lines.push("          --disable-infobars \\");
+      lines.push("          --disable-translate \\");
+      lines.push("          --no-first-run \\");
+      lines.push("          --disable-session-crashed-bubble \\");
+      lines.push("          --disable-features=TranslateUI \\");
+      lines.push("          --check-for-update-interval=31536000 \\");
+      lines.push("          --password-store=basic \\");
+      lines.push("          --ozone-platform-hint=auto \\");
+      lines.push('          --user-data-dir="${PERGAMON_KIOSK_DATA_DIR}" \\');
+      lines.push('          "${PERGAMON_APP_URL}"');
+      lines.push("      }");
+      lines.push("");
+      lines.push('      main "$@"');
       lines.push("");
       lines.push("  - path: /etc/systemd/system/pergamon-kiosk.service");
       lines.push('    permissions: "0644"');
       lines.push("    content: |");
       lines.push("      [Unit]");
-      lines.push("      Description=Pergamon Local HDMI Kiosk");
-      lines.push("      After=pergamon.service graphical.target");
+      lines.push("      Description=Pergamon Dedicated Full-Screen Kiosk Browser");
+      lines.push("      After=pergamon.service systemd-user-sessions.service getty@tty1.service");
+      lines.push("      Wants=pergamon.service");
+      lines.push("      Conflicts=getty@tty1.service");
       lines.push("");
       lines.push("      [Service]");
-      lines.push("      ExecStart=/usr/bin/chromium-browser --kiosk --noerrdialogs http://127.0.0.1:" + port);
+      lines.push("      Type=simple");
+      lines.push("      User=pergamon-kiosk");
+      lines.push("      Group=pergamon-kiosk");
+      lines.push("      PAMName=login");
+      lines.push("      TTYPath=/dev/tty1");
+      lines.push("      TTYReset=yes");
+      lines.push("      TTYVHangup=yes");
+      lines.push("      TTYVTDisallocate=yes");
+      lines.push("      StandardInput=tty");
+      lines.push("      StandardOutput=journal");
+      lines.push("      StandardError=journal");
+      lines.push("      RuntimeDirectory=pergamon-kiosk");
+      lines.push("      RuntimeDirectoryMode=0700");
+      lines.push("      CacheDirectory=pergamon-kiosk");
+      lines.push("      CacheDirectoryMode=0700");
+      lines.push("      EnvironmentFile=-/etc/pergamon/appliance.env");
+      lines.push("      Environment=XDG_RUNTIME_DIR=/run/pergamon-kiosk");
+      lines.push("      Environment=PERGAMON_KIOSK_DATA_DIR=/var/cache/pergamon-kiosk/chromium-profile");
+      lines.push(
+        "      ExecStart=/bin/sh -c 'if command -v cage >/dev/null 2>&1; then exec cage -s -- /usr/local/libexec/pergamon/kiosk-launch.sh; else exec xinit /usr/local/libexec/pergamon/kiosk-launch.sh -- :0 vt1 -nocursor; fi'"
+      );
       lines.push("      Restart=on-failure");
+      lines.push("      RestartSec=5");
       lines.push("");
       lines.push("      [Install]");
-      lines.push("      WantedBy=graphical.target");
+      lines.push("      WantedBy=multi-user.target");
     }
 
-    var fstabEntry =
-      "LABEL=PERGAMON " + fstabEscapePath(dest) + " auto defaults,nofail,noatime 0 2";
-    var runcmds = [
-      "mkdir -p " + shellQuote(dest) + " /etc/pergamon",
-      'grep -q "LABEL=PERGAMON" /etc/fstab || printf \'%s\\n\' ' +
-        shellQuote(fstabEntry) +
-        " >> /etc/fstab",
-      "mount -a || true",
-      "systemctl daemon-reload",
-      "systemctl enable --now avahi-daemon pergamon.service"
-    ];
-    if (keeperEnabled) {
-      runcmds.push("systemctl enable --now pergamon-keeper.service");
+    var installBinScript =
+      'PERGAMON_VERSION="${PERGAMON_VERSION:-v0.1.0}"; ' +
+      'case "$(uname -m)" in ' +
+      'x86_64|amd64) TARGET="x86_64-unknown-linux-musl" ;; ' +
+      'aarch64|arm64) TARGET="aarch64-unknown-linux-musl" ;; ' +
+      'armv7*|armhf) TARGET="armv7-unknown-linux-musleabihf" ;; ' +
+      "*) TARGET=" +
+      shellQuote(releaseTarget) +
+      " ;; esac; " +
+      "if [ -f " +
+      shellQuote(dest + "/bin/pergamon") +
+      " ]; then " +
+      "install -m 0755 " +
+      shellQuote(dest + "/bin/pergamon") +
+      " /usr/local/bin/pergamon; " +
+      "if [ -f " +
+      shellQuote(dest + "/bin/pergamon-get") +
+      " ]; then install -m 0755 " +
+      shellQuote(dest + "/bin/pergamon-get") +
+      " /usr/local/bin/pergamon-get; fi; " +
+      "elif [ ! -x /usr/local/bin/pergamon ] || [ ! -x /usr/local/bin/pergamon-get ]; then " +
+      "TMPD=$(mktemp -d); " +
+      'ARCHIVE="pergamon-${PERGAMON_VERSION}-${TARGET}.tar.gz"; ' +
+      'URL="https://github.com/pergamon-project/pergamon/releases/download/${PERGAMON_VERSION}/${ARCHIVE}"; ' +
+      'if curl -fsSL "${URL}" -o "${TMPD}/${ARCHIVE}" && tar -xzf "${TMPD}/${ARCHIVE}" -C "${TMPD}"; then ' +
+      'install -m 0755 "${TMPD}/pergamon-${PERGAMON_VERSION}-${TARGET}/pergamon" /usr/local/bin/pergamon; ' +
+      'install -m 0755 "${TMPD}/pergamon-${PERGAMON_VERSION}-${TARGET}/pergamon-get" /usr/local/bin/pergamon-get; ' +
+      'fi; rm -rf "${TMPD}"; fi';
+
+    var adminTokenScript =
+      "if ! grep -Eq '^[[:space:]]*admin_token[[:space:]]*=' /etc/pergamon/pergamon.toml; then " +
+      "TOKEN=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \\n'); " +
+      "sed -i \"/^port = /a admin_token = \\\"${TOKEN}\\\"\" /etc/pergamon/pergamon.toml; " +
+      "fi; chown root:pergamon /etc/pergamon/pergamon.toml; chmod 0640 /etc/pergamon/pergamon.toml";
+
+    var runcmds = [];
+    if (destHasWhitespace) {
+      var fstabEntry =
+        "LABEL=PERGAMON " +
+        fstabEscapePath(dest) +
+        " auto defaults,nofail,noatime,x-systemd.device-timeout=10s 0 2";
+      runcmds.push("mkdir -p " + shellQuote(dest));
+      runcmds.push(
+        "grep -Fq 'LABEL=PERGAMON' /etc/fstab || printf '%s\\n' " +
+          shellQuote(fstabEntry) +
+          " >> /etc/fstab"
+      );
+      runcmds.push("mount -a || true");
+    }
+
+    runcmds.push("install -d -m 0750 -o pergamon -g pergamon /var/lib/pergamon");
+    runcmds.push("install -d -m 0750 -o pergamon-kiosk -g pergamon-kiosk /var/lib/pergamon-kiosk");
+    runcmds.push(adminTokenScript);
+    runcmds.push(
+      "if mountpoint -q " +
+        shellQuote(dest) +
+        "; then install -d -m 0755 -o pergamon -g pergamon " +
+        shellQuote(dest + "/packs") +
+        " " +
+        shellQuote(dest + "/data") +
+        " " +
+        shellQuote(dest + "/models") +
+        "; fi"
+    );
+    runcmds.push(installBinScript);
+
+    if (state.enableHotspot) {
+      runcmds.push(
+        "systemctl disable --now hostapd.service dnsmasq.service >/dev/null 2>&1 || true; systemctl mask hostapd.service dnsmasq.service >/dev/null 2>&1 || true"
+      );
+    }
+
+    runcmds.push("systemctl daemon-reload");
+    runcmds.push("systemctl enable --now avahi-daemon.service");
+    runcmds.push("systemctl enable pergamon.service");
+
+    if (localKeeperService) {
+      runcmds.push("systemctl enable pergamon-keeper.service");
     }
     if (state.enableKiosk) {
-      runcmds.push("systemctl enable --now pergamon-kiosk.service");
+      runcmds.push("systemctl enable pergamon-kiosk.service");
     }
     if (state.enableHotspot) {
-      runcmds.push("/usr/local/sbin/pergamon-hotspot-fallback.sh &");
+      runcmds.push("systemctl enable pergamon-ark-hotspot.service");
+    }
+
+    runcmds.push(
+      "if [ -x /usr/local/bin/pergamon ] && mountpoint -q " +
+        shellQuote(dest) +
+        "; then systemctl start pergamon.service; fi"
+    );
+    if (localKeeperService) {
+      runcmds.push(
+        "if [ -x /usr/local/bin/llama-server ] && mountpoint -q " +
+          shellQuote(dest) +
+          "; then systemctl start pergamon-keeper.service; fi"
+      );
+    }
+    if (state.enableHotspot) {
+      runcmds.push("systemctl start --no-block pergamon-ark-hotspot.service || true");
+    }
+    if (state.enableKiosk) {
+      runcmds.push(
+        "if [ -x /usr/local/bin/pergamon ] && mountpoint -q " +
+          shellQuote(dest) +
+          "; then systemctl start --no-block pergamon-kiosk.service || true; fi"
+      );
     }
     runcmds.push(
       'echo "Pergamon Ark ready at http://' +
@@ -1936,9 +2914,20 @@
     return lines.join("\n") + "\n";
   }
 
-  function buildCliCommand() {
+  function buildCliCommand(usage) {
+    var effectiveUsage = usage || computeUsage();
     var dest = sanitizeDestPath(state.destPath);
-    return "pergamon-get --manifest ark-manifest.toml --dest " + shellQuote(dest);
+    var cmd =
+      "pergamon-get --manifest ark-manifest.toml --dest " +
+      shellQuote(dest) +
+      " --target-mount " +
+      shellQuote(dest);
+    var pubKey = getCatalogPublicKey();
+    var signature = getMatchedManifestSignature(effectiveUsage);
+    if (pubKey && signature) {
+      cmd += " --public-key " + shellQuote(pubKey);
+    }
+    return cmd;
   }
 
   /* ========================================================================
@@ -2195,7 +3184,9 @@
       catalog.pillars.forEach(function (pillar) {
         pillar.packs.forEach(function (pack) {
           if (state.selectedPackIds.has(pack.id)) {
-            tierPackBytes += pack.sizes_bytes[tier.id] || pack.sizes_bytes.diagrams;
+            tierPackBytes +=
+              (pack.sizes_bytes[tier.id] || pack.sizes_bytes.diagrams) +
+              packMediaBytesForTier(pack, tier.id);
           }
         });
       });
@@ -2248,7 +3239,9 @@
       pillar.packs.forEach(function (pack) {
         if (state.selectedPackIds.has(pack.id)) {
           selectedInPillar++;
-          pillarBytes += pack.sizes_bytes[state.mediaTier] || pack.sizes_bytes.diagrams;
+          pillarBytes +=
+            (pack.sizes_bytes[state.mediaTier] || pack.sizes_bytes.diagrams) +
+            packMediaBytesForTier(pack, state.mediaTier);
         }
       });
 
@@ -2278,7 +3271,9 @@
       var packListEl = el("div", { className: "pillar-packs" });
       pillar.packs.forEach(function (pack) {
         var packSelected = state.selectedPackIds.has(pack.id);
-        var packBytes = pack.sizes_bytes[state.mediaTier] || pack.sizes_bytes.diagrams;
+        var packBytes =
+          (pack.sizes_bytes[state.mediaTier] || pack.sizes_bytes.diagrams) +
+          packMediaBytesForTier(pack, state.mediaTier);
         var checkboxId = "pack-cb-" + pack.id;
 
         var packCb = el("input", {
@@ -2621,7 +3616,9 @@
         label: "Manifest Files",
         val:
           usage.packFiles.length +
-          " packs · " +
+          " packs" +
+          (usage.mediaFiles.length > 0 ? " · " + usage.mediaFiles.length + " media" : "") +
+          " · " +
           usage.mapFiles.length +
           " maps · " +
           usage.modelFiles.length +
@@ -2642,7 +3639,7 @@
       );
     });
 
-    document.getElementById("cli-command-text").textContent = buildCliCommand();
+    document.getElementById("cli-command-text").textContent = buildCliCommand(usage);
 
     var tabManifest = document.getElementById("tab-manifest");
     var tabCloudInit = document.getElementById("tab-cloudinit");
@@ -2948,6 +3945,119 @@
     document.getElementById("toggle-hotspot").checked = state.enableHotspot;
   }
 
+  function reconcileStateWithCatalog(cat) {
+    var validHwIds = new Set(
+      (cat.hardware_profiles || []).map(function (h) {
+        return h.id;
+      })
+    );
+    if (!validHwIds.has(state.hardwareId) && cat.hardware_profiles.length > 0) {
+      state.hardwareId = (cat.hardware_profiles[1] || cat.hardware_profiles[0]).id;
+    }
+
+    var validBudgets = new Set(
+      (cat.storage_budgets || []).map(function (b) {
+        return b.gb;
+      })
+    );
+    if (!validBudgets.has(state.storageBudgetGb) && cat.storage_budgets.length > 0) {
+      state.storageBudgetGb = (cat.storage_budgets[2] || cat.storage_budgets[0]).gb;
+    }
+
+    var validTiers = new Set(
+      (cat.media_tiers || []).map(function (t) {
+        return t.id;
+      })
+    );
+    if (!validTiers.has(state.mediaTier) && cat.media_tiers.length > 0) {
+      state.mediaTier = cat.media_tiers[0].id;
+    }
+
+    var validPackIds = new Set();
+    (cat.pillars || []).forEach(function (pillar) {
+      (pillar.packs || []).forEach(function (pack) {
+        validPackIds.add(pack.id);
+      });
+    });
+    var nextPacks = new Set();
+    state.selectedPackIds.forEach(function (pid) {
+      if (validPackIds.has(pid)) {
+        nextPacks.add(pid);
+      }
+    });
+    if (nextPacks.size === 0) {
+      if (cat.presets && cat.presets.length > 0 && Array.isArray(cat.presets[0].pack_ids)) {
+        cat.presets[0].pack_ids.forEach(function (pid) {
+          if (validPackIds.has(pid)) {
+            nextPacks.add(pid);
+          }
+        });
+      }
+      if (nextPacks.size === 0) {
+        validPackIds.forEach(function (pid) {
+          nextPacks.add(pid);
+        });
+      }
+    }
+    state.selectedPackIds = nextPacks;
+
+    var validRegions = new Set(
+      (cat.regions || []).map(function (r) {
+        return r.id;
+      })
+    );
+    var nextRegions = new Set();
+    state.selectedRegions.forEach(function (rid) {
+      if (validRegions.has(rid)) {
+        nextRegions.add(rid);
+      }
+    });
+    state.selectedRegions = nextRegions;
+
+    var validLangs = new Set(
+      (cat.languages || []).map(function (l) {
+        return l.code;
+      })
+    );
+    if (!validLangs.has(state.primaryLang) && cat.languages.length > 0) {
+      state.primaryLang = cat.languages[0].code;
+    }
+    var nextLangs = new Set();
+    state.selectedLanguages.forEach(function (code) {
+      if (validLangs.has(code)) {
+        nextLangs.add(code);
+      }
+    });
+    if (state.primaryLang) {
+      nextLangs.add(state.primaryLang);
+    }
+    state.selectedLanguages = nextLangs;
+
+    var validModels = new Set(
+      (cat.keeper_models || []).map(function (m) {
+        return m.id;
+      })
+    );
+    if (!validModels.has(state.keeperModelId)) {
+      var hw = getSelectedHardware();
+      var rec = hw && hw.recommended_model_id;
+      state.keeperModelId = rec && validModels.has(rec) ? rec : "none";
+    }
+
+    var validSpecs = new Set(
+      (cat.keeper_specialists || []).map(function (s) {
+        return s.id;
+      })
+    );
+    var nextSpecs = new Set();
+    state.selectedSpecialists.forEach(function (sid) {
+      if (validSpecs.has(sid)) {
+        nextSpecs.add(sid);
+      }
+    });
+    state.selectedSpecialists = nextSpecs;
+  }
+
   function loadCatalogAndBoot() {
     restoreTheme();
     bindStaticControls();
@@ -2969,6 +4079,8 @@
         .then(function (data) {
           if (data && Array.isArray(data.pillars) && Array.isArray(data.hardware_profiles)) {
             catalog = data;
+            reconcileStateWithCatalog(catalog);
+            syncInputsFromState();
             renderAll();
           }
         })

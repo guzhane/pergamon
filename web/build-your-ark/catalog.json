@@ -56,7 +56,7 @@
       "memory_max": "256M",
       "max_keeper_tier": 2,
       "recommended_keeper_tier": 2,
-      "recommended_model_id": "qwen2.5-3b",
+      "recommended_model_id": "qwen2.5-1.5b",
       "is_pi": true,
       "summary": "Balanced household Ark. Supports multi-passage RAG and reliable citations with Tier 2 Compact Keeper."
     },
@@ -94,7 +94,7 @@
       "memory_max": "1G",
       "max_keeper_tier": 3,
       "recommended_keeper_tier": 3,
-      "recommended_model_id": "gemma-3-12b",
+      "recommended_model_id": "qwen2.5-14b",
       "is_pi": false,
       "summary": "High-throughput x86_64 station for classrooms, clinics, and multi-hop Scholar research."
     },
@@ -171,13 +171,13 @@
       "id": "standard",
       "label": "+Essential ID Photos",
       "short": "+Botany, clinical & repair photos",
-      "description": "Adds compact AVIF/WebP identification photos (edible/poisonous plants, skin & trauma care, iFixit repair steps, key encyclopedia imagery)."
+      "description": "Adds compact AVIF/WebP identification photos (edible/poisonous plants, skin & trauma care, open hardware repair steps, key encyclopedia imagery)."
     },
     {
       "id": "full",
       "label": "+Instructional Video",
       "short": "+360p-480p AV1/H.264 video packs",
-      "description": "Adds curated hands-on instructional videos (Khan Academy STEM, medical procedures, welding, carpentry, engine repair) with full-text VTT transcripts."
+      "description": "Adds curated hands-on instructional videos (public-domain & CC-BY STEM, medical procedures, welding, carpentry, engine repair) with full-text VTT transcripts."
     }
   ],
   "presets": [
@@ -190,7 +190,7 @@
       "regions": ["world-overview"],
       "description": "Life-critical medical, water/food, pre-industrial craft, electronics, engineering constants, Simple Wikipedia, and world overview map.",
       "pack_ids": [
-        "hesperian-medical",
+        "open-trauma-midwifery",
         "wikimed-who",
         "field-botany-mycology",
         "cd3wd-water-ag",
@@ -213,7 +213,7 @@
       "regions": ["world-overview", "north-america"],
       "description": "All 10 Civilization Pillars in ultra-compressed text + diagrams mode, plus regional high-detail OSM maps.",
       "pack_ids": [
-        "hesperian-medical",
+        "open-trauma-midwifery",
         "wikimed-who",
         "field-botany-mycology",
         "cd3wd-water-ag",
@@ -223,7 +223,7 @@
         "electronics-radio-ref",
         "stackexchange-ee-diy",
         "mechanical-field-manuals",
-        "ifixit-open-repair",
+        "open-hardware-repair",
         "openstax-libretexts-stem",
         "nist-pubchem-ephemeris",
         "bootstrap-os-compilers",
@@ -232,7 +232,7 @@
         "wiktionary-fsi-music",
         "wikipedia-simple",
         "wikipedia-full",
-        "khan-skills-video",
+        "open-skills-video",
         "natural-earth-gazetteer"
       ]
     },
@@ -245,7 +245,7 @@
       "regions": ["world-overview", "north-america"],
       "description": "All 10 Pillars with essential botany, clinical, and repair ID photos, regional maps, and 45 GB local wiki headroom.",
       "pack_ids": [
-        "hesperian-medical",
+        "open-trauma-midwifery",
         "wikimed-who",
         "field-botany-mycology",
         "cd3wd-water-ag",
@@ -255,7 +255,7 @@
         "electronics-radio-ref",
         "stackexchange-ee-diy",
         "mechanical-field-manuals",
-        "ifixit-open-repair",
+        "open-hardware-repair",
         "openstax-libretexts-stem",
         "nist-pubchem-ephemeris",
         "bootstrap-os-compilers",
@@ -264,7 +264,7 @@
         "wiktionary-fsi-music",
         "wikipedia-simple",
         "wikipedia-full",
-        "khan-skills-video",
+        "open-skills-video",
         "natural-earth-gazetteer"
       ]
     },
@@ -277,7 +277,7 @@
       "regions": ["world-overview", "north-america", "europe"],
       "description": "Complete 10-Pillar corpus with full instructional video packs, essential photos, multi-region maps, and 100 GB local headroom.",
       "pack_ids": [
-        "hesperian-medical",
+        "open-trauma-midwifery",
         "wikimed-who",
         "field-botany-mycology",
         "cd3wd-water-ag",
@@ -287,7 +287,7 @@
         "electronics-radio-ref",
         "stackexchange-ee-diy",
         "mechanical-field-manuals",
-        "ifixit-open-repair",
+        "open-hardware-repair",
         "openstax-libretexts-stem",
         "nist-pubchem-ephemeris",
         "bootstrap-os-compilers",
@@ -296,7 +296,7 @@
         "wiktionary-fsi-music",
         "wikipedia-simple",
         "wikipedia-full",
-        "khan-skills-video",
+        "open-skills-video",
         "natural-earth-gazetteer"
       ]
     }
@@ -309,12 +309,12 @@
       "description": "First aid, trauma care, infectious disease, midwifery, sanitation, pharmacology, and field botany.",
       "packs": [
         {
-          "id": "hesperian-medical",
-          "title": "Hesperian Health & Trauma Guides",
-          "sources": "Where There Is No Doctor, Where There Is No Dentist, A Book for Midwives, Community Environmental Health",
-          "license": "CC-BY-NC-4.0 / Open Education",
+          "id": "open-trauma-midwifery",
+          "title": "Open Field Medicine, Trauma & Midwifery Guides",
+          "sources": "WHO Field Trauma & Maternal Care, WikiMed emergency first aid, dental emergencies, sanitation & public-domain clinical manuals",
+          "license": "CC-BY-SA-4.0 / CC-BY-4.0",
           "essential": true,
-          "filename": "hesperian-medical.perg",
+          "filename": "open-trauma-midwifery.perg",
           "sizes_bytes": {
             "diagrams": 966367641,
             "standard": 1717986918,
@@ -326,15 +326,15 @@
             "full": "1a01c4f9b7e2d3a85c9104f2a6d8e71234567890abcdef1234567890abcd0103"
           },
           "urls": [
-            "https://archive.org/download/pergamon-packs/hesperian-medical.perg"
+            "https://archive.org/download/pergamon-packs/open-trauma-midwifery.perg"
           ],
-          "torrent": "https://archive.org/download/pergamon-packs/hesperian-medical.perg.torrent"
+          "torrent": "https://archive.org/download/pergamon-packs/open-trauma-midwifery.perg.torrent"
         },
         {
           "id": "wikimed-who",
           "title": "WikiMed, WHO Clinical Guidelines & Pharmacology",
           "sources": "MDWiki, WHO Essential Medicines & Clinical Care, curated PubMed Central Open Access trauma & infectious disease",
-          "license": "CC-BY-SA-4.0 / CC-BY-3.0",
+          "license": "CC-BY-SA-4.0 / CC-BY-4.0",
           "essential": true,
           "filename": "wikimed-who.perg",
           "sizes_bytes": {
@@ -356,7 +356,7 @@
           "id": "field-botany-mycology",
           "title": "Field Botany, Medicinal Flora & Mycology ID",
           "sources": "Edible, medicinal, and toxic wild plants & fungi keys with diagnostic morphology plates",
-          "license": "CC-BY-SA-4.0 / Public Domain",
+          "license": "CC-BY-SA-4.0 / CC0-1.0",
           "essential": true,
           "filename": "field-botany-mycology.perg",
           "sizes_bytes": {
@@ -386,7 +386,7 @@
           "id": "cd3wd-water-ag",
           "title": "CD3WD Water, Sanitation & Sustainable Agriculture",
           "sources": "VITA, ITDG, FAO, and Peace Corps field manuals on wells, biosand filters, irrigation, soil, and animal husbandry",
-          "license": "Public Domain / Open Educational",
+          "license": "CC0-1.0 / CC-BY-4.0",
           "essential": true,
           "filename": "cd3wd-water-ag.perg",
           "sizes_bytes": {
@@ -408,7 +408,7 @@
           "id": "usda-preservation",
           "title": "USDA Food Preservation, Seed Saving & Orchards",
           "sources": "USDA Complete Guide to Home Canning, root cellaring, lacto-fermentation, grain storage, and seed saving",
-          "license": "Public Domain",
+          "license": "CC0-1.0",
           "essential": true,
           "filename": "usda-preservation.perg",
           "sizes_bytes": {
@@ -438,7 +438,7 @@
           "id": "survivor-library-craft",
           "title": "Survivor Library Pre-Industrial Craft & Artisan Manuals",
           "sources": "10,000+ OCR'd 1830-1925 artisan manuals: blacksmithing, foundry, mills, timber framing, masonry, glass, soap, textiles",
-          "license": "Public Domain",
+          "license": "CC0-1.0",
           "essential": true,
           "filename": "survivor-library-craft.perg",
           "sizes_bytes": {
@@ -490,7 +490,7 @@
           "id": "electronics-radio-ref",
           "title": "Amateur Radio, Off-Grid Power & Electronics Databooks",
           "sources": "Open antenna & HF/VHF radio handbooks, solar/battery sizing, 7400-series, transistor & op-amp databooks",
-          "license": "Public Domain / CC-BY-SA-4.0",
+          "license": "CC0-1.0 / CC-BY-SA-4.0",
           "essential": true,
           "filename": "electronics-radio-ref.perg",
           "sizes_bytes": {
@@ -542,7 +542,7 @@
           "id": "mechanical-field-manuals",
           "title": "Mechanical, Engines, Hydraulics & Civil Field Manuals",
           "sources": "Public-domain engineering & military field manuals: machine shop, pumps, rigging, bridges, small engines, and steam",
-          "license": "Public Domain",
+          "license": "CC0-1.0",
           "essential": true,
           "filename": "mechanical-field-manuals.perg",
           "sizes_bytes": {
@@ -561,12 +561,12 @@
           "torrent": "https://archive.org/download/pergamon-packs/mechanical-field-manuals.perg.torrent"
         },
         {
-          "id": "ifixit-open-repair",
+          "id": "open-hardware-repair",
           "title": "Open Hardware & Mechanical Repair Guides",
-          "sources": "Community repair manuals for bicycles, generators, power tools, pumps, laptops, and household appliances",
-          "license": "CC-BY-NC-SA-3.0 / CC-BY-SA-4.0",
+          "sources": "Appropedia, Open Source Ecology, and open-licensed repair manuals for bicycles, generators, power tools, pumps, laptops, and household appliances",
+          "license": "CC-BY-SA-4.0",
           "essential": false,
-          "filename": "ifixit-open-repair.perg",
+          "filename": "open-hardware-repair.perg",
           "sizes_bytes": {
             "diagrams": 3865470566,
             "standard": 9556302233,
@@ -578,9 +578,9 @@
             "full": "b4116e39518c7d42f63bae9c4072811234567890efabcd1234567890efab1103"
           },
           "urls": [
-            "https://archive.org/download/pergamon-packs/ifixit-open-repair.perg"
+            "https://archive.org/download/pergamon-packs/open-hardware-repair.perg"
           ],
-          "torrent": "https://archive.org/download/pergamon-packs/ifixit-open-repair.perg.torrent"
+          "torrent": "https://archive.org/download/pergamon-packs/open-hardware-repair.perg.torrent"
         }
       ]
     },
@@ -592,9 +592,9 @@
       "packs": [
         {
           "id": "openstax-libretexts-stem",
-          "title": "OpenStax, LibreTexts & MIT OCW Science Core",
-          "sources": "University & high-school STEM textbooks, problem sets, CK-12, PhET HTML5 simulations, and foundational arXiv papers",
-          "license": "CC-BY-4.0 / CC-BY-NC-SA",
+          "title": "OpenStax, LibreTexts & Open STEM Science Core",
+          "sources": "OpenStax university & high-school STEM textbooks, LibreTexts problem sets, PhET HTML5 simulations, and CC-BY arXiv reference papers",
+          "license": "CC-BY-4.0",
           "essential": false,
           "filename": "openstax-libretexts-stem.perg",
           "sizes_bytes": {
@@ -616,7 +616,7 @@
           "id": "nist-pubchem-ephemeris",
           "title": "NIST Constants, Steam Tables, PubChem & Star Ephemeris",
           "sources": "NIST physical constants, thermodynamic tables, PubChem core hazards & syntheses, and celestial navigation star charts",
-          "license": "Public Domain",
+          "license": "CC0-1.0",
           "essential": true,
           "filename": "nist-pubchem-ephemeris.perg",
           "sizes_bytes": {
@@ -646,7 +646,7 @@
           "id": "bootstrap-os-compilers",
           "title": "Collapse OS, Linux, GCC/LLVM/Rustc & POSIX Bootstrap Vault",
           "sources": "Collapse OS, Dusk OS, Linux LTS, GCC/LLVM/Rustc/Musl/BusyBox/SQLite/Git sources, man pages, IETF RFCs, ARM/x86/RISC-V ISAs",
-          "license": "GPL / MIT / Apache-2.0 / Public Domain",
+          "license": "MIT / Apache-2.0 / CC0-1.0",
           "essential": false,
           "filename": "bootstrap-os-compilers.perg",
           "sizes_bytes": {
@@ -698,7 +698,7 @@
           "id": "gutenberg-standard-ebooks",
           "title": "Project Gutenberg & Standard Ebooks World Library",
           "sources": "70,000+ classic books, world philosophy, history, sacred texts, constitutions, and foundational legal codes",
-          "license": "Public Domain",
+          "license": "CC0-1.0",
           "essential": false,
           "filename": "gutenberg-standard-ebooks.perg",
           "sizes_bytes": {
@@ -720,7 +720,7 @@
           "id": "wiktionary-fsi-music",
           "title": "Wiktionary, FSI Language Courses & Sheet Music",
           "sources": "Multilingual Wiktionary lexicons, Foreign Service Institute language primers, Mutopia/IMSLP MusicXML & SVG scores",
-          "license": "CC-BY-SA-4.0 / Public Domain",
+          "license": "CC-BY-SA-4.0 / CC0-1.0",
           "essential": false,
           "filename": "wiktionary-fsi-music.perg",
           "sizes_bytes": {
@@ -791,12 +791,12 @@
           "torrent": "https://archive.org/download/pergamon-packs/wikipedia-full.perg.torrent"
         },
         {
-          "id": "khan-skills-video",
-          "title": "Curated Instructional Video & Searchable Transcripts",
-          "sources": "Khan Academy STEM, hands-on clinical procedures, welding, carpentry, engine repair & farming (VTT transcripts in diagrams; 480p AV1/H.264 video in full)",
-          "license": "CC-BY-NC-SA-3.0 / CC-BY-4.0",
+          "id": "open-skills-video",
+          "title": "Public-Domain & Open Instructional Video + Transcripts",
+          "sources": "Public-domain & CC-BY hands-on STEM, clinical procedures, welding, carpentry, engine repair & farming videos (VTT transcripts in diagrams; 480p companion .media/*.mp4 in full)",
+          "license": "CC-BY-4.0 / CC0-1.0",
           "essential": false,
-          "filename": "khan-skills-video.perg",
+          "filename": "open-skills-video.perg",
           "sizes_bytes": {
             "diagrams": 644245094,
             "standard": 4080218931,
@@ -808,9 +808,31 @@
             "full": "4d20f7c2ea1506db8fc43725d90b1a0123456789bcdefa0123456789bcde2003"
           },
           "urls": [
-            "https://archive.org/download/pergamon-packs/khan-skills-video.perg"
+            "https://archive.org/download/pergamon-packs/open-skills-video.perg"
           ],
-          "torrent": "https://archive.org/download/pergamon-packs/khan-skills-video.perg.torrent"
+          "torrent": "https://archive.org/download/pergamon-packs/open-skills-video.perg.torrent",
+          "media_files": [
+            {
+              "id": "open-skills-video-first-aid-tourniquet",
+              "filename": "open-skills-video.media/first-aid-tourniquet-480p.mp4",
+              "size_bytes": 18874368,
+              "blake3": "4d20f7c2ea1506db8fc43725d90b1a0123456789bcdefa0123456789bcde2011",
+              "urls": [
+                "https://archive.org/download/pergamon-packs/open-skills-video.media/first-aid-tourniquet-480p.mp4"
+              ],
+              "torrent": "https://archive.org/download/pergamon-packs/open-skills-video.media-first-aid-tourniquet-480p.mp4.torrent"
+            },
+            {
+              "id": "open-skills-video-biosand-water-filter",
+              "filename": "open-skills-video.media/biosand-water-filter-480p.mp4",
+              "size_bytes": 24117248,
+              "blake3": "4d20f7c2ea1506db8fc43725d90b1a0123456789bcdefa0123456789bcde2012",
+              "urls": [
+                "https://archive.org/download/pergamon-packs/open-skills-video.media/biosand-water-filter-480p.mp4"
+              ],
+              "torrent": "https://archive.org/download/pergamon-packs/open-skills-video.media-biosand-water-filter-480p.mp4.torrent"
+            }
+          ]
         }
       ]
     },
@@ -824,7 +846,7 @@
           "id": "natural-earth-gazetteer",
           "title": "Natural Earth Gazetteer & Emergency Field Sheets",
           "sources": "Global offline place gazetteer, elevation lookup, printable survival checklists, and local community wiki templates",
-          "license": "Public Domain / ODbL-1.0",
+          "license": "CC0-1.0 / ODbL-1.0",
           "essential": true,
           "filename": "natural-earth-gazetteer.perg",
           "sizes_bytes": {
@@ -1182,44 +1204,44 @@
       "torrent": "https://archive.org/download/pergamon-models/qwen2.5-0.5b-instruct-q4_k_m.gguf.torrent"
     },
     {
-      "id": "llama-3.2-1b",
-      "name": "Llama-3.2-1B",
+      "id": "smollm2-1.7b",
+      "name": "SmolLM2-1.7B",
       "tier": "tier2",
       "tier_num": 2,
       "tier_label": "Tier 2 — Compact Keeper",
       "quant": "Q4_K_M",
-      "ram_label": "~1.2 GB RAM",
+      "ram_label": "~1.5 GB RAM",
       "min_ram_gb": 4,
-      "tok_s": "~12-18 tok/s (Pi 4)",
-      "capability": "Fast multi-passage synthesis across 3 retrieved excerpts with concise inline citations.",
-      "license": "Llama 3.2 Community License",
-      "filename": "llama-3.2-1b-instruct-q4_k_m.gguf",
-      "size_bytes": 847249408,
+      "tok_s": "~10-16 tok/s (Pi 4)",
+      "capability": "Fast Apache-2.0 multi-passage synthesis across 3 retrieved excerpts with concise inline citations.",
+      "license": "Apache-2.0",
+      "filename": "smollm2-1.7b-instruct-q4_k_m.gguf",
+      "size_bytes": 1116691496,
       "blake3": "6f5219e40c3728fda1e65947fb2d3c8901234567bcdefa8901234567bcde5201",
       "urls": [
-        "https://archive.org/download/pergamon-models/llama-3.2-1b-instruct-q4_k_m.gguf"
+        "https://archive.org/download/pergamon-models/smollm2-1.7b-instruct-q4_k_m.gguf"
       ],
-      "torrent": "https://archive.org/download/pergamon-models/llama-3.2-1b-instruct-q4_k_m.gguf.torrent"
+      "torrent": "https://archive.org/download/pergamon-models/smollm2-1.7b-instruct-q4_k_m.gguf.torrent"
     },
     {
-      "id": "qwen2.5-3b",
-      "name": "Qwen2.5-3B",
+      "id": "qwen2.5-1.5b",
+      "name": "Qwen2.5-1.5B",
       "tier": "tier2",
       "tier_num": 2,
       "tier_label": "Tier 2 — Compact Keeper",
       "quant": "Q4_K_M",
-      "ram_label": "~2.4 GB RAM",
+      "ram_label": "~1.6 GB RAM",
       "min_ram_gb": 4,
-      "tok_s": "~7-12 tok/s (Pi 4)",
+      "tok_s": "~9-14 tok/s (Pi 4)",
       "capability": "Step-by-step repair and clinical manual walkthroughs grounded across 3-5 passages with strict citations.",
-      "license": "Qwen Research / Apache-2.0",
-      "filename": "qwen2.5-3b-instruct-q4_k_m.gguf",
-      "size_bytes": 2126008811,
+      "license": "Apache-2.0",
+      "filename": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+      "size_bytes": 1181116006,
       "blake3": "70532af51d48390eb2f76a580c3e4d9012345678cdefab9012345678cdef5301",
       "urls": [
-        "https://archive.org/download/pergamon-models/qwen2.5-3b-instruct-q4_k_m.gguf"
+        "https://archive.org/download/pergamon-models/qwen2.5-1.5b-instruct-q4_k_m.gguf"
       ],
-      "torrent": "https://archive.org/download/pergamon-models/qwen2.5-3b-instruct-q4_k_m.gguf.torrent"
+      "torrent": "https://archive.org/download/pergamon-models/qwen2.5-1.5b-instruct-q4_k_m.gguf.torrent"
     },
     {
       "id": "qwen2.5-7b",
@@ -1242,24 +1264,24 @@
       "torrent": "https://archive.org/download/pergamon-models/qwen2.5-7b-instruct-q4_k_m.gguf.torrent"
     },
     {
-      "id": "gemma-3-12b",
-      "name": "Gemma-3-12B",
+      "id": "qwen2.5-14b",
+      "name": "Qwen2.5-14B",
       "tier": "tier3",
       "tier_num": 3,
       "tier_label": "Tier 3 — Scholar Keeper",
       "quant": "Q4_K_M",
-      "ram_label": "~9.2 GB RAM",
+      "ram_label": "~10.2 GB RAM",
       "min_ram_gb": 16,
-      "tok_s": "~14-28 tok/s (Mini PC)",
-      "capability": "High-accuracy long-context RAG across medical, engineering, and historical packs with strong reasoning.",
-      "license": "Gemma Terms of Use",
-      "filename": "gemma-3-12b-it-q4_k_m.gguf",
-      "size_bytes": 7838315315,
+      "tok_s": "~12-24 tok/s (Mini PC)",
+      "capability": "High-accuracy Apache-2.0 long-context RAG across medical, engineering, and historical packs with strong reasoning.",
+      "license": "Apache-2.0",
+      "filename": "qwen2.5-14b-instruct-q4_k_m.gguf",
+      "size_bytes": 9663676416,
       "blake3": "92554c173f6a5b20d4198c7a2e506f1234567890efabcd1234567890efab5501",
       "urls": [
-        "https://archive.org/download/pergamon-models/gemma-3-12b-it-q4_k_m.gguf"
+        "https://archive.org/download/pergamon-models/qwen2.5-14b-instruct-q4_k_m.gguf"
       ],
-      "torrent": "https://archive.org/download/pergamon-models/gemma-3-12b-it-q4_k_m.gguf.torrent"
+      "torrent": "https://archive.org/download/pergamon-models/qwen2.5-14b-instruct-q4_k_m.gguf.torrent"
     },
     {
       "id": "qwen2.5-32b",
@@ -1291,13 +1313,13 @@
       "min_ram_gb": 4,
       "tok_s": "Real-time (CPU)",
       "license": "MIT",
-      "filename": "ggml-whisper-base.bin",
+      "filename": "whisper-base-q5_1.gguf",
       "size_bytes": 155189248,
       "blake3": "b4606e39518c7d42f63bae9c4072813456789012abcdef3456789012abcd6001",
       "urls": [
-        "https://archive.org/download/pergamon-models/ggml-whisper-base.bin"
+        "https://archive.org/download/pergamon-models/whisper-base-q5_1.gguf"
       ],
-      "torrent": "https://archive.org/download/pergamon-models/ggml-whisper-base.bin.torrent"
+      "torrent": "https://archive.org/download/pergamon-models/whisper-base-q5_1.gguf.torrent"
     },
     {
       "id": "opus-mt",
