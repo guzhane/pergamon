@@ -1,0 +1,135 @@
+{% extends "base.html" %}
+
+{% block title %}Highlights &amp; Notes · Pergamon{% endblock %}
+
+{% block content %}
+<div class="wrap">
+  <div class="page-head">
+    <div>
+      <h1 class="page-title">Highlights &amp; Margin Notes</h1>
+      <p class="page-sub">Search, review, and manage your saved passages and field notes across the library.</p>
+    </div>
+    <a class="btn btn-sm" href="/">&larr; Back to Library</a>
+  </div>
+
+  {% if !is_signed_in %}
+  <div class="card profile-status-card">
+    <div class="section-label">Sign In Required</div>
+    <div class="profile-status-row">
+      <div>
+        <div class="profile-active-name">Anonymous / Open Reading</div>
+        <p class="page-sub">Highlights and margin notes are stored per local profile on this device. Sign in or create a profile to view and save personal notes.</p>
+      </div>
+      <a class="btn btn-primary" href="/profiles">Sign In or Create Profile</a>
+    </div>
+  </div>
+  {% else %}
+  <form class="hero-search" action="/notes" method="get" role="search" style="margin-bottom: 24px;">
+    <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+      <circle cx="9" cy="9" r="6"/><path d="M13.5 13.5L17.5 17.5"/>
+    </svg>
+    <label for="notes-search-input" class="sr-only">Search highlights and margin notes</label>
+    <input id="notes-search-input" type="search" name="q" value="{{ query }}" placeholder="Filter your highlights and notes..." autocomplete="off">
+    <button type="submit" class="btn btn-primary">Filter</button>
+    {% if !query.is_empty() %}
+    <a class="btn" href="/notes">Clear</a>
+    {% endif %}
+  </form>
+
+  {% if annotations.is_empty() %}
+  <div class="card">
+    {% if query.is_empty() %}
+    <p class="empty-state" style="padding: 8px 0;">You have no highlights or margin notes yet. Open any document in the library to highlight passages or add notes.</p>
+    {% else %}
+    <p class="empty-state" style="padding: 8px 0;">No highlights or notes matched &ldquo;{{ query }}&rdquo;.</p>
+    {% endif %}
+  </div>
+  {% else %}
+  <div class="section-label">
+    {{ annotations.len() }} {% if annotations.len() == 1 %}Note{% else %}Notes{% endif %}
+    {% if !query.is_empty() %}matching &ldquo;{{ query }}&rdquo;{% endif %}
+  </div>
+
+  <div class="catalog-list">
+    {% for ann in annotations %}
+    <article class="catalog-item">
+      <div class="catalog-meta">
+        <span class="mono">{{ ann.pack_id }}</span>
+        <span>&middot;</span>
+        <span class="pill">{{ ann.color }}</span>
+        {% if ann.is_public %}
+        <span class="pill pill-ok">Public</span>
+        {% else %}
+        <span class="pill">Private</span>
+        {% endif %}
+        <span>&middot;</span>
+        <time class="mono">{{ ann.updated_at }}</time>
+      </div>
+
+      <h2 class="catalog-title">
+        <a href="/read/{{ ann.pack_id }}/{{ ann.slug }}">{{ ann.doc_title }}</a>
+      </h2>
+
+      {% if !ann.text_quote.is_empty() %}
+      <div class="prose" style="margin: 8px 0;">
+        <blockquote><mark class="hl hl-{{ ann.color }}">{{ ann.text_quote }}</mark></blockquote>
+      </div>
+      {% endif %}
+
+      {% if !ann.note_body.is_empty() %}
+      <p class="catalog-excerpt" style="margin: 8px 0 12px;">{{ ann.note_body }}</p>
+      {% endif %}
+
+      <div class="reader-top-actions" style="margin-top: 10px;">
+        <a class="btn btn-sm" href="/read/{{ ann.pack_id }}/{{ ann.slug }}">Open Document</a>
+
+        <form action="/notes/delete" method="post" style="display: inline;">
+          <input type="hidden" name="annotation_id" value="{{ ann.annotation_id }}">
+          <input type="hidden" name="redirect_to" value="/notes">
+          <button type="submit" class="btn btn-sm">Delete</button>
+        </form>
+      </div>
+
+      <details style="margin-top: 12px;">
+        <summary class="btn btn-sm">Edit Note</summary>
+        <form action="/notes/edit" method="post" class="card profile-form" style="margin-top: 10px;">
+          <input type="hidden" name="annotation_id" value="{{ ann.annotation_id }}">
+          <input type="hidden" name="redirect_to" value="/notes">
+
+          <div class="form-field">
+            <label class="form-label" for="note-body-{{ ann.annotation_id }}">Margin Note</label>
+            <textarea id="note-body-{{ ann.annotation_id }}" name="note_body" class="text-input" rows="3" maxlength="8000" placeholder="Add or edit your margin note...">{{ ann.note_body }}</textarea>
+          </div>
+
+          <div class="profile-grid">
+            <div class="form-field">
+              <label class="form-label" for="note-color-{{ ann.annotation_id }}">Highlight Color</label>
+              <select id="note-color-{{ ann.annotation_id }}" name="color" class="sb-select">
+                <option value="yellow"{% if ann.color == "yellow" %} selected{% endif %}>Yellow</option>
+                <option value="green"{% if ann.color == "green" %} selected{% endif %}>Green</option>
+                <option value="blue"{% if ann.color == "blue" %} selected{% endif %}>Blue</option>
+                <option value="rose"{% if ann.color == "rose" %} selected{% endif %}>Rose</option>
+              </select>
+            </div>
+
+            <div class="form-field">
+              <span class="form-label">Visibility</span>
+              <label style="display: inline-flex; align-items: center; gap: 8px; padding-top: 6px; font-size: 0.875rem;">
+                <input type="checkbox" name="is_public" value="1"{% if ann.is_public %} checked{% endif %}>
+                <span>Public (visible to other local profiles)</span>
+              </label>
+            </div>
+          </div>
+
+          <div>
+            <button type="submit" class="btn btn-primary btn-sm">Save Changes</button>
+          </div>
+        </form>
+      </details>
+    </article>
+    {% endfor %}
+  </div>
+  {% endif %}
+  {% endif %}
+</div>
+{% endblock %}

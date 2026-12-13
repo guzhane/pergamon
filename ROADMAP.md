@@ -228,7 +228,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 - **Acceptance Criteria**:
   - Works via plain HTML POST (no JS required) and shows a "Continue Reading" strip for signed-in users.
 
-### `[ ]` PGM-403 — Text Highlights & Margin Notes
+### `[x]` PGM-403 — Text Highlights & Margin Notes
 - **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-401`, `PGM-305`
 - **Scope**: Store highlights and margin notes anchored by `(pack_id, slug, text_quote, prefix, suffix)` so annotations survive minor formatting updates; display inline in the reader and as a searchable "My Notes" index.
 - **Acceptance Criteria**:

@@ -55,6 +55,27 @@
       <div class="reader-top">
         <span class="mono" style="font-size: 0.75rem; color: var(--ink-muted);">{{ pack_id }}.perg</span>
         <div class="reader-top-actions">
+          {% if is_signed_in %}
+          <form class="bookmark-inline-form" action="/bookmarks/add" method="post">
+            <input type="hidden" name="pack_id" value="{{ pack_id }}">
+            <input type="hidden" name="slug" value="{{ slug }}">
+            <input type="hidden" name="title" value="{{ title }}">
+            <input type="hidden" name="redirect_to" value="/read/{{ pack_id }}/{{ slug }}">
+            <label for="reader-bookmark-list" class="sr-only">Reading list</label>
+            <input id="reader-bookmark-list" type="text" name="list_name" class="text-input text-input-sm" list="reading-list-options" placeholder="Saved" maxlength="64">
+            <datalist id="reading-list-options">
+              <option value="Saved"></option>
+              {% for list in reading_lists %}
+              {% if list != "Saved" %}
+              <option value="{{ list }}"></option>
+              {% endif %}
+              {% endfor %}
+            </datalist>
+            <button type="submit" class="btn btn-sm">{% if is_bookmarked %}Bookmarked ✓{% else %}Bookmark{% endif %}</button>
+          </form>
+          {% else %}
+          <a class="btn btn-sm" href="/profiles">Sign in to Bookmark</a>
+          {% endif %}
           <a class="btn btn-sm btn-primary" href="/export/{{ pack_id }}/{{ slug }}">Download Field Sheet</a>
           <span class="pill">Print: Ctrl+P / &#8984;P</span>
         </div>
@@ -75,6 +96,95 @@
       </header>
 
       <div class="prose">{{ body_html|safe }}</div>
+
+      <details class="reader-notes-panel"{% if !annotations.is_empty() %} open{% endif %}>
+        <summary class="reader-notes-summary">
+          <span>Margin Notes &amp; Highlights</span>
+          <span class="pill">{{ annotations.len() }}</span>
+        </summary>
+        <div class="reader-notes-body">
+          {% if annotations.is_empty() %}
+          <p class="muted" style="font-size: 0.875rem;">No highlights or margin notes on this document yet.</p>
+          {% else %}
+          <div class="reader-notes-list">
+            {% for ann in annotations %}
+            <div class="reader-note-item">
+              <div class="catalog-meta">
+                <span class="pill">{{ ann.color }}</span>
+                {% if ann.is_public %}
+                <span class="pill pill-ok">Public</span>
+                {% else %}
+                <span class="pill">Private</span>
+                {% endif %}
+                <time class="mono">{{ ann.updated_at }}</time>
+                {% if ann.is_owner %}
+                <form action="/notes/delete" method="post" style="margin-left: auto;">
+                  <input type="hidden" name="annotation_id" value="{{ ann.annotation_id }}">
+                  <input type="hidden" name="redirect_to" value="/read/{{ pack_id }}/{{ slug }}">
+                  <button type="submit" class="btn btn-sm">Delete</button>
+                </form>
+                {% endif %}
+              </div>
+              {% if !ann.text_quote.is_empty() %}
+              <p class="reader-note-quote"><mark class="hl hl-{{ ann.color }}">{{ ann.text_quote }}</mark></p>
+              {% endif %}
+              {% if !ann.note_body.is_empty() %}
+              <p class="reader-note-text">{{ ann.note_body }}</p>
+              {% endif %}
+            </div>
+            {% endfor %}
+          </div>
+          {% endif %}
+
+          {% if is_signed_in %}
+          <form class="reader-notes-form profile-form" action="/notes/add" method="post">
+            <div class="section-label" style="margin-bottom: 0;">Add Highlight / Note</div>
+            <input type="hidden" name="pack_id" value="{{ pack_id }}">
+            <input type="hidden" name="slug" value="{{ slug }}">
+            <input type="hidden" name="doc_title" value="{{ title }}">
+            <input type="hidden" name="redirect_to" value="/read/{{ pack_id }}/{{ slug }}">
+
+            <div class="form-field">
+              <label class="form-label" for="reader-note-quote">Passage to Highlight (optional exact text)</label>
+              <input id="reader-note-quote" type="text" name="text_quote" class="text-input" maxlength="2000" placeholder="Paste an exact phrase from the article to highlight inline...">
+            </div>
+
+            <div class="form-field">
+              <label class="form-label" for="reader-note-body">Margin Note</label>
+              <textarea id="reader-note-body" name="note_body" class="text-input" rows="3" maxlength="8000" placeholder="Add your field observation, dosage reminder, or cross-reference..."></textarea>
+            </div>
+
+            <div class="profile-grid">
+              <div class="form-field">
+                <label class="form-label" for="reader-note-color">Highlight Color</label>
+                <select id="reader-note-color" name="color" class="sb-select">
+                  <option value="yellow" selected>Yellow</option>
+                  <option value="green">Green</option>
+                  <option value="blue">Blue</option>
+                  <option value="rose">Rose</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <span class="form-label">Visibility</span>
+                <label class="reader-note-checkbox">
+                  <input type="checkbox" name="is_public" value="1">
+                  <span>Public (visible to all local readers)</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="reader-top-actions">
+              <button type="submit" class="btn btn-primary btn-sm">Save Highlight / Note</button>
+              <a class="btn btn-sm" href="/notes">All My Notes &rarr;</a>
+            </div>
+          </form>
+          {% else %}
+          <p class="reader-notes-signin">
+            <a href="/profiles">Sign in to a local profile</a> to save bookmarks, text highlights, and private or shared margin notes.
+          </p>
+          {% endif %}
+        </div>
+      </details>
 
       {% if prev_chapter.is_some() || next_chapter.is_some() %}
       <nav class="chapter-nav" aria-label="Chapter navigation">

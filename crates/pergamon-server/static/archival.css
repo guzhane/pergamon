@@ -34,6 +34,18 @@ body.theme-light {
   --warn: #8B5712;
   --warn-soft: #FBF2E1;
   --mark-bg: #F6E5A1;
+  --hl-yellow-bg: #F6E5A1;
+  --hl-yellow-border: #C9A236;
+  --hl-green-bg: #D8F0DF;
+  --hl-green-border: #4B9565;
+  --hl-blue-bg: #D9EAF8;
+  --hl-blue-border: #4F88B8;
+  --hl-rose-bg: #F6D8DC;
+  --hl-rose-border: #BF6374;
+  --diff-add-bg: #E9F3EC;
+  --diff-add-border: #286640;
+  --diff-del-bg: #FAF0EC;
+  --diff-del-border: #9A3B26;
   --radius-sm: 6px;
   --radius-md: 10px;
   --radius-lg: 14px;
@@ -65,6 +77,18 @@ body.theme-dark {
   --warn: #E2AC56;
   --warn-soft: #2B2214;
   --mark-bg: #4E4015;
+  --hl-yellow-bg: #4E4015;
+  --hl-yellow-border: #B39234;
+  --hl-green-bg: #1B3B28;
+  --hl-green-border: #55A674;
+  --hl-blue-bg: #1B3147;
+  --hl-blue-border: #5C95C9;
+  --hl-rose-bg: #452129;
+  --hl-rose-border: #C26B7E;
+  --diff-add-bg: #18291F;
+  --diff-add-border: #68BA87;
+  --diff-del-bg: #2B1E19;
+  --diff-del-border: #E28569;
 }
 
 body.theme-eink {
@@ -89,6 +113,18 @@ body.theme-eink {
   --warn: #000000;
   --warn-soft: #FFFFFF;
   --mark-bg: #E0E0E0;
+  --hl-yellow-bg: #E5E5E5;
+  --hl-yellow-border: #000000;
+  --hl-green-bg: #D9D9D9;
+  --hl-green-border: #000000;
+  --hl-blue-bg: #EDEDED;
+  --hl-blue-border: #000000;
+  --hl-rose-bg: #CFCFCF;
+  --hl-rose-border: #000000;
+  --diff-add-bg: #EFEFEF;
+  --diff-add-border: #000000;
+  --diff-del-bg: #FFFFFF;
+  --diff-del-border: #000000;
   --radius-sm: 0px;
   --radius-md: 0px;
   --radius-lg: 0px;
@@ -593,6 +629,68 @@ a.pill:hover {
   margin: 0 0 32px;
 }
 
+/* Jump Back In Tile Strip */
+.jump-back-section {
+  margin-bottom: 32px;
+}
+
+.jump-back-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.jump-back-head .section-label {
+  margin-bottom: 0;
+}
+
+.jump-back-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.jump-back-tile {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 14px 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  text-decoration: none;
+  color: var(--ink);
+}
+
+.jump-back-tile:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+
+.jump-back-title {
+  font-size: 0.9375rem;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--ink);
+}
+
+.jump-back-tile:hover .jump-back-title {
+  color: var(--accent);
+}
+
+.jump-back-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 0.75rem;
+  color: var(--ink-muted);
+}
+
 /* 10 Civilization Pillars Catalog Grid */
 .catalog-grid {
   display: grid;
@@ -803,6 +901,193 @@ a.pill:hover {
 .prose ul, .prose ol { margin: 14px 0; padding-left: 22px; }
 .prose li + li { margin-top: 6px; }
 .prose mark { background: var(--mark-bg); color: var(--ink); padding: 1px 3px; }
+
+/* ==========================================================================
+   INLINE HIGHLIGHTS, READER BOOKMARK & MARGIN NOTES, WIKI DIFFS
+   ========================================================================== */
+.hl,
+.prose mark.hl {
+  color: var(--ink);
+  padding: 1px 3px;
+  border-radius: 2px;
+  border-bottom: 2px solid var(--hl-yellow-border);
+  background: var(--hl-yellow-bg);
+}
+
+.hl-yellow,
+.prose mark.hl-yellow {
+  background: var(--hl-yellow-bg);
+  border-bottom-color: var(--hl-yellow-border);
+}
+
+.hl-green,
+.prose mark.hl-green {
+  background: var(--hl-green-bg);
+  border-bottom-color: var(--hl-green-border);
+}
+
+.hl-blue,
+.prose mark.hl-blue {
+  background: var(--hl-blue-bg);
+  border-bottom-color: var(--hl-blue-border);
+}
+
+.hl-rose,
+.prose mark.hl-rose {
+  background: var(--hl-rose-bg);
+  border-bottom-color: var(--hl-rose-border);
+}
+
+body.theme-eink .hl-green,
+body.theme-eink .prose mark.hl-green {
+  border-bottom-style: dashed;
+}
+
+body.theme-eink .hl-blue,
+body.theme-eink .prose mark.hl-blue {
+  border-bottom-style: dotted;
+}
+
+body.theme-eink .hl-rose,
+body.theme-eink .prose mark.hl-rose {
+  border-bottom-style: double;
+  border-bottom-width: 3px;
+}
+
+.bookmark-inline-form {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.reader-notes-panel {
+  margin-top: 32px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+}
+
+.reader-notes-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 16px;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--ink);
+  cursor: pointer;
+  list-style: none;
+}
+
+.reader-notes-summary::-webkit-details-marker {
+  display: none;
+}
+
+.reader-notes-panel[open] .reader-notes-summary {
+  border-bottom: 1px solid var(--border);
+}
+
+.reader-notes-body {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.reader-notes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.reader-note-item {
+  padding: 12px 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.reader-note-quote {
+  margin-top: 8px;
+  font-size: 0.9375rem;
+  line-height: 1.5;
+}
+
+.reader-note-text {
+  margin-top: 6px;
+  font-size: 0.875rem;
+  color: var(--ink-secondary);
+  line-height: 1.55;
+}
+
+.reader-notes-form {
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.reader-note-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 6px;
+  font-size: 0.875rem;
+}
+
+.reader-notes-signin {
+  font-size: 0.875rem;
+  color: var(--ink-secondary);
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.wiki-diff {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  background: var(--bg);
+}
+
+.wiki-diff-line {
+  padding: 2px 10px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  border-left: 3px solid transparent;
+}
+
+.wiki-diff-context {
+  color: var(--ink-secondary);
+}
+
+.wiki-diff-added {
+  background: var(--diff-add-bg);
+  border-left-color: var(--diff-add-border);
+  color: var(--ink);
+}
+
+.wiki-diff-removed {
+  background: var(--diff-del-bg);
+  border-left-color: var(--diff-del-border);
+  color: var(--ink);
+}
+
+body.theme-eink .wiki-diff-removed {
+  border-left-style: dashed;
+  text-decoration: line-through;
+}
+
+.wiki-diff-hunk {
+  padding: 3px 10px;
+  background: var(--surface-subtle);
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  color: var(--ink-muted);
+  font-style: italic;
+}
 .prose blockquote {
   margin: 20px 0;
   padding: 12px 16px;
@@ -1022,13 +1307,14 @@ a.pill:hover {
   .ws-main { padding: 20px 16px 56px; }
   .hero-title { font-size: 1.875rem; }
   .catalog-grid { grid-template-columns: minmax(0, 1fr); }
+  .jump-back-grid { grid-template-columns: minmax(0, 1fr); }
   .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .profile-grid { grid-template-columns: minmax(0, 1fr); }
   .reader-sheet { padding: 22px 18px 28px; }
 }
 
 @media print {
-  .topbar, .ws-sidebar, .reader-top, .chapter-nav, .site-footer { display: none !important; }
+  .topbar, .ws-sidebar, .reader-top, .bookmark-inline-form, .reader-notes-panel, .chapter-nav, .site-footer { display: none !important; }
   .ws-shell { display: block; }
   .ws-main { padding: 0 !important; }
   .reader-sheet { border: none !important; padding: 0 !important; max-width: 100% !important; }
