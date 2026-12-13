@@ -258,7 +258,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 
 ## Section 5 — Tiered "Library Keeper" AI Companion
 
-### `[ ]` PGM-501 — OpenAI-Compatible Sidecar Client & Capability Auto-Detection
+### `[x]` PGM-501 — OpenAI-Compatible Sidecar Client & Capability Auto-Detection
 - **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-003`
 - **Scope**: Build async HTTP client for local `llama-server` / `ollama` (`/v1/chat/completions`, `/v1/embeddings`, `/health`) supporting configurable hardware tiers (`tier0`–`tier4`) and automatic graceful hiding when unreachable or disabled.
 - **Acceptance Criteria**:
