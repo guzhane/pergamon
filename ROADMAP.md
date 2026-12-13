@@ -90,7 +90,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
   - Distilled Wikipedia/Gutenberg HTML is valid, clean, self-contained, and significantly smaller than source HTML.
   - Media tier flag (`--media diagrams` vs `--media standard`) deterministically filters and transcodes images.
 
-### `[ ]` PGM-106 — Optional `.perg.cold` Ultra-Compressed Transfer Wrapper
+### `[x]` PGM-106 — Optional `.perg.cold` Ultra-Compressed Transfer Wrapper
 - **Priority**: `P2` · **Size**: `M` · **Depends on**: `PGM-104`
 - **Scope**: Implement `pergamon pack-cold` / `pergamon unpack-cold` using extreme LZMA2 (with pluggable codec header for future lightweight neural decoders) for minimal-bandwidth downloads that unpack into fast-serving `.perg` files.
 - **Acceptance Criteria**:

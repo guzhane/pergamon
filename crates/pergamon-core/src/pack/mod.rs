@@ -1,5 +1,6 @@
 //! Core `.perg` archive format: schema, types, writer, reader, and integrity verifier.
 
+pub mod cold;
 pub mod reader;
 pub mod schema;
 pub mod types;
