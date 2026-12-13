@@ -130,7 +130,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 - **Acceptance Criteria**:
   - Shrinks a sample batch of scanned *Survivor Library* PDFs by >10× while preserving readable illustrations and full-text searchability.
 
-### `[ ]` PGM-206 — `pergamon build stackexchange` (Technical Q&A Ingestor)
+### `[x]` PGM-206 — `pergamon build stackexchange` (Technical Q&A Ingestor)
 - **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-201`
 - **Scope**: Parse Stack Exchange XML dumps (`Posts.xml`, `Comments.xml`, `Tags.xml`) into compact `qa` documents (question + top accepted/voted answers, code blocks preserved, tag -> taxonomy mapping).
 - **Acceptance Criteria**:
