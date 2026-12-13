@@ -277,7 +277,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 - **Acceptance Criteria**:
   - Streams tokens smoothly on desktop/mobile and completes cleanly without JavaScript on e-ink.
 
-### `[ ]` PGM-504 — Optional `.perg-vec` Quantized Embedding Sidecar (Tier 3+)
+### `[x]` PGM-504 — Optional `.perg-vec` Quantized Embedding Sidecar (Tier 3+)
 - **Priority**: `P2` · **Size**: `L` · **Depends on**: `PGM-502`, `PGM-101`
 - **Scope**: Define optional `.perg-vec` companion file storing int8/binary quantized passage embeddings alongside `.perg` packs, enabling hybrid semantic + BM25 search on Tier 3/4 hosts.
 - **Acceptance Criteria**:
