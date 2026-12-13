@@ -7,10 +7,18 @@
 #   -  50 Medical / CD3WD survival manuals (Markdown + SVG diagrams)
 #
 # Builds `.perg` packs with `pergamon build`, verifies them with `pergamon verify`,
-# boots `pergamon serve --profile pi3`, benchmarks search and article read latency
-# (p50 / p95), asserts RSS < 64 MB, and prints a Markdown summary table.
+# boots `pergamon serve --profile pi3`, benchmarks sequential & concurrent search/read
+# latency (p50 / p95), asserts RSS < 64 MiB and configurable p95 latency budgets,
+# and prints a Markdown summary table.
 
 set -euo pipefail
+
+MAX_RSS_MB="${MAX_RSS_MB:-64}"
+MAX_SEARCH_P95_MS="${MAX_SEARCH_P95_MS:-150}"
+MAX_READ_P95_MS="${MAX_READ_P95_MS:-75}"
+MAX_CONCURRENT_P95_MS="${MAX_CONCURRENT_P95_MS:-250}"
+CONCURRENT_WORKERS="${CONCURRENT_WORKERS:-4}"
+CONCURRENT_REQS_PER_WORKER="${CONCURRENT_REQS_PER_WORKER:-15}"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SERVER_PID=""
@@ -114,8 +122,49 @@ LITERARY_SENTENCES = [
     "He kept a daily journal of barometric readings, wind bearings, and constellations sighted at dusk.",
 ]
 
+LITERARY_PLACES = [
+    "estuary", "moorland", "timberline", "market square", "cedar library", "granite breakwater",
+    "salt marsh", "alpine pass", "bell tower", "shipyard", "observatory terrace", "river lock",
+    "quarry rim", "cloister garden", "customs house", "lighthouse gallery", "wheat terrace", "foundry yard",
+]
+
+LITERARY_SUBJECTS = [
+    "the harbor master", "the cartographer", "an apprentice watchmaker", "the apothecary",
+    "a coastal pilot", "the archivist", "a retired surveyor", "the botanist",
+    "a ferryman", "the magistrate", "an itinerant printer", "the meteorologist",
+]
+
+LITERARY_OBJECTS = [
+    "brass barometer", "iron-gall ledger", "mahogany sextant", "wax-sealed dispatch",
+    "canvas sounding line", "vellum atlas", "copper alembic", "pocket chronometer",
+    "pressed herbarium", "oak drafting table", "slate tally board", "linen sailcloth",
+]
+
+LITERARY_WEATHER = [
+    "a sudden northeast squall", "early November frost", "heavy coastal fog", "low barometric pressure",
+    "a warm foehn wind", "drifting autumn mist", "a high spring tide", "clear sub-zero starlight",
+]
+
+LITERARY_VERBS = [
+    "recorded", "verified", "recounted", "examined", "catalogued", "measured",
+    "annotated", "reconstructed", "compared", "transcribed", "surveyed", "debated",
+]
+
 def make_prose_paragraph(seed_phrase: str, num_sentences: int) -> str:
-    chosen = [seed_phrase] + [rng.choice(LITERARY_SENTENCES) for _ in range(num_sentences)]
+    chosen = [seed_phrase]
+    for s_idx in range(num_sentences):
+        if s_idx % 2 == 0:
+            chosen.append(rng.choice(LITERARY_SENTENCES))
+        else:
+            subj = rng.choice(LITERARY_SUBJECTS)
+            verb = rng.choice(LITERARY_VERBS)
+            obj = rng.choice(LITERARY_OBJECTS)
+            place = rng.choice(LITERARY_PLACES)
+            weather = rng.choice(LITERARY_WEATHER)
+            reading = rng.randint(12, 980)
+            chosen.append(
+                f"Near the {place}, {subj} {verb} the {obj} (entry #{reading}) despite {weather}."
+            )
     return " ".join(chosen)
 
 def build_standalone_html_book(index: int, title: str, author: str, year: int) -> str:
@@ -257,6 +306,37 @@ WIKI_FACTS = [
     "Training multiple community members ensures essential operational knowledge is never lost.",
 ]
 
+WIKI_MATERIALS = [
+    "quartz sand", "limestone mortar", "copper wire", "hardwood charcoal", "beeswax",
+    "unbleached linen", "galvanized sheet", "clay brick", "sodium bicarbonate", "iron filings",
+    "distilled rainwater", "pine resin", "ceramic tile", "hemp twine", "glass tubing",
+]
+
+WIKI_CLIMATES = [
+    "arid highlands", "humid river valleys", "coastal islands", "temperate foothills",
+    "boreal timber zones", "monsoon basins", "semi-arid steppes", "sub-arctic stations",
+]
+
+WIKI_METRICS = [
+    "ambient temperature", "relative humidity", "flow velocity", "particulate turbidity",
+    "solute molarity", "compressive load", "thermal gradient", "moisture equilibrium",
+]
+
+def make_wiki_prose(topic: str, count: int) -> str:
+    sents = []
+    for k in range(count):
+        if k % 2 == 0:
+            sents.append(rng.choice(WIKI_FACTS))
+        else:
+            mat = rng.choice(WIKI_MATERIALS)
+            clim = rng.choice(WIKI_CLIMATES)
+            met = rng.choice(WIKI_METRICS)
+            val = rng.randint(5, 450)
+            sents.append(
+                f"Field trials of {topic.lower()} in {clim} monitor {met} (nominal {val} units) using {mat}."
+            )
+    return " ".join(sents)
+
 with open(wiki_xml_path, "w", encoding="utf-8") as xf:
     xf.write('<?xml version="1.0" encoding="UTF-8"?>\n')
     xf.write('<mediawiki xmlns="http://www.mediawiki.org/xml/export-0.10/" version="0.10" xml:lang="en">\n')
@@ -267,11 +347,11 @@ with open(wiki_xml_path, "w", encoding="utf-8") as xf:
         related_a = WIKI_TOPICS[(idx + 3) % len(WIKI_TOPICS)][0]
         related_b = WIKI_TOPICS[(idx + 7) % len(WIKI_TOPICS)][0]
 
-        overview_sents = " ".join(rng.choices(WIKI_FACTS, k=16))
-        process_sents = " ".join(rng.choices(WIKI_FACTS, k=18))
-        history_sents = " ".join(rng.choices(WIKI_FACTS, k=16))
+        overview_sents = make_wiki_prose(base_title, 16)
+        process_sents = make_wiki_prose(base_title, 18)
+        history_sents = make_wiki_prose(base_title, 16)
         field_notes = "\n\n".join(
-            " ".join(rng.choices(WIKI_FACTS, k=10))
+            make_wiki_prose(base_title, 10)
             for _ in range(4)
         )
 
@@ -363,7 +443,7 @@ for m in range(1, 51):
 
     step_lines = "\n".join(f"{idx + 1}. {step}" for idx, step in enumerate(MANUAL_STEPS))
     extra_sections = "\n\n".join(
-        f"### Field Check {sec}\n\n" + " ".join(rng.choices(WIKI_FACTS, k=12))
+        f"### Field Check {sec}\n\n" + make_wiki_prose(base_name, 12)
         for sec in range(1, 6)
     )
     md_path = os.path.join(subdir, f"manual_{m:02d}.md")
@@ -455,8 +535,22 @@ echo "==> Starting pergamon serve --profile pi3 on 127.0.0.1:${FREE_PORT}"
     >"${SERVER_LOG}" 2>&1 &
 SERVER_PID=$!
 
-# 5. Run health check, RSS sampling, 50 search queries, 50 read requests, assertions, and Markdown summary
-python3 - "${SERVER_PID}" "${FREE_PORT}" "${GUTENBERG_DIR}" "${WIKIPEDIA_XML}" "${MANUALS_DIR}" "${PACKS_DIR}" "${SERVER_LOG}" <<'PYEOF'
+# 5. Run health check, RSS sampling, sequential & concurrent probes, assertions, and Markdown summary
+python3 - \
+    "${SERVER_PID}" \
+    "${FREE_PORT}" \
+    "${GUTENBERG_DIR}" \
+    "${WIKIPEDIA_XML}" \
+    "${MANUALS_DIR}" \
+    "${PACKS_DIR}" \
+    "${SERVER_LOG}" \
+    "${MAX_RSS_MB}" \
+    "${MAX_SEARCH_P95_MS}" \
+    "${MAX_READ_P95_MS}" \
+    "${MAX_CONCURRENT_P95_MS}" \
+    "${CONCURRENT_WORKERS}" \
+    "${CONCURRENT_REQS_PER_WORKER}" <<'PYEOF'
+import concurrent.futures
 import os
 import platform
 import sqlite3
@@ -472,6 +566,12 @@ wiki_xml_path = sys.argv[4]
 manuals_dir = sys.argv[5]
 packs_dir = sys.argv[6]
 server_log = sys.argv[7]
+rss_limit_mb = float(sys.argv[8])
+max_search_p95_ms = float(sys.argv[9])
+max_read_p95_ms = float(sys.argv[10])
+max_concurrent_p95_ms = float(sys.argv[11])
+concurrent_workers = int(sys.argv[12])
+concurrent_reqs_per_worker = int(sys.argv[13])
 
 base_url = f"http://127.0.0.1:{port}"
 
@@ -612,29 +712,60 @@ for pid, slug in selected_reads:
             sys.exit(1)
     read_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
 
+# Concurrent multi-worker mixed probe (CONCURRENT_WORKERS x CONCURRENT_REQS_PER_WORKER)
+def run_worker(worker_id: int) -> list[float]:
+    latencies: list[float] = []
+    for req_i in range(concurrent_reqs_per_worker):
+        idx = (worker_id * concurrent_reqs_per_worker + req_i)
+        if req_i % 2 == 0:
+            q = SEARCH_QUERIES[idx % len(SEARCH_QUERIES)]
+            url = f"{base_url}/search?q={urllib.parse.quote(q)}"
+        else:
+            pid, slug = selected_reads[idx % len(selected_reads)]
+            url = f"{base_url}/read/{urllib.parse.quote(pid)}/{urllib.parse.quote(slug)}"
+        t0 = time.perf_counter()
+        with urllib.request.urlopen(url, timeout=15) as resp:
+            body = resp.read()
+            if resp.status != 200 or not body:
+                raise RuntimeError(f"worker {worker_id} got HTTP {resp.status} for {url}")
+        latencies.append((time.perf_counter() - t0) * 1000.0)
+    return latencies
+
+concurrent_latencies_ms: list[float] = []
+with concurrent.futures.ThreadPoolExecutor(max_workers=concurrent_workers) as pool:
+    futures = [pool.submit(run_worker, w) for w in range(concurrent_workers)]
+    for fut in futures:
+        concurrent_latencies_ms.extend(fut.result())
+
 post_rss_kb, post_hwm_kb = read_proc_mem_kb(server_pid)
 
 search_p50 = percentile(search_latencies_ms, 50)
 search_p95 = percentile(search_latencies_ms, 95)
 read_p50 = percentile(read_latencies_ms, 50)
 read_p95 = percentile(read_latencies_ms, 95)
+conc_p50 = percentile(concurrent_latencies_ms, 50)
+conc_p95 = percentile(concurrent_latencies_ms, 95)
+total_conc_reqs = len(concurrent_latencies_ms)
 
 idle_rss_mb = idle_rss_kb / 1024.0
 post_rss_mb = post_rss_kb / 1024.0
 post_hwm_mb = post_hwm_kb / 1024.0
-rss_limit_mb = 64.0
 
 total_docs = sum(p[1] for p in pack_stats)
 total_raw = sum(p[2] for p in pack_stats)
 total_perg = sum(p[3] for p in pack_stats)
 total_ratio = total_raw / total_perg if total_perg > 0 else 0.0
 
+arch = platform.machine()
+arch_note = "reference non-Pi host" if arch in ("x86_64", "AMD64") else f"target host ({arch})"
+
 print()
-print("## Pergamon Starter Corpus Benchmark Summary (PGM-603)")
+print("## Pergamon Starter Corpus Benchmark Summary (PGM-603 / PGM-702)")
 print()
-print(f"- **Host**: `{platform.system()} {platform.machine()}` (`{platform.release()}`)")
+print(f"- **Host**: `{platform.system()} {arch}` (`{platform.release()}`) — *{arch_note}*")
 print("- **Server Profile**: `pi3` (`worker_threads=2`, `sqlite_cache_kb=2048`, `block_lru_mb=4`, `max_open_packs=10`)")
-print("- **Corpus**: 100% synthetic local corpus (100 Gutenberg HTML/EPUB books, 200 Wikipedia articles, 50 Manuals + SVG diagrams)")
+print("- **Corpus**: 100% synthetic local corpus with diversified vocabulary (100 Gutenberg HTML/EPUB books, 200 Wikipedia articles, 50 Manuals + SVG diagrams)")
+print("- **Compression Note**: Synthetic paragraphs share vocabulary templates, yielding higher solid-block deduplication than real natural-language corpora (typical real prose: 3x-6x solid-block, 2.5x-5x overall with FTS5).")
 print()
 print("### 1. Pack Size & Compression Ratio")
 print()
@@ -646,24 +777,36 @@ print(f"| **Total** | **{total_docs}** | **{fmt_bytes(total_raw)}** | **{fmt_byt
 print()
 print("### 2. Runtime Latency & Memory (`--profile pi3`)")
 print()
-print("| Metric | Measured | Pi 3 Budget | Status |")
+print("| Metric | Measured | Budget | Status |")
 print("| --- | ---: | ---: | :---: |")
-print(f"| Idle RSS (`VmRSS`) | {idle_rss_mb:.2f} MiB | < 64.00 MiB | {'PASS' if idle_rss_mb < rss_limit_mb else 'FAIL'} |")
-print(f"| Post-load RSS (`VmRSS`) | {post_rss_mb:.2f} MiB | < 64.00 MiB | {'PASS' if post_rss_mb < rss_limit_mb else 'FAIL'} |")
-print(f"| Peak RSS (`VmHWM`) | {post_hwm_mb:.2f} MiB | < 64.00 MiB | {'PASS' if post_hwm_mb < rss_limit_mb else 'FAIL'} |")
-print(f"| `/search?q=...` p50 (50 queries) | {search_p50:.2f} ms | — | OK |")
-print(f"| `/search?q=...` p95 (50 queries) | {search_p95:.2f} ms | — | OK |")
-print(f"| `/read/<pack>/<slug>` p50 (50 reads) | {read_p50:.2f} ms | — | OK |")
-print(f"| `/read/<pack>/<slug>` p95 (50 reads) | {read_p95:.2f} ms | — | OK |")
+print(f"| Idle RSS (`VmRSS`) | {idle_rss_mb:.2f} MiB | < {rss_limit_mb:.2f} MiB | {'PASS' if idle_rss_mb < rss_limit_mb else 'FAIL'} |")
+print(f"| Post-load RSS (`VmRSS`) | {post_rss_mb:.2f} MiB | < {rss_limit_mb:.2f} MiB | {'PASS' if post_rss_mb < rss_limit_mb else 'FAIL'} |")
+print(f"| Peak RSS (`VmHWM`) | {post_hwm_mb:.2f} MiB | < {rss_limit_mb:.2f} MiB | {'PASS' if post_hwm_mb < rss_limit_mb else 'FAIL'} |")
+print(f"| `/search?q=...` p50 (50 seq queries) | {search_p50:.2f} ms | — | OK |")
+print(f"| `/search?q=...` p95 (50 seq queries) | {search_p95:.2f} ms | <= {max_search_p95_ms:.1f} ms | {'PASS' if search_p95 <= max_search_p95_ms else 'FAIL'} |")
+print(f"| `/read/<pack>/<slug>` p50 (50 seq reads) | {read_p50:.2f} ms | — | OK |")
+print(f"| `/read/<pack>/<slug>` p95 (50 seq reads) | {read_p95:.2f} ms | <= {max_read_p95_ms:.1f} ms | {'PASS' if read_p95 <= max_read_p95_ms else 'FAIL'} |")
+print(f"| Concurrent mixed p50 ({concurrent_workers}w x {concurrent_reqs_per_worker} = {total_conc_reqs} reqs) | {conc_p50:.2f} ms | — | OK |")
+print(f"| Concurrent mixed p95 ({concurrent_workers}w x {concurrent_reqs_per_worker} = {total_conc_reqs} reqs) | {conc_p95:.2f} ms | <= {max_concurrent_p95_ms:.1f} ms | {'PASS' if conc_p95 <= max_concurrent_p95_ms else 'FAIL'} |")
 print()
 
+failures: list[str] = []
 if idle_rss_mb >= rss_limit_mb or post_rss_mb >= rss_limit_mb or post_hwm_mb >= rss_limit_mb:
-    print(
-        f"ERROR: RSS budget exceeded (< {rss_limit_mb:.0f} MiB): "
-        f"idle={idle_rss_mb:.2f} MiB, post={post_rss_mb:.2f} MiB, peak={post_hwm_mb:.2f} MiB",
-        file=sys.stderr,
+    failures.append(
+        f"RSS budget exceeded (< {rss_limit_mb:.0f} MiB): "
+        f"idle={idle_rss_mb:.2f} MiB, post={post_rss_mb:.2f} MiB, peak={post_hwm_mb:.2f} MiB"
     )
+if search_p95 > max_search_p95_ms:
+    failures.append(f"Sequential search p95 {search_p95:.2f} ms exceeded MAX_SEARCH_P95_MS={max_search_p95_ms:.1f} ms")
+if read_p95 > max_read_p95_ms:
+    failures.append(f"Sequential read p95 {read_p95:.2f} ms exceeded MAX_READ_P95_MS={max_read_p95_ms:.1f} ms")
+if conc_p95 > max_concurrent_p95_ms:
+    failures.append(f"Concurrent mixed p95 {conc_p95:.2f} ms exceeded MAX_CONCURRENT_P95_MS={max_concurrent_p95_ms:.1f} ms")
+
+if failures:
+    for msg in failures:
+        print(f"ERROR: {msg}", file=sys.stderr)
     sys.exit(1)
 
-print("PASS: All packs verified and Pi 3 RSS budget (< 64 MiB) satisfied.")
+print("PASS: All packs verified, RSS budget satisfied, and sequential + concurrent p95 latency budgets met.")
 PYEOF

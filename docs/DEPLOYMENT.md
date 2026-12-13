@@ -4,31 +4,40 @@ This guide covers installing Pergamon as a hardened, low-footprint systemd servi
 
 ---
 
-## 1. Install the Static Binary
+## 1. Install the Static Binaries
 
-Choose the static Linux binary matching your host architecture:
+Each GitHub Release tarball ships both static Linux binaries (`pergamon` and `pergamon-get`) plus `SHA256SUMS.txt`. Choose the archive matching your host architecture:
 
-| Target | Hardware Examples | Binary |
+| Target | Hardware Examples | Release Archive |
 | :--- | :--- | :--- |
-| `armv7` | Raspberry Pi 2 / Pi 3 / Pi Zero 2 W (32-bit OS) | `pergamon-linux-armv7` |
-| `aarch64` | Raspberry Pi 3 / 4 / 5 / Pi Zero 2 W (64-bit OS), ARM64 SBCs | `pergamon-linux-aarch64` |
-| `x86_64` | Mini PCs, laptops, homelab servers | `pergamon-linux-x86_64` |
+| `armv7-unknown-linux-musleabihf` | Raspberry Pi 2 / Pi 3 / Pi Zero 2 W (32-bit OS) | `pergamon-<version>-armv7-unknown-linux-musleabihf.tar.gz` |
+| `aarch64-unknown-linux-musl` | Raspberry Pi 3 / 4 / 5 / Pi Zero 2 W (64-bit OS), ARM64 SBCs | `pergamon-<version>-aarch64-unknown-linux-musl.tar.gz` |
+| `x86_64-unknown-linux-musl` | Mini PCs, laptops, homelab servers | `pergamon-<version>-x86_64-unknown-linux-musl.tar.gz` |
 
-Check your architecture with `uname -m`, then install the binary to `/usr/local/bin/pergamon`:
+Check your architecture with `uname -m`, verify the tarball against `SHA256SUMS.txt`, extract it, and install both `pergamon` and `pergamon-get` to `/usr/local/bin/`:
 
 ```bash
 # Example for 64-bit Raspberry Pi OS (aarch64)
-sudo install -m 0755 pergamon-linux-aarch64 /usr/local/bin/pergamon
+VERSION="v0.1.0"
+TARGET="aarch64-unknown-linux-musl"
+ARCHIVE="pergamon-${VERSION}-${TARGET}.tar.gz"
+
+sha256sum -c --ignore-missing SHA256SUMS.txt
+tar -xzf "${ARCHIVE}"
+sudo install -m 0755 "pergamon-${VERSION}-${TARGET}/pergamon" /usr/local/bin/pergamon
+sudo install -m 0755 "pergamon-${VERSION}-${TARGET}/pergamon-get" /usr/local/bin/pergamon-get
 
 # Verify the installation
 pergamon --version
+pergamon-get --help
 ```
 
 If building from source on the target (or cross-compiling):
 
 ```bash
-cargo build --release --bin pergamon
+cargo build --release --bin pergamon --bin pergamon-get
 sudo install -m 0755 target/release/pergamon /usr/local/bin/pergamon
+sudo install -m 0755 target/release/pergamon-get /usr/local/bin/pergamon-get
 ```
 
 ---
@@ -45,17 +54,21 @@ sudo useradd \
   pergamon
 ```
 
-Create `/etc/pergamon/pergamon.toml` (starting from `pergamon.example.toml`):
+Create `/etc/pergamon/pergamon.toml` (starting from `pergamon.example.toml`). For any LAN-exposed or off-grid hotspot deployment, set `[server] admin_token` (a random 32-hex secret) to gate `/admin/*` endpoints (rescan, model verification, sneakernet sync import/export):
 
 ```bash
 sudo mkdir -p /etc/pergamon
-sudo tee /etc/pergamon/pergamon.toml >/dev/null <<'EOF'
+ADMIN_TOKEN="$(openssl rand -hex 16)"
+sudo tee /etc/pergamon/pergamon.toml >/dev/null <<EOF
 # Hardware profile presets: "pi-zero", "pi3", "pi4", "pi5", "desktop"
 profile = "pi3"
 
 [server]
 bind = "0.0.0.0"
 port = 8080
+# Protects /admin/* via web unlock cookie, Authorization: Bearer, or X-Pergamon-Admin-Token.
+# Can also be supplied via PERGAMON_ADMIN_TOKEN.
+admin_token = "${ADMIN_TOKEN}"
 
 [storage]
 packs_dir = "/mnt/pergamon/packs"
@@ -68,7 +81,10 @@ timeout_secs = 60
 EOF
 sudo chown -R root:pergamon /etc/pergamon
 sudo chmod 0640 /etc/pergamon/pergamon.toml
+printf 'Saved Pergamon admin token: %s\n' "${ADMIN_TOKEN}"
 ```
+
+Keep `/etc/pergamon/pergamon.toml` at mode `0640` (`root:pergamon`) whenever `admin_token` is configured. `pergamon config show` automatically redacts `server.admin_token` in its output.
 
 Validate the resolved configuration before starting the service:
 
@@ -160,9 +176,9 @@ You should see `Pergamon Offline Library` advertised on port `8080` with TXT rec
 
 Pergamon is designed to share a Raspberry Pi with `ember native` or other always-on LAN services without starving them of CPU, I/O, or RAM:
 
-- **Memory ceiling**: `MemoryHigh=96M` throttles gently and `MemoryMax=128M` enforces a hard cgroup cap.
+- **Memory ceiling**: `MemoryHigh=96M` throttles gently and `MemoryMax=128M` enforces a hard cgroup cap on Pi Zero / Pi 3 (scale `MemoryMax` to `256M` on Pi 4 or `512M` on Pi 5/desktop).
 - **CPU & I/O courtesy**: `Nice=10`, `IOSchedulingClass=best-effort`, and `IOSchedulingPriority=6` yield to higher-priority interactive workloads.
-- **Read-only packs**: `ProtectSystem=strict` + `ReadOnlyPaths=/mnt/pergamon/packs` prevents accidental writes to your archive.
+- **Read-only packs & models**: `ProtectSystem=strict` + `ReadOnlyPaths=-/mnt/pergamon/packs -/mnt/pergamon/models` prevents accidental writes to your archive while tolerating optional directories that do not exist yet.
 
 ### Port Assignment
 
@@ -346,7 +362,16 @@ tier = "tier2"
 endpoint = "http://127.0.0.1:11434"
 model = "qwen2.5-1.5b-instruct-q4_k_m"
 timeout_secs = 60
+
+# Optional (Tier 3/4 hybrid semantic search with .perg-vec sidecars):
+# Point to a dedicated local HTTP embedding server (e.g., llama-server --embeddings
+# on port 11435) if your chat endpoint does not serve an embedding model.
+# Environment overrides: PERGAMON_KEEPER_EMBEDDING_ENDPOINT, PERGAMON_KEEPER_EMBEDDING_MODEL
+# embedding_endpoint = "http://127.0.0.1:11435"
+# embedding_model = "nomic-embed-text-v1.5"
 ```
+
+Note that `endpoint` and `embedding_endpoint` must use `http://` (local loopback or trusted LAN) and when `embedding_model` is configured, its model name should match the model used to generate your `.perg-vec` sidecars.
 
 Then reload and start:
 

@@ -35,8 +35,8 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Build static binary
-        run: cargo zigbuild --release --bin pergamon --target ${{ matrix.target }}
+      - name: Build static binaries
+        run: cargo zigbuild --release --bin pergamon --bin pergamon-get --target ${{ matrix.target }}
 
       - name: Package
         env:
@@ -47,7 +47,7 @@ jobs:
           name="pergamon-${REF_NAME}-${TARGET}"
           stage="dist/${name}"
           mkdir -p "${stage}"
-          cp "target/${TARGET}/release/pergamon" "${stage}/"
+          cp "target/${TARGET}/release/pergamon" "target/${TARGET}/release/pergamon-get" "${stage}/"
           cp LICENSE README.md "${stage}/"
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           rm -rf "${stage}"

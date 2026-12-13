@@ -328,3 +328,40 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 - **Scope**: Build lightweight static web app (hostable on GitHub Pages / `pergamon.org`) implementing the 5-step onboarding wizard (Hardware -> Storage Budget -> Corpus Pillars & Media Tier -> Region & Languages -> AI Keeper Tier) with live size meter, outputting `ark-manifest.toml`, the one-line `pergamon-get` command, and optional Pi image recipe.
 - **Acceptance Criteria**:
   - Selecting Pi 3 + 500GB + Region + Tier 1 Micro Keeper outputs a valid, self-consistent `ark-manifest.toml` that `pergamon-get` executes end-to-end.
+
+---
+
+## Section 7 — Production Hardening & Full-Scale Review Remediation
+
+### `[ ]` PGM-701 — Core Config, Complete `.perg` Verification, Streaming `PackWriter`, `SharedBlockCache` & Distribution Core
+- **Priority**: `P0` · **Size**: `L` · **Depends on**: `PGM-104`, `PGM-604`, `PGM-605`
+- **Scope**: Add `admin_token` and Keeper embedding config fields; enforce decompression allocation caps, bi-directional `integrity_chunks` + `table:*` + `map:*` verification, SQLite-staged streaming `PackWriter` with deterministic 32 MiB dictionary reservoir sampling, global `SharedBlockCache`, B-tree taxon range queries, and safe FTS5 sanitization; harden `.perg-vec` norm validation, deterministic Bencode catalog signing, `<pack>.media/*` distribution, Ed25519 `ArkManifest` verification, and isolated `aria2c` temp staging.
+
+### `[x]` PGM-702 — Release Pipeline, Systemd Hardening, Bookworm Hotspot/Captive Portal, Kiosk & Benchmark Harness
+- **Priority**: `P0` · **Size**: `M` · **Depends on**: `PGM-004`, `PGM-601`, `PGM-602`, `PGM-603`
+- **Scope**: Ship `pergamon-get` in `release.yml`, add JS/catalog CI checks, harden systemd mount namespaces and USB mount guards, make Ark Hotspot NetworkManager-safe on Debian Bookworm with periodic upstream Wi-Fi recovery and RFC-compliant captive DNS TTLs, install missing kiosk display packages with `/var/cache` profile storage, and add concurrent latency gates to `benchmark_corpus.sh`.
+
+### `[ ]` PGM-703 — `library.db` WAL Read Pool, Streaming Uploads, `FlateDecode` PDFs, XSS Fix & Framed `.perg-delta` Sync
+- **Priority**: `P0` · **Size**: `L` · **Depends on**: `PGM-701`, `PGM-405`, `PGM-406`
+- **Scope**: Add WAL read connection pool + `Immediate` write transactions, idempotent `conflict_parent_rev_id` and private-upload migrations, path-streamed uploads with ZIP EOCD bounds and `/FlateDecode` PDF text extraction, shared `is_safe_url` Markdown XSS fix, single-pass `apply_inline_highlights`, PIN brute-force backoff, and constant-RAM streaming framed `.perg-delta` sync with true 2-parent conflict DAG merging.
+
+### `[ ]` PGM-704 — "Build Your Ark" Web Configurator Alignment, Bookworm `cloud-init.yaml` & Catalog Hygiene
+- **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-701`, `PGM-702`
+- **Scope**: Align web configurator paths (`/mnt/pergamon`), Keeper port (`11434`), `.media/` & `.gguf` entries, Ed25519 public key support, sample-catalog notice banner and open-license metadata, and generate a bootable Bookworm-compatible `cloud-init.yaml` matching `deploy/appliance/`.
+
+### `[ ]` PGM-705 — Pack Builders: Heading IDs, `/asset/` Rewriting, SVG/HTML5 Sanitization, `FlateDecode` Manuals & Streaming Ingestion
+- **Priority**: `P0` · **Size**: `L` · **Depends on**: `PGM-701`
+- **Scope**: Inject heading `id`s matching `toc_json`, rewrite relative `<img src>` to `/asset/{pack_id}/...` in `folder` and `gutenberg` builders (with EPUB cover/chapter figures), sanitize SVGs and harden `distill.rs` MathML/script states, decompress `/FlateDecode` PDF streams in `manuals.rs`, stream `stackexchange.rs` via on-disk SQLite and `maps.rs` line-by-line, and register `.perg-map` integrity hashes.
+
+### `[ ]` PGM-706 — Keeper AI Embedding/Safety/SSE Hardening & Offline 2D Canvas PMTiles v3 Map Viewer
+- **Priority**: `P1` · **Size**: `L` · **Depends on**: `PGM-701`, `PGM-703`
+- **Scope**: Wire separate `embedding_endpoint`/`embedding_model` and sidecar model verification, canonical safety banners + RAG `keeper`-tag exclusion, HTTP/SSE protocol & singleflight probe fixes, eliminate the `GET /maps` 2,750-query storm, and add a progressive 100% offline zero-dependency 2D Canvas PMTiles v3 MVT/raster map renderer.
+
+### `[ ]` PGM-707 — Server Security Middleware, True LRU `PackRegistry`, Concurrent Search, Streaming Routes & Base64 Field Sheets
+- **Priority**: `P0` · **Size**: `L` · **Depends on**: `PGM-701`, `PGM-703`, `PGM-706`
+- **Scope**: Enforce zero-buffering CSRF protection, global CSP/`nosniff`, and optional `[server] admin_token` auth; upgrade `PackRegistry` to catalog all packs behind a bounded LRU `PackReader` pool + `SharedBlockCache`; offload sync I/O via `spawn_blocking`; stream `/upload` (with HTTP `206` `/uploads/{id}/raw`) and `/admin/sync/*`; inline base64 diagrams in field-sheet exports; add captive-portal probe redirects, `/admin` disk usage, and E-Ink/typography fixes.
+
+### `[ ]` PGM-708 — `pergamon build-vec` CLI Builder, Redacted `config show`, `pergamon-get` Ed25519 Flags & End-to-End Tests
+- **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-701`, `PGM-705`, `PGM-707`
+- **Scope**: Redact `admin_token` in `pergamon config show`, add `pergamon build-vec` CLI subcommand to generate verified `.perg-vec` sidecars against local `/v1/embeddings` servers, and wire `--public-key` and `--target-mount` flags into `pergamon-get` with end-to-end integration tests.
+

@@ -9,7 +9,7 @@
 #   - pergamon-ark-hotspot.service (optional --hotspot: 30s off-grid Wi-Fi AP fallback)
 #
 # Usage:
-#   sudo ./setup-appliance.sh [--kiosk] [--hotspot] [--port 8080] [--drive-label PERGAMON]
+#   sudo ./setup-appliance.sh [--kiosk] [--hotspot] [--port 8080] [--drive-label PERGAMON] [--wifi-country US]
 
 set -euo pipefail
 
@@ -23,9 +23,12 @@ PERGAMON_PROFILE="pi3"
 DRIVE_LABEL="PERGAMON"
 MOUNT_POINT="/mnt/pergamon"
 SERVICE_USER="pergamon"
+KIOSK_USER="pergamon-kiosk"
 PERGAMON_BIN="/usr/local/bin/pergamon"
 CONFIG_DIR="/etc/pergamon"
 LIBEXEC_DIR="/usr/local/libexec/pergamon"
+ARK_WIFI_COUNTRY="${ARK_WIFI_COUNTRY:-US}"
+GENERATED_ADMIN_TOKEN=""
 
 usage() {
   cat <<'EOF'
@@ -34,6 +37,7 @@ Usage: setup-appliance.sh [OPTIONS]
 Options:
   --kiosk                Enable full-screen Chromium kiosk on local HDMI/touchscreen
   --hotspot              Enable 30s off-grid "Ark Hotspot" (PERGAMON-LIBRARY AP + captive portal)
+  --wifi-country <CC>    2-letter ISO 3166-1 Wi-Fi regulatory domain for hostapd (default: US or $ARK_WIFI_COUNTRY)
   --port <N>             TCP port for Pergamon HTTP server (default: 8080)
   --drive-label <LABEL>  Filesystem label to auto-mount at /mnt/pergamon (default: PERGAMON)
   --bind <ADDR>          Bind address for Pergamon server (default: 0.0.0.0)
@@ -63,6 +67,15 @@ parse_args() {
         ;;
       --hotspot)
         ENABLE_HOTSPOT=1
+        shift
+        ;;
+      --wifi-country)
+        [[ $# -ge 2 ]] || die "--wifi-country requires a 2-letter country code"
+        ARK_WIFI_COUNTRY="$2"
+        shift 2
+        ;;
+      --wifi-country=*)
+        ARK_WIFI_COUNTRY="${1#*=}"
         shift
         ;;
       --port)
@@ -126,6 +139,28 @@ parse_args() {
     die "Invalid --drive-label '${DRIVE_LABEL}': must be non-empty without whitespace"
   fi
 
+  MOUNT_POINT="${MOUNT_POINT%/}"
+  if [[ -z "${MOUNT_POINT}" ]] || [[ "${MOUNT_POINT}" != /* ]] || [[ "${MOUNT_POINT}" =~ [[:space:]\'\"[:cntrl:]] ]]; then
+    die "Invalid --mount-point '${MOUNT_POINT}': must be a non-root absolute path without whitespace, quotes, or control characters"
+  fi
+
+  if ! [[ "${SERVICE_USER}" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+    die "Invalid --user '${SERVICE_USER}': must match ^[a-z_][a-z0-9_-]*$"
+  fi
+
+  if [[ -z "${PERGAMON_BIN}" ]] || [[ "${PERGAMON_BIN}" != /* ]] || [[ "${PERGAMON_BIN}" =~ [[:space:]\'\"[:cntrl:]] ]]; then
+    die "Invalid --binary '${PERGAMON_BIN}': must be an absolute path without whitespace, quotes, or control characters"
+  fi
+
+  if [[ -z "${PERGAMON_BIND}" ]] || [[ "${PERGAMON_BIND}" =~ [[:space:]\'\"[:cntrl:]] ]]; then
+    die "Invalid --bind '${PERGAMON_BIND}': must be non-empty without whitespace, quotes, or control characters"
+  fi
+
+  ARK_WIFI_COUNTRY="$(printf '%s' "${ARK_WIFI_COUNTRY}" | tr '[:lower:]' '[:upper:]')"
+  if ! [[ "${ARK_WIFI_COUNTRY}" =~ ^[A-Z]{2}$ ]]; then
+    die "Invalid --wifi-country '${ARK_WIFI_COUNTRY}': expected 2-letter ISO code (e.g., US, GB, DE)"
+  fi
+
   case "${PERGAMON_PROFILE}" in
     pi-zero|pi3|pi4|pi5|desktop) ;;
     *) die "Invalid --profile '${PERGAMON_PROFILE}': expected pi-zero, pi3, pi4, pi5, or desktop" ;;
@@ -138,17 +173,83 @@ ensure_root() {
   fi
 }
 
+install_packages() {
+  if ! command -v apt-get >/dev/null 2>&1; then
+    return 0
+  fi
+
+  local pkgs=()
+  if (( ENABLE_KIOSK == 1 )); then
+    pkgs+=(cage xinit xserver-xorg curl)
+    if apt-cache show chromium >/dev/null 2>&1; then
+      pkgs+=(chromium)
+    elif apt-cache show chromium-browser >/dev/null 2>&1; then
+      pkgs+=(chromium-browser)
+    else
+      pkgs+=(chromium)
+    fi
+  fi
+
+  if (( ENABLE_HOTSPOT == 1 )); then
+    pkgs+=(hostapd dnsmasq iptables rfkill iw)
+  fi
+
+  if (( ${#pkgs[@]} == 0 )); then
+    return 0
+  fi
+
+  local missing=()
+  local pkg
+  for pkg in "${pkgs[@]}"; do
+    if ! dpkg -s "${pkg}" >/dev/null 2>&1; then
+      missing+=("${pkg}")
+    fi
+  done
+
+  if (( ${#missing[@]} == 0 )); then
+    log "All required appliance packages are already installed."
+    return 0
+  fi
+
+  log "Installing missing packages: ${missing[*]}..."
+  DEBIAN_FRONTEND=noninteractive apt-get update -qq || log "Warning: apt-get update failed (offline?); attempting install from local cache."
+  if ! DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}"; then
+    # Fallback for older Debian/RPi OS images where chromium is packaged as chromium-browser
+    if (( ENABLE_KIOSK == 1 )) && printf '%s\n' "${missing[@]}" | grep -qx 'chromium'; then
+      local fallback=()
+      for pkg in "${missing[@]}"; do
+        if [[ "${pkg}" == "chromium" ]]; then
+          fallback+=(chromium-browser)
+        else
+          fallback+=("${pkg}")
+        fi
+      done
+      log "Retrying package installation with chromium-browser fallback..."
+      DEBIAN_FRONTEND=noninteractive apt-get install -y "${fallback[@]}" || die "Failed to install required packages: ${missing[*]}"
+    else
+      die "Failed to install required packages: ${missing[*]}"
+    fi
+  fi
+}
+
 ensure_user() {
   if ! id -u "${SERVICE_USER}" >/dev/null 2>&1; then
     log "Creating system user '${SERVICE_USER}'..."
     useradd --system --create-home --home-dir "/var/lib/pergamon" --shell /usr/sbin/nologin "${SERVICE_USER}"
   fi
 
+  # Run the kiosk browser under a separate unprivileged user so Chromium never
+  # has group read access to /etc/pergamon/pergamon.toml (admin_token) or write
+  # access to library.db.
   if (( ENABLE_KIOSK == 1 )); then
+    if ! id -u "${KIOSK_USER}" >/dev/null 2>&1; then
+      log "Creating isolated kiosk user '${KIOSK_USER}'..."
+      useradd --system --create-home --home-dir "/var/lib/pergamon-kiosk" --shell /usr/sbin/nologin "${KIOSK_USER}"
+    fi
     local grp
     for grp in video render input tty; do
       if getent group "${grp}" >/dev/null 2>&1; then
-        usermod -aG "${grp}" "${SERVICE_USER}"
+        usermod -aG "${grp}" "${KIOSK_USER}"
       fi
     done
   fi
@@ -157,8 +258,18 @@ ensure_user() {
 ensure_directories() {
   install -d -m 0755 "${CONFIG_DIR}" "${LIBEXEC_DIR}" "${MOUNT_POINT}"
   install -d -m 0750 -o "${SERVICE_USER}" -g "${SERVICE_USER}" /var/lib/pergamon
-  install -d -m 0755 -o "${SERVICE_USER}" -g "${SERVICE_USER}" \
-    "${MOUNT_POINT}/packs" "${MOUNT_POINT}/data" "${MOUNT_POINT}/models"
+  if (( ENABLE_KIOSK == 1 )); then
+    install -d -m 0750 -o "${KIOSK_USER}" -g "${KIOSK_USER}" /var/lib/pergamon-kiosk
+  fi
+
+  # Never create packs/data/models directly on the microSD rootfs when the USB
+  # library drive is not mounted; pergamon.service checks mountpoint before start.
+  if mountpoint -q "${MOUNT_POINT}"; then
+    install -d -m 0755 -o "${SERVICE_USER}" -g "${SERVICE_USER}" \
+      "${MOUNT_POINT}/packs" "${MOUNT_POINT}/data" "${MOUNT_POINT}/models"
+  else
+    log "Note: ${MOUNT_POINT} is not mounted yet; skipping subdirectory creation to avoid writing to microSD rootfs."
+  fi
 }
 
 install_assets() {
@@ -171,6 +282,7 @@ install_assets() {
   install -m 0755 "${SCRIPT_DIR}/kiosk-launch.sh" "${LIBEXEC_DIR}/kiosk-launch.sh"
   install -m 0755 "${SCRIPT_DIR}/ark-hotspot-fallback.sh" "${LIBEXEC_DIR}/ark-hotspot-fallback.sh"
   install -m 0644 "${SCRIPT_DIR}/hostapd.conf" "${CONFIG_DIR}/hostapd.conf"
+  sed -i "s/^country_code=.*/country_code=${ARK_WIFI_COUNTRY}/" "${CONFIG_DIR}/hostapd.conf"
   install -m 0644 "${SCRIPT_DIR}/dnsmasq-captive.conf" "${CONFIG_DIR}/dnsmasq-captive.conf"
 }
 
@@ -199,6 +311,14 @@ configure_fstab() {
   fi
 }
 
+generate_admin_token() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 16
+  else
+    od -An -tx1 -N16 /dev/urandom | tr -d ' \n'
+  fi
+}
+
 write_config_files() {
   log "Writing ${CONFIG_DIR}/appliance.env and ${CONFIG_DIR}/pergamon.toml..."
 
@@ -210,12 +330,17 @@ PERGAMON_PORT=${PERGAMON_PORT}
 PERGAMON_PACKS_DIR=${MOUNT_POINT}/packs
 PERGAMON_DATA_DIR=${MOUNT_POINT}/data
 PERGAMON_MODELS_DIR=${MOUNT_POINT}/models
+ARK_WIFI_COUNTRY=${ARK_WIFI_COUNTRY}
 ARK_HOSTAPD_CONF=${CONFIG_DIR}/hostapd.conf
 ARK_DNSMASQ_CONF=${CONFIG_DIR}/dnsmasq-captive.conf
 EOF
   chmod 0644 "${CONFIG_DIR}/appliance.env"
 
   if [[ ! -f "${CONFIG_DIR}/pergamon.toml" ]]; then
+    GENERATED_ADMIN_TOKEN="$(generate_admin_token)"
+    # Pre-create with 0640 root:<SERVICE_USER> before writing admin_token so there
+    # is never a world-readable creation window.
+    install -m 0640 -o root -g "${SERVICE_USER}" /dev/null "${CONFIG_DIR}/pergamon.toml"
     cat > "${CONFIG_DIR}/pergamon.toml" <<EOF
 # Pergamon Appliance configuration
 # Runtime overrides from /etc/pergamon/appliance.env take precedence.
@@ -225,6 +350,8 @@ profile = "${PERGAMON_PROFILE}"
 [server]
 bind = "${PERGAMON_BIND}"
 port = ${PERGAMON_PORT}
+# Protects /admin/* endpoints (rescan, model verification, sneakernet sync).
+admin_token = "${GENERATED_ADMIN_TOKEN}"
 
 [storage]
 packs_dir = "${MOUNT_POINT}/packs"
@@ -235,7 +362,32 @@ models_dir = "${MOUNT_POINT}/models"
 enabled = false
 timeout_secs = 60
 EOF
-    chmod 0644 "${CONFIG_DIR}/pergamon.toml"
+  else
+    if ! grep -Eq '^[[:space:]]*admin_token[[:space:]]*=' "${CONFIG_DIR}/pergamon.toml"; then
+      GENERATED_ADMIN_TOKEN="$(generate_admin_token)"
+      local tmp_cfg
+      tmp_cfg="$(mktemp "${CONFIG_DIR}/.pergamon.toml.XXXXXX")"
+      chown "root:${SERVICE_USER}" "${tmp_cfg}"
+      chmod 0640 "${tmp_cfg}"
+      awk -v tok="${GENERATED_ADMIN_TOKEN}" '
+        BEGIN { inserted = 0 }
+        { print }
+        !inserted && /^[[:space:]]*\[server\][[:space:]]*$/ {
+          print "admin_token = \"" tok "\""
+          inserted = 1
+        }
+        END {
+          if (!inserted) {
+            print ""
+            print "[server]"
+            print "admin_token = \"" tok "\""
+          }
+        }
+      ' "${CONFIG_DIR}/pergamon.toml" > "${tmp_cfg}"
+      mv "${tmp_cfg}" "${CONFIG_DIR}/pergamon.toml"
+    fi
+    chown "root:${SERVICE_USER}" "${CONFIG_DIR}/pergamon.toml"
+    chmod 0640 "${CONFIG_DIR}/pergamon.toml"
   fi
 }
 
@@ -258,6 +410,23 @@ EOF
   fi
 }
 
+profile_memory_limits() {
+  case "${PERGAMON_PROFILE}" in
+    pi-zero|pi3)
+      MEMORY_HIGH="96M"
+      MEMORY_MAX="128M"
+      ;;
+    pi4)
+      MEMORY_HIGH="192M"
+      MEMORY_MAX="256M"
+      ;;
+    pi5|desktop)
+      MEMORY_HIGH="384M"
+      MEMORY_MAX="512M"
+      ;;
+  esac
+}
+
 write_systemd_units() {
   log "Writing systemd units (pergamon.service, pergamon-kiosk.service, pergamon-ark-hotspot.service)..."
 
@@ -268,25 +437,31 @@ write_systemd_units() {
     mount_unit="$(printf '%s' "${MOUNT_POINT#/}" | tr '/' '-').mount"
   fi
 
+  profile_memory_limits
+
   cat > /etc/systemd/system/pergamon.service <<EOF
 [Unit]
 Description=Pergamon Offline Survival & Reference Library Server
 Documentation=https://github.com/pergamon-project/pergamon
 After=local-fs.target network.target ${mount_unit}
+RequiresMountsFor=${MOUNT_POINT}
+ConditionPathIsMountPoint=${MOUNT_POINT}
 
 [Service]
 Type=simple
 User=${SERVICE_USER}
 Group=${SERVICE_USER}
 EnvironmentFile=-${CONFIG_DIR}/appliance.env
-ExecStartPre=+/usr/bin/install -d -m 0755 -o ${SERVICE_USER} -g ${SERVICE_USER} ${MOUNT_POINT}/packs ${MOUNT_POINT}/data ${MOUNT_POINT}/models
+ExecStartPre=+/bin/sh -c 'mountpoint -q "${MOUNT_POINT}" && /usr/bin/install -d -m 0755 -o ${SERVICE_USER} -g ${SERVICE_USER} "${MOUNT_POINT}/packs" "${MOUNT_POINT}/data" "${MOUNT_POINT}/models"'
 ExecStart=${PERGAMON_BIN} serve --config ${CONFIG_DIR}/pergamon.toml
 Restart=on-failure
 RestartSec=3
 Nice=10
-MemoryMax=128M
+MemoryHigh=${MEMORY_HIGH}
+MemoryMax=${MEMORY_MAX}
 NoNewPrivileges=true
 ProtectSystem=strict
+ReadOnlyPaths=-${MOUNT_POINT}/packs -${MOUNT_POINT}/models
 ReadWritePaths=-${MOUNT_POINT}/data
 PrivateTmp=true
 
@@ -303,8 +478,8 @@ Conflicts=getty@tty1.service
 
 [Service]
 Type=simple
-User=${SERVICE_USER}
-Group=${SERVICE_USER}
+User=${KIOSK_USER}
+Group=${KIOSK_USER}
 PAMName=login
 TTYPath=/dev/tty1
 TTYReset=yes
@@ -315,8 +490,11 @@ StandardOutput=journal
 StandardError=journal
 RuntimeDirectory=pergamon-kiosk
 RuntimeDirectoryMode=0700
+CacheDirectory=pergamon-kiosk
+CacheDirectoryMode=0700
 EnvironmentFile=-${CONFIG_DIR}/appliance.env
 Environment=XDG_RUNTIME_DIR=/run/pergamon-kiosk
+Environment=PERGAMON_KIOSK_DATA_DIR=/var/cache/pergamon-kiosk/chromium-profile
 ExecStart=/bin/sh -c 'if command -v cage >/dev/null 2>&1; then exec cage -s -- ${LIBEXEC_DIR}/kiosk-launch.sh; else exec xinit ${LIBEXEC_DIR}/kiosk-launch.sh -- :0 vt1 -nocursor; fi'
 Restart=on-failure
 RestartSec=5
@@ -338,7 +516,8 @@ ExecStart=${LIBEXEC_DIR}/ark-hotspot-fallback.sh
 KillMode=mixed
 KillSignal=SIGTERM
 TimeoutStopSec=15
-Restart=no
+Restart=on-failure
+RestartSec=10
 
 [Install]
 WantedBy=multi-user.target
@@ -386,6 +565,7 @@ enable_services() {
 main() {
   parse_args "$@"
   ensure_root "$@"
+  install_packages
   ensure_user
   ensure_directories
   install_assets
@@ -396,10 +576,15 @@ main() {
   enable_services
 
   log "Pergamon appliance setup complete."
-  log "  Server:      http://pergamon.local:${PERGAMON_PORT}/ (bind=${PERGAMON_BIND})"
+  log "  Server:      http://pergamon.local:${PERGAMON_PORT}/ (bind=${PERGAMON_BIND}, profile=${PERGAMON_PROFILE}, MemoryMax=${MEMORY_MAX})"
   log "  Drive mount: LABEL=${DRIVE_LABEL} -> ${MOUNT_POINT}"
   log "  Kiosk mode:  $( (( ENABLE_KIOSK == 1 )) && echo enabled || echo disabled )"
-  log "  Ark Hotspot: $( (( ENABLE_HOTSPOT == 1 )) && echo enabled || echo disabled )"
+  log "  Ark Hotspot: $( (( ENABLE_HOTSPOT == 1 )) && echo "enabled (country=${ARK_WIFI_COUNTRY})" || echo disabled )"
+  if [[ -n "${GENERATED_ADMIN_TOKEN}" ]]; then
+    log "  Admin token: ${GENERATED_ADMIN_TOKEN} (saved to ${CONFIG_DIR}/pergamon.toml, mode 0640 root:${SERVICE_USER})"
+  else
+    log "  Admin token: preserved in existing ${CONFIG_DIR}/pergamon.toml (inspect with: sudo grep admin_token ${CONFIG_DIR}/pergamon.toml)"
+  fi
   if [[ ! -x "${PERGAMON_BIN}" ]]; then
     log "  Note: install the compiled binary to ${PERGAMON_BIN} before starting pergamon.service."
   fi

@@ -3,6 +3,7 @@ Description=Pergamon Offline Reference & Survival Library Server
 After=network-online.target local-fs.target
 Wants=network-online.target
 RequiresMountsFor=/mnt/pergamon
+ConditionPathIsMountPoint=/mnt/pergamon
 
 [Service]
 Type=simple
@@ -13,6 +14,9 @@ Restart=on-failure
 RestartSec=5
 
 # Resource & LAN co-existence limits (friendly alongside ember native and other Pi services)
+# Default targets pi-zero / pi3 (128M). Scale up on larger boards:
+#   - pi4:         MemoryHigh=192M, MemoryMax=256M
+#   - pi5/desktop: MemoryHigh=384M, MemoryMax=512M
 MemoryMax=128M
 MemoryHigh=96M
 Nice=10
@@ -30,8 +34,9 @@ ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
-ReadOnlyPaths=/mnt/pergamon/packs
-ReadWritePaths=/mnt/pergamon/data
+# Leading '-' prevents 226/NAMESPACE aborts if optional directories do not exist yet
+ReadOnlyPaths=-/mnt/pergamon/packs -/mnt/pergamon/models
+ReadWritePaths=-/mnt/pergamon/data
 
 [Install]
 WantedBy=multi-user.target

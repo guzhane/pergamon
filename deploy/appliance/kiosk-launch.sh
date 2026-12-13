@@ -10,7 +10,9 @@ PERGAMON_PORT="${PERGAMON_PORT:-8080}"
 PERGAMON_HEALTH_TIMEOUT="${PERGAMON_HEALTH_TIMEOUT:-60}"
 PERGAMON_HEALTH_URL="http://127.0.0.1:${PERGAMON_PORT}/health"
 PERGAMON_APP_URL="http://127.0.0.1:${PERGAMON_PORT}/"
-PERGAMON_KIOSK_DATA_DIR="${PERGAMON_KIOSK_DATA_DIR:-${XDG_RUNTIME_DIR:-/tmp}/pergamon-kiosk-profile}"
+# Persist Chromium profile in /var/cache/pergamon-kiosk (via systemd CacheDirectory)
+# instead of /run tmpfs so browser caches never exhaust RAM on 512 MB - 1 GB Pis.
+PERGAMON_KIOSK_DATA_DIR="${PERGAMON_KIOSK_DATA_DIR:-/var/cache/pergamon-kiosk/chromium-profile}"
 
 log() {
   printf '[pergamon-kiosk] %s\n' "$*" >&2
