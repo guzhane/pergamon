@@ -14,6 +14,7 @@ use pergamon_build::maps::build_maps_pack;
 use pergamon_build::stackexchange::build_stackexchange_pack;
 use pergamon_build::video::build_video_pack;
 use pergamon_build::wikipedia::build_wikipedia_pack;
+use pergamon_build::zim::{ZimBuildOptions, build_zim_packs_sharded};
 use pergamon_core::config::{Config, HardwareProfile, KeeperTier};
 use pergamon_core::library::LibraryDb;
 use pergamon_core::library::sync::{ExportOptions, default_source_node, peek_delta_blake3_hex};
@@ -227,6 +228,22 @@ enum BuildSource {
     Video(BuildCommonArgs),
     /// Build an offline gazetteer pack and validated PMTiles v3 companion map.
     Maps(BuildCommonArgs),
+    /// Build one or more .perg packs from a Kiwix OpenZIM (.zim) archive with media discipline.
+    Zim(BuildZimArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+struct BuildZimArgs {
+    #[command(flatten)]
+    common: BuildCommonArgs,
+
+    /// Split large ZIM archives into bounded .perg shard volumes of at most N documents each.
+    #[arg(long, value_name = "N")]
+    shard_docs: Option<usize>,
+
+    /// When sharded, skip any shard .perg file that already exists and passes BLAKE3 verification.
+    #[arg(long)]
+    resume: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -489,6 +506,60 @@ fn utc_now_iso8601() -> String {
 }
 
 fn build_pack(source: BuildSource) -> Result<(), Box<dyn std::error::Error>> {
+    if let BuildSource::Zim(zim_args) = source {
+        let args = zim_args.common;
+        let meta = PackMetaInput {
+            pack_id: args.pack_id,
+            title: args.title,
+            description: args.description,
+            source_url: args.source_url,
+            license: args.license,
+            language: args.language,
+            media_tier: args.media_tier,
+            created_at: utc_now_iso8601(),
+        };
+        let options = BuildOptions {
+            solid_block: SolidBlockConfig {
+                compression_level: args.level,
+                train_dict: !args.no_dict,
+                ..SolidBlockConfig::default()
+            },
+            media_tier: args.media_tier,
+            default_taxonomy: args.taxonomy,
+            max_documents: args.max_documents,
+        };
+        let zim_opts = ZimBuildOptions {
+            shard_docs: zim_args.shard_docs,
+            resume: zim_args.resume,
+        };
+        let report = build_zim_packs_sharded(&args.input, &args.output, meta, options, zim_opts)?;
+        for (path, stats) in &report.packs {
+            let root: String = stats.meta.root_hash.chars().take(16).collect();
+            println!(
+                "Built {} (pack_id={}, docs={}, blobs={} stored / {} dropped, skipped={})",
+                path.display(),
+                stats.meta.pack_id,
+                stats.meta.document_count,
+                stats.blobs_stored,
+                stats.blobs_dropped,
+                stats.skipped_files,
+            );
+            println!(
+                "Size: {} B -> {} B ({:.2}x, root={root}...)",
+                stats.meta.raw_bytes,
+                stats.meta.compressed_bytes,
+                stats.compression_ratio(),
+            );
+        }
+        if report.shards_skipped > 0 {
+            println!(
+                "Skipped {} already-verified shard(s).",
+                report.shards_skipped
+            );
+        }
+        return Ok(());
+    }
+
     enum SourceKind {
         Folder,
         Gutenberg,
@@ -507,6 +578,7 @@ fn build_pack(source: BuildSource) -> Result<(), Box<dyn std::error::Error>> {
         BuildSource::Stackexchange(args) => (SourceKind::Stackexchange, args),
         BuildSource::Video(args) => (SourceKind::Video, args),
         BuildSource::Maps(args) => (SourceKind::Maps, args),
+        BuildSource::Zim(_) => unreachable!("handled above"),
     };
 
     let meta = PackMetaInput {

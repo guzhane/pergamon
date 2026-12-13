@@ -10,3 +10,4 @@ pub mod media;
 pub mod stackexchange;
 pub mod video;
 pub mod wikipedia;
+pub mod zim;
