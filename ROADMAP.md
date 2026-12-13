@@ -166,7 +166,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
   - Single search bar returns ranked, merged results across Gutenberg, Wikipedia, and Manuals in `< 150ms` on Pi 3.
   - Works with zero JavaScript via standard `GET /search?q=...` form submission.
 
-### `[ ]` PGM-303 — Home Page, Civilization Taxonomy Browser & Emergency Quick-Access Strip
+### `[x]` PGM-303 — Home Page, Civilization Taxonomy Browser & Emergency Quick-Access Strip
 - **Priority**: `P0` · **Size**: `M` · **Depends on**: `PGM-301`, `PGM-302`
 - **Scope**: Build the landing page (Unified Search Bar, admin-configurable 1-tap **Emergency Quick-Access Strip**, 10 Civilization Pillars grid with live document counts) and drill-down taxonomy pages (`/topic/<slug>`).
 - **Acceptance Criteria**:
@@ -180,14 +180,14 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
   - Zero external network requests (verified in browser DevTools Network tab).
   - E-Ink mode uses pure `#FFF`/`#000`, crisp 1px borders, zero transitions/shadows, and works with JS completely disabled.
 
-### `[ ]` PGM-305 — Book & Article Reader + Printable Field Sheets
+### `[x]` PGM-305 — Book & Article Reader + Printable Field Sheets
 - **Priority**: `P0` · **Size**: `L` · **Depends on**: `PGM-301`, `PGM-304`
 - **Scope**: Build `/read/<pack>/<slug>` reader with `65–72ch` measure, collapsible TOC, book chapter prev/next navigation, internal asset/image serving (`/asset/<pack>/<path>`), clean `@media print` CSS, and a **"Download Field Sheet"** single-file self-contained HTML export.
 - **Acceptance Criteria**:
   - Multi-chapter Gutenberg books and diagram-heavy Wikipedia/manual articles render cleanly on mobile, desktop, and e-ink.
   - Exported single-file field sheet opens completely offline with embedded base64 diagrams and source/hash footer.
 
-### `[ ]` PGM-306 — "Related Across Your Library" Cross-Pack Discovery Sidebar
+### `[x]` PGM-306 — "Related Across Your Library" Cross-Pack Discovery Sidebar
 - **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-302`, `PGM-305`
 - **Scope**: When viewing any document, run a fast, bounded cross-pack lookup using the document's taxonomy slugs and title keywords to surface top related items from *other* mounted packs (e.g., manuals, Q&A, books, videos).
 - **Acceptance Criteria**:
@@ -205,7 +205,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 - **Acceptance Criteria**:
   - Pan/zoom works 100% offline with zero external tile/glyph/sprite requests.
 
-### `[ ]` PGM-309 — System Status, Drive Health & Pack Admin Page
+### `[x]` PGM-309 — System Status, Drive Health & Pack Admin Page
 - **Priority**: `P1` · **Size**: `S` · **Depends on**: `PGM-301`, `PGM-104`
 - **Scope**: Build `/admin` dashboard showing mounted packs, sizes, licenses, last BLAKE3 verification status, disk free space, live process RSS memory, and a "Rescan Packs" action.
 - **Acceptance Criteria**:

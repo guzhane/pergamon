@@ -1,0 +1,1334 @@
+//! Axum HTTP router, HTML handlers, field-sheet export, and asset serving.
+
+use std::fmt::Write as _;
+use std::str::FromStr;
+use std::sync::Arc;
+
+use askama::Template;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use pergamon_core::config::Config;
+use pergamon_core::error::PergamonError;
+use pergamon_core::pack::types::DocumentRecord;
+use pergamon_core::taxonomy::{CIVILIZATION_PILLARS, find_pillar};
+
+use crate::registry::{MountedPack, PackRegistry};
+use crate::search::{self, FederatedHit, SearchParams};
+use crate::theme::{ARCHIVAL_CSS, LOGO_SVG, MANROPE_700_WOFF2, Theme};
+
+const TOPIC_PAGE_SIZE: usize = 25;
+const RELATED_LIMIT: usize = 6;
+
+/// Shared application state injected into every Axum handler.
+pub struct AppState {
+    pub config: Config,
+    pub registry: PackRegistry,
+}
+
+/// Builds the complete Pergamon HTTP router.
+pub fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/", get(home_handler))
+        .route("/search", get(search_handler))
+        .route("/topic/{*slug}", get(topic_handler))
+        .route("/read/{pack_id}/{slug}", get(read_handler))
+        .route("/asset/{pack_id}/{*path}", get(asset_handler))
+        .route("/export/{pack_id}/{slug}", get(export_handler))
+        .route("/static/archival.css", get(archival_css_handler))
+        .route("/static/logo.svg", get(logo_svg_handler))
+        .route(
+            "/static/fonts/manrope-700-latin.woff2",
+            get(manrope_font_handler),
+        )
+        .route("/theme", get(theme_handler))
+        .route("/admin", get(admin_handler))
+        .route("/admin/rescan", post(admin_rescan_handler))
+        .route("/health", get(health_handler))
+        .with_state(state)
+}
+
+#[derive(Template)]
+#[template(path = "home.html")]
+struct HomeTemplate {
+    theme: Theme,
+    total_documents: u64,
+    pack_count: usize,
+    emergency_links: Vec<EmergencyLinkView>,
+    pillars: Vec<PillarView>,
+}
+
+struct EmergencyLinkView {
+    label: String,
+    href: String,
+}
+
+struct PillarView {
+    slug: &'static str,
+    title: &'static str,
+    description: &'static str,
+    doc_count: u64,
+}
+
+#[derive(Template)]
+#[template(path = "search.html")]
+struct SearchTemplate {
+    theme: Theme,
+    query: String,
+    selected_pack: String,
+    selected_taxon: String,
+    selected_type: String,
+    packs: Vec<PackOptionView>,
+    hits: Vec<DocCardView>,
+}
+
+struct PackOptionView {
+    pack_id: String,
+    title: String,
+}
+
+struct DocCardView {
+    pack_id: String,
+    pack_title: String,
+    slug: String,
+    title: String,
+    author: String,
+    doc_type: String,
+    summary: String,
+}
+
+impl From<FederatedHit> for DocCardView {
+    fn from(hit: FederatedHit) -> Self {
+        Self {
+            pack_id: hit.pack_id,
+            pack_title: hit.pack_title,
+            slug: hit.slug,
+            title: hit.title,
+            author: hit.author.unwrap_or_default(),
+            doc_type: hit.doc_type.to_string(),
+            summary: hit.summary.unwrap_or_default(),
+        }
+    }
+}
+
+impl DocCardView {
+    fn from_record(pack: &MountedPack, doc: DocumentRecord) -> Self {
+        Self {
+            pack_id: pack.pack_id.clone(),
+            pack_title: pack.reader.meta().title.clone(),
+            slug: doc.slug,
+            title: doc.title,
+            author: doc.author.unwrap_or_default(),
+            doc_type: doc.doc_type.to_string(),
+            summary: doc.summary.unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Template)]
+#[template(path = "topic.html")]
+struct TopicTemplate {
+    theme: Theme,
+    title: String,
+    description: String,
+    subtopics: Vec<SubtopicView>,
+    docs: Vec<DocCardView>,
+    page: usize,
+    prev_page: usize,
+    next_page: usize,
+    has_prev: bool,
+    has_next: bool,
+}
+
+struct SubtopicView {
+    slug: &'static str,
+    title: &'static str,
+}
+
+#[derive(Template)]
+#[template(path = "read.html")]
+struct ReadTemplate {
+    theme: Theme,
+    pack_id: String,
+    pack_title: String,
+    pack_license: String,
+    pack_root_hash: String,
+    slug: String,
+    title: String,
+    author: String,
+    doc_type: String,
+    taxa: Vec<String>,
+    toc: Vec<TocItemView>,
+    chapters: Vec<ChapterLinkView>,
+    prev_chapter: Option<ChapterLinkView>,
+    next_chapter: Option<ChapterLinkView>,
+    body_html: String,
+    related: Vec<DocCardView>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct TocItemView {
+    level: u8,
+    id: String,
+    title: String,
+}
+
+#[derive(Clone, Debug)]
+struct ChapterLinkView {
+    slug: String,
+    title: String,
+}
+
+impl ChapterLinkView {
+    fn from_record(doc: &DocumentRecord) -> Self {
+        Self {
+            slug: doc.slug.clone(),
+            title: doc.title.clone(),
+        }
+    }
+}
+
+#[derive(Template)]
+#[template(path = "admin.html")]
+struct AdminTemplate {
+    theme: Theme,
+    pack_count: usize,
+    total_documents: u64,
+    profile: String,
+    rss_mb: String,
+    packs_dir: String,
+    packs: Vec<AdminPackView>,
+}
+
+struct AdminPackView {
+    pack_id: String,
+    title: String,
+    document_count: u64,
+    size_human: String,
+    media_tier: String,
+    license: String,
+    root_hash_short: String,
+}
+
+#[derive(Deserialize)]
+struct SearchQueryParams {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    pack: String,
+    #[serde(default)]
+    taxon: String,
+    #[serde(default)]
+    doc_type: String,
+}
+
+#[derive(Deserialize)]
+struct TopicQueryParams {
+    page: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct ThemeQueryParams {
+    #[serde(default)]
+    mode: String,
+}
+
+async fn home_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let theme = theme_from_headers(&headers);
+    let packs = state.registry.list_packs();
+    let total_documents = state.registry.total_documents();
+
+    let emergency_links = state
+        .config
+        .emergency_links
+        .iter()
+        .map(|link| {
+            let href = if link.query_or_path.starts_with('/') {
+                link.query_or_path.clone()
+            } else {
+                format!("/search?q={}", percent_encode(&link.query_or_path))
+            };
+            EmergencyLinkView {
+                label: link.label.clone(),
+                href,
+            }
+        })
+        .collect();
+
+    let pillars = CIVILIZATION_PILLARS
+        .iter()
+        .map(|pillar| PillarView {
+            slug: pillar.slug,
+            title: pillar.title,
+            description: pillar.description,
+            doc_count: state.registry.count_by_taxon(pillar.slug),
+        })
+        .collect();
+
+    render_template(&HomeTemplate {
+        theme,
+        total_documents,
+        pack_count: packs.len(),
+        emergency_links,
+        pillars,
+    })
+}
+
+async fn search_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<SearchQueryParams>,
+) -> Response {
+    let theme = theme_from_headers(&headers);
+    let pack_opt = non_empty(&params.pack);
+    let taxon_opt = non_empty(&params.taxon);
+    let doc_type_opt = non_empty(&params.doc_type)
+        .and_then(|s| pergamon_core::pack::types::DocType::from_str(&s).ok());
+
+    let hits = search::federated_search(
+        &state.registry,
+        &SearchParams {
+            q: params.q.clone(),
+            pack: pack_opt,
+            taxon: taxon_opt,
+            doc_type: doc_type_opt,
+            limit: 25,
+        },
+    )
+    .into_iter()
+    .map(DocCardView::from)
+    .collect();
+
+    let packs = state
+        .registry
+        .list_packs()
+        .into_iter()
+        .map(|p| PackOptionView {
+            pack_id: p.pack_id,
+            title: p.reader.meta().title.clone(),
+        })
+        .collect();
+
+    render_template(&SearchTemplate {
+        theme,
+        query: params.q,
+        selected_pack: params.pack,
+        selected_taxon: params.taxon,
+        selected_type: params.doc_type,
+        packs,
+        hits,
+    })
+}
+
+async fn topic_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(raw_slug): Path<String>,
+    Query(query): Query<TopicQueryParams>,
+) -> Response {
+    let theme = theme_from_headers(&headers);
+    let slug = raw_slug.trim_matches('/');
+    let page = query.page.unwrap_or(1).max(1);
+    let offset = (page - 1).saturating_mul(TOPIC_PAGE_SIZE);
+
+    let (title, description, subtopics) = resolve_topic_metadata(slug);
+
+    // Fetch enough rows from each pack to guarantee exact cross-pack title sorting and
+    // accurate `has_next` detection for the requested page.
+    let per_pack_fetch = offset.saturating_add(TOPIC_PAGE_SIZE).saturating_add(1);
+    let mut all_docs = Vec::new();
+    for pack in state.registry.list_packs() {
+        match pack.reader.list_documents_by_taxon(slug, per_pack_fetch, 0) {
+            Ok(docs) => {
+                for doc in docs {
+                    all_docs.push(DocCardView::from_record(&pack, doc));
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    pack_id = %pack.pack_id,
+                    taxon = %slug,
+                    error = %err,
+                    "failed to list documents by taxon; skipping pack"
+                );
+            }
+        }
+    }
+
+    all_docs.sort_by(|a, b| {
+        a.title
+            .to_lowercase()
+            .cmp(&b.title.to_lowercase())
+            .then_with(|| a.title.cmp(&b.title))
+            .then_with(|| a.pack_id.cmp(&b.pack_id))
+            .then_with(|| a.slug.cmp(&b.slug))
+    });
+
+    let has_next = all_docs.len() > offset.saturating_add(TOPIC_PAGE_SIZE);
+    let docs: Vec<DocCardView> = all_docs
+        .into_iter()
+        .skip(offset)
+        .take(TOPIC_PAGE_SIZE)
+        .collect();
+
+    let has_prev = page > 1;
+    let prev_page = page.saturating_sub(1).max(1);
+    let next_page = page.saturating_add(1);
+
+    render_template(&TopicTemplate {
+        theme,
+        title,
+        description,
+        subtopics,
+        docs,
+        page,
+        prev_page,
+        next_page,
+        has_prev,
+        has_next,
+    })
+}
+
+async fn read_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((pack_id, slug)): Path<(String, String)>,
+) -> Response {
+    let theme = theme_from_headers(&headers);
+    let Some(pack) = state.registry.get(&pack_id) else {
+        return not_found_response("Pack not found");
+    };
+
+    let doc = match pack.reader.get_document_by_slug(&slug) {
+        Ok(doc) => doc,
+        Err(PergamonError::NotFound(_)) => return not_found_response("Document not found"),
+        Err(err) => return internal_error_response(&err),
+    };
+
+    let body_bytes = match pack.reader.read_document_body(&doc) {
+        Ok(bytes) => bytes,
+        Err(err) => return internal_error_response(&err),
+    };
+    let raw_body_html = String::from_utf8_lossy(&body_bytes);
+    let body_html = strip_leading_matching_h1(&raw_body_html, &doc.title);
+
+    let toc: Vec<TocItemView> = doc
+        .toc_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
+
+    let (chapters, prev_chapter, next_chapter) = load_chapter_navigation(&pack, &doc);
+
+    let taxa = pack
+        .reader
+        .list_document_taxa(doc.doc_id)
+        .unwrap_or_default();
+
+    let related =
+        search::find_related_across_packs(&state.registry, &pack_id, &doc, &taxa, RELATED_LIMIT)
+            .into_iter()
+            .map(DocCardView::from)
+            .collect();
+
+    let meta = pack.reader.meta();
+
+    render_template(&ReadTemplate {
+        theme,
+        pack_id: pack.pack_id,
+        pack_title: meta.title.clone(),
+        pack_license: meta.license.clone(),
+        pack_root_hash: meta.root_hash.clone(),
+        slug: doc.slug,
+        title: doc.title,
+        author: doc.author.unwrap_or_default(),
+        doc_type: doc.doc_type.to_string(),
+        taxa,
+        toc,
+        chapters,
+        prev_chapter,
+        next_chapter,
+        body_html,
+        related,
+    })
+}
+
+async fn asset_handler(
+    State(state): State<Arc<AppState>>,
+    Path((pack_id, raw_path)): Path<(String, String)>,
+) -> Response {
+    let Some(pack) = state.registry.get(&pack_id) else {
+        return not_found_response("Pack not found");
+    };
+
+    let asset_path = raw_path.trim_start_matches('/');
+    match pack.reader.get_asset_by_path(asset_path) {
+        Ok((mime, bytes)) => {
+            let content_type = HeaderValue::from_str(&mime)
+                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, content_type),
+                    (
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("public, max-age=86400, immutable"),
+                    ),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(PergamonError::NotFound(_)) => not_found_response("Asset not found"),
+        Err(err) => internal_error_response(&err),
+    }
+}
+
+async fn export_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((pack_id, slug)): Path<(String, String)>,
+) -> Response {
+    let theme = theme_from_headers(&headers);
+    let Some(pack) = state.registry.get(&pack_id) else {
+        return not_found_response("Pack not found");
+    };
+
+    let doc = match pack.reader.get_document_by_slug(&slug) {
+        Ok(doc) => doc,
+        Err(PergamonError::NotFound(_)) => return not_found_response("Document not found"),
+        Err(err) => return internal_error_response(&err),
+    };
+
+    let body_bytes = match pack.reader.read_document_body(&doc) {
+        Ok(bytes) => bytes,
+        Err(err) => return internal_error_response(&err),
+    };
+    let raw_body_html = String::from_utf8_lossy(&body_bytes);
+    let body_html = strip_leading_matching_h1(&raw_body_html, &doc.title);
+
+    let meta = pack.reader.meta();
+    let html = build_field_sheet_html(theme, meta, &doc, &body_html);
+
+    let safe_slug = sanitize_filename_segment(&doc.slug);
+    let disposition = format!("attachment; filename=\"{safe_slug}-field-sheet.html\"");
+    let disposition_header = HeaderValue::from_str(&disposition).unwrap_or_else(|_| {
+        HeaderValue::from_static("attachment; filename=\"pergamon-field-sheet.html\"")
+    });
+
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            ),
+            (header::CONTENT_DISPOSITION, disposition_header),
+        ],
+        html,
+    )
+        .into_response()
+}
+
+async fn archival_css_handler() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/css; charset=utf-8"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=86400"),
+            ),
+        ],
+        ARCHIVAL_CSS,
+    )
+        .into_response()
+}
+
+async fn logo_svg_handler() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("image/svg+xml; charset=utf-8"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=86400"),
+            ),
+        ],
+        LOGO_SVG,
+    )
+        .into_response()
+}
+
+async fn manrope_font_handler() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("font/woff2")),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=31536000, immutable"),
+            ),
+        ],
+        MANROPE_700_WOFF2,
+    )
+        .into_response()
+}
+
+async fn theme_handler(headers: HeaderMap, Query(params): Query<ThemeQueryParams>) -> Response {
+    let theme = Theme::parse(&params.mode).unwrap_or_default();
+    let target = safe_same_origin_redirect(&headers);
+    let mut response = Redirect::to(&target).into_response();
+    if let Ok(cookie_val) = HeaderValue::from_str(&theme.set_cookie_header_value()) {
+        response
+            .headers_mut()
+            .insert(header::SET_COOKIE, cookie_val);
+    }
+    response
+}
+
+async fn admin_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let theme = theme_from_headers(&headers);
+    let mounted = state.registry.list_packs();
+    let total_documents = state.registry.total_documents();
+
+    let packs = mounted
+        .iter()
+        .map(|p| {
+            let meta = p.reader.meta();
+            AdminPackView {
+                pack_id: p.pack_id.clone(),
+                title: meta.title.clone(),
+                document_count: meta.document_count,
+                size_human: format_bytes_human(p.file_size_bytes),
+                media_tier: meta.media_tier.to_string(),
+                license: meta.license.clone(),
+                root_hash_short: shorten_hash(&meta.root_hash),
+            }
+        })
+        .collect();
+
+    render_template(&AdminTemplate {
+        theme,
+        pack_count: mounted.len(),
+        total_documents,
+        profile: state.config.profile.to_string(),
+        rss_mb: read_process_rss_mb(),
+        packs_dir: state.registry.packs_dir().display().to_string(),
+        packs,
+    })
+}
+
+async fn admin_rescan_handler(State(state): State<Arc<AppState>>) -> Response {
+    if let Err(err) = state.registry.rescan() {
+        tracing::error!(error = %err, "manual pack rescan failed");
+    }
+    Redirect::to("/admin").into_response()
+}
+
+async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let packs = state.registry.list_packs().len();
+    let documents = state.registry.total_documents();
+    Json(json!({
+        "status": "ok",
+        "packs": packs,
+        "documents": documents,
+    }))
+}
+
+fn render_template<T: Template>(tmpl: &T) -> Response {
+    match tmpl.render() {
+        Ok(html) => (StatusCode::OK, Html(html)).into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "template render failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
+        }
+    }
+}
+
+fn not_found_response(message: &'static str) -> Response {
+    (StatusCode::NOT_FOUND, message).into_response()
+}
+
+fn internal_error_response(err: &PergamonError) -> Response {
+    tracing::error!(error = %err, "request handler error");
+    (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
+}
+
+fn theme_from_headers(headers: &HeaderMap) -> Theme {
+    let cookie_header = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    Theme::from_cookie_header(cookie_header)
+}
+
+fn non_empty(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn resolve_topic_metadata(slug: &str) -> (String, String, Vec<SubtopicView>) {
+    if let Some(pillar) = find_pillar(slug) {
+        let subtopics = pillar
+            .subtopics
+            .iter()
+            .map(|s| SubtopicView {
+                slug: s.slug,
+                title: s.title,
+            })
+            .collect();
+        return (
+            pillar.title.to_owned(),
+            pillar.description.to_owned(),
+            subtopics,
+        );
+    }
+
+    for pillar in CIVILIZATION_PILLARS {
+        if let Some(sub) = pillar.subtopics.iter().find(|s| s.slug == slug) {
+            return (
+                sub.title.to_owned(),
+                format!("{} · {}", pillar.title, pillar.description),
+                Vec::new(),
+            );
+        }
+    }
+
+    (slug.to_owned(), String::new(), Vec::new())
+}
+
+fn load_chapter_navigation(
+    pack: &MountedPack,
+    doc: &DocumentRecord,
+) -> (
+    Vec<ChapterLinkView>,
+    Option<ChapterLinkView>,
+    Option<ChapterLinkView>,
+) {
+    if let Some(parent_id) = doc.parent_doc_id {
+        let siblings = pack
+            .reader
+            .list_child_documents(parent_id)
+            .unwrap_or_default();
+        let pos = siblings.iter().position(|c| c.doc_id == doc.doc_id);
+        let prev = pos
+            .and_then(|i| i.checked_sub(1))
+            .and_then(|i| siblings.get(i))
+            .map(ChapterLinkView::from_record);
+        let next = pos
+            .and_then(|i| siblings.get(i + 1))
+            .map(ChapterLinkView::from_record);
+        let chapters = siblings.iter().map(ChapterLinkView::from_record).collect();
+        (chapters, prev, next)
+    } else {
+        let children = pack
+            .reader
+            .list_child_documents(doc.doc_id)
+            .unwrap_or_default();
+        let next = children.first().map(ChapterLinkView::from_record);
+        let chapters = children.iter().map(ChapterLinkView::from_record).collect();
+        (chapters, None, next)
+    }
+}
+
+fn build_field_sheet_html(
+    theme: Theme,
+    meta: &pergamon_core::pack::types::PackMeta,
+    doc: &DocumentRecord,
+    body_html: &str,
+) -> String {
+    let title = escape_html(&doc.title);
+    let author = doc.author.as_deref().map(escape_html).unwrap_or_default();
+    let pack_title = escape_html(&meta.title);
+    let pack_id = escape_html(&meta.pack_id);
+    let license = escape_html(&meta.license);
+    let root_hash = escape_html(&meta.root_hash);
+    let doc_type = escape_html(&doc.doc_type.to_string());
+
+    let mut out = String::with_capacity(ARCHIVAL_CSS.len() + body_html.len() + 1024);
+    let _ = write!(
+        out,
+        "<!DOCTYPE html>\n\
+         <html lang=\"en\">\n\
+         <head>\n\
+         <meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <title>{title} · Pergamon Field Sheet</title>\n\
+         <style>{ARCHIVAL_CSS}</style>\n\
+         </head>\n\
+         <body class=\"{}\">\n\
+         <main class=\"site-main\">\n\
+         <header>\n\
+         <h1 class=\"reader-title\">{title}</h1>\n\
+         <p class=\"reader-byline\">",
+        theme.css_class(),
+    );
+    if !author.is_empty() {
+        let _ = write!(out, "{author} &middot; ");
+    }
+    let _ = write!(
+        out,
+        "<span class=\"badge\">{pack_title}</span> \
+         <span class=\"badge badge-doctype\">{doc_type}</span>\n\
+         </p>\n\
+         </header>\n\
+         <article class=\"prose\">{body_html}</article>\n\
+         </main>\n\
+         <footer class=\"site-footer\">\n\
+         <p>Pergamon Field Sheet &middot; {pack_title} ({pack_id}) &middot; License: {license} &middot; Root: <code>{root_hash}</code></p>\n\
+         </footer>\n\
+         </body>\n\
+         </html>\n"
+    );
+    out
+}
+
+fn escape_html(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+fn strip_leading_matching_h1(body_html: &str, doc_title: &str) -> String {
+    let trimmed = body_html.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("<h1") {
+        return body_html.to_owned();
+    }
+    let Some(after_h1_prefix) = lower.as_bytes().get(3) else {
+        return body_html.to_owned();
+    };
+    if !matches!(after_h1_prefix, b'>' | b' ' | b'\t' | b'\n' | b'\r') {
+        return body_html.to_owned();
+    }
+    let Some(open_end) = trimmed.find('>') else {
+        return body_html.to_owned();
+    };
+    let rest_after_open = &trimmed[open_end + 1..];
+    let rest_lower = rest_after_open.to_ascii_lowercase();
+    let Some(close_start) = rest_lower.find("</h1>") else {
+        return body_html.to_owned();
+    };
+    let inner_html = &rest_after_open[..close_start];
+    if normalize_heading_text(inner_html) == normalize_heading_text(doc_title) {
+        rest_after_open[close_start + 5..].trim_start().to_owned()
+    } else {
+        body_html.to_owned()
+    }
+}
+
+fn normalize_heading_text(input: &str) -> String {
+    let mut plain = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => plain.push(ch),
+            _ => {}
+        }
+    }
+    let decoded = plain
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ");
+    decoded
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn sanitize_filename_segment(slug: &str) -> String {
+    let cleaned: String = slug
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        "document".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char);
+            }
+            b' ' => out.push_str("%20"),
+            b => {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
+fn safe_same_origin_redirect(headers: &HeaderMap) -> String {
+    let Some(referer) = headers.get(header::REFERER).and_then(|v| v.to_str().ok()) else {
+        return "/".to_owned();
+    };
+    let referer = referer.trim();
+
+    if referer.starts_with('/') && !referer.starts_with("//") {
+        return referer.to_owned();
+    }
+
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return "/".to_owned();
+    };
+
+    let after_scheme = referer
+        .strip_prefix("http://")
+        .or_else(|| referer.strip_prefix("https://"));
+
+    if let Some(rest) = after_scheme {
+        let (ref_host, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/"),
+        };
+        if ref_host.eq_ignore_ascii_case(host) && path.starts_with('/') && !path.starts_with("//") {
+            return path.to_owned();
+        }
+    }
+
+    "/".to_owned()
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MB {
+        format!("{:.1} KB", b / KB)
+    } else if b < GB {
+        format!("{:.1} MB", b / MB)
+    } else {
+        format!("{:.1} GB", b / GB)
+    }
+}
+
+fn shorten_hash(hash: &str) -> String {
+    hash.chars().take(12).collect()
+}
+
+fn read_process_rss_mb() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    if let Some(kb_str) = rest.split_whitespace().next() {
+                        if let Ok(kb) = kb_str.parse::<u64>() {
+                            return format!("{:.1}", kb as f64 / 1024.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "n/a".to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pergamon_core::pack::types::{
+        BlobEncoding, ContentFormat, DocType, DocumentInput, MediaTier, PackMetaInput,
+    };
+    use pergamon_core::pack::writer::{PackWriter, SolidBlockConfig};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(name: &str) -> Self {
+            let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let path = std::env::temp_dir().join(format!("pergamon_routes_{name}_{pid}_{seq}"));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct HttpResponse {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl HttpResponse {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        }
+
+        fn body_str(&self) -> &str {
+            std::str::from_utf8(&self.body).expect("utf-8 response body")
+        }
+    }
+
+    async fn send_http(addr: std::net::SocketAddr, request: &str) -> HttpResponse {
+        let mut stream = TcpStream::connect(addr).await.expect("connect to server");
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("write request");
+        stream.shutdown().await.expect("shutdown write half");
+
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.expect("read response");
+
+        let split_pos = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP header terminator");
+        let head = std::str::from_utf8(&buf[..split_pos]).expect("utf-8 headers");
+        let body = buf[split_pos + 4..].to_vec();
+
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next().expect("status line");
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .expect("status code")
+            .parse()
+            .expect("numeric status code");
+
+        let headers = lines
+            .filter_map(|line| {
+                line.split_once(':')
+                    .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+            })
+            .collect();
+
+        HttpResponse {
+            status,
+            headers,
+            body,
+        }
+    }
+
+    fn build_two_test_packs(dir: &Path) {
+        // Pack A: Medicine manual + SVG asset
+        let meta_a = PackMetaInput {
+            pack_id: "med-pack".to_owned(),
+            title: "Field Medicine Pack".to_owned(),
+            description: "Medical manual".to_owned(),
+            source_url: "https://example.org/med".to_owned(),
+            license: "CC-BY-SA-4.0".to_owned(),
+            language: "en".to_owned(),
+            media_tier: MediaTier::Diagrams,
+            created_at: "2026-12-13T00:00:00Z".to_owned(),
+        };
+        let cfg = SolidBlockConfig {
+            target_block_bytes: 2048,
+            compression_level: 3,
+            train_dict: false,
+            dict_max_bytes: 0,
+        };
+        let mut writer_a = PackWriter::create(&dir.join("01-med.perg"), meta_a, cfg.clone())
+            .expect("create pack A");
+        let body_a = "<h2 id=\"irrigation\">Wound Irrigation</h2><p>Use clean boiled water for wound irrigation.</p>";
+        let toc_a = serde_json::to_string(&vec![TocItemView {
+            level: 2,
+            id: "irrigation".to_owned(),
+            title: "Wound Irrigation".to_owned(),
+        }])
+        .expect("serialize toc");
+        writer_a.add_document(DocumentInput {
+            slug: "wound-irrigation".to_owned(),
+            parent_slug: None,
+            doc_type: DocType::Manual,
+            title: "Emergency Wound Water Care".to_owned(),
+            subtitle: None,
+            author: Some("Dr. Galen".to_owned()),
+            published_year: Some(2026),
+            language: "en".to_owned(),
+            summary: Some("Cleaning wounds with potable water.".to_owned()),
+            content_format: ContentFormat::Html,
+            body: body_a.as_bytes().to_vec(),
+            plain_text: "Wound Irrigation Use clean boiled water for wound irrigation.".to_owned(),
+            toc_json: Some(toc_a),
+            metadata_json: None,
+            word_count: 10,
+            taxonomy: vec!["medicine/first-aid".to_owned(), "medicine".to_owned()],
+        });
+        let blob_id = writer_a
+            .add_blob(
+                "image/svg+xml",
+                BlobEncoding::Zstd,
+                br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>"#,
+            )
+            .expect("add svg blob");
+        writer_a
+            .map_asset_path("diagrams/splint.svg", blob_id)
+            .expect("map svg asset");
+        writer_a.finish().expect("finish pack A");
+
+        // Pack B: Agriculture/Water article sharing keyword "water"
+        let meta_b = PackMetaInput {
+            pack_id: "agri-pack".to_owned(),
+            title: "Water & Crops Pack".to_owned(),
+            description: "Agriculture & water".to_owned(),
+            source_url: "https://example.org/agri".to_owned(),
+            license: "CC0-1.0".to_owned(),
+            language: "en".to_owned(),
+            media_tier: MediaTier::Text,
+            created_at: "2026-12-13T00:00:00Z".to_owned(),
+        };
+        let mut writer_b =
+            PackWriter::create(&dir.join("02-agri.perg"), meta_b, cfg).expect("create pack B");
+        let body_b = "<p>Slow sand filtration produces clean drinking water.</p>";
+        writer_b.add_document(DocumentInput {
+            slug: "sand-filtration".to_owned(),
+            parent_slug: None,
+            doc_type: DocType::Article,
+            title: "Biosand Water Filtration".to_owned(),
+            subtitle: None,
+            author: Some("A. Agricola".to_owned()),
+            published_year: Some(2026),
+            language: "en".to_owned(),
+            summary: Some("Filtering drinking water through sand.".to_owned()),
+            content_format: ContentFormat::Html,
+            body: body_b.as_bytes().to_vec(),
+            plain_text: "Slow sand filtration produces clean drinking water.".to_owned(),
+            toc_json: None,
+            metadata_json: None,
+            word_count: 8,
+            taxonomy: vec!["agriculture/water".to_owned(), "agriculture".to_owned()],
+        });
+        writer_b.finish().expect("finish pack B");
+    }
+
+    async fn spawn_test_server(dir: &Path) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let mut cfg = Config::default();
+        cfg.storage.packs_dir = dir.to_path_buf();
+        cfg.storage.sqlite_cache_kb = Some(512);
+        cfg.storage.block_lru_mb = Some(1);
+        cfg.storage.max_open_packs = Some(10);
+
+        let registry = PackRegistry::new(&cfg).expect("create registry");
+        let state = Arc::new(AppState {
+            config: cfg,
+            registry,
+        });
+        let router = build_router(state);
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("serve");
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn end_to_end_router_serves_all_routes() {
+        let guard = TempDirGuard::new("e2e");
+        build_two_test_packs(&guard.path);
+        let (addr, server_task) = spawn_test_server(&guard.path).await;
+
+        // 1. GET /
+        let home = send_http(addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert_eq!(home.status, 200);
+        let home_html = home.body_str();
+        assert!(home_html.contains("Emergency:"));
+        assert!(home_html.contains("Water Purification"));
+        for pillar in CIVILIZATION_PILLARS {
+            assert!(
+                home_html.contains(&format!("/topic/{}", pillar.slug)),
+                "missing pillar link {}",
+                pillar.slug
+            );
+            assert!(
+                home_html.contains(&pillar.title.replace('&', "&#38;"))
+                    || home_html.contains(pillar.title),
+                "missing pillar title {}",
+                pillar.title
+            );
+        }
+
+        // 2. GET /search?q=water
+        let search = send_http(
+            addr,
+            "GET /search?q=water HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(search.status, 200);
+        let search_html = search.body_str();
+        assert!(search_html.contains("/read/med-pack/wound-irrigation"));
+        assert!(search_html.contains("/read/agri-pack/sand-filtration"));
+
+        // 3. GET /topic/medicine
+        let topic = send_http(
+            addr,
+            "GET /topic/medicine HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(topic.status, 200);
+        let topic_html = topic.body_str();
+        assert!(topic_html.contains("Emergency Wound Water Care"));
+        assert!(topic_html.contains("medicine/first-aid"));
+
+        // 4. GET /read/<pack_a>/<slug>
+        let read = send_http(
+            addr,
+            "GET /read/med-pack/wound-irrigation HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(read.status, 200);
+        let read_html = read.body_str();
+        assert!(read_html.contains("Use clean boiled water for wound irrigation."));
+        assert!(read_html.contains("Related Across Library"));
+        assert!(read_html.contains("/read/agri-pack/sand-filtration"));
+
+        // 5. GET /asset/<pack_a>/<svg_path>
+        let asset = send_http(
+            addr,
+            "GET /asset/med-pack/diagrams/splint.svg HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(asset.status, 200);
+        assert_eq!(asset.header("content-type"), Some("image/svg+xml"));
+        assert!(asset.body_str().contains("<svg"));
+
+        // 6. GET /export/<pack_a>/<slug>
+        let export = send_http(
+            addr,
+            "GET /export/med-pack/wound-irrigation HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(export.status, 200);
+        let disposition = export
+            .header("content-disposition")
+            .expect("content-disposition");
+        assert!(disposition.contains("attachment"));
+        assert!(disposition.contains("wound-irrigation-field-sheet.html"));
+        let export_html = export.body_str();
+        assert!(export_html.contains("<style>"));
+        assert!(export_html.contains("body.theme-light"));
+        assert!(export_html.contains("CC-BY-SA-4.0"));
+
+        // 7. GET /theme?mode=eink (plus open-redirect protection check)
+        let theme = send_http(
+            addr,
+            "GET /theme?mode=eink HTTP/1.1\r\nHost: localhost\r\nReferer: https://evil.example/phish\r\n\r\n",
+        )
+        .await;
+        assert_eq!(theme.status, 303);
+        assert_eq!(theme.header("location"), Some("/"));
+        let set_cookie = theme.header("set-cookie").expect("set-cookie");
+        assert!(set_cookie.starts_with("pergamon_theme=eink"));
+
+        // 8. GET /admin & GET /health
+        let admin = send_http(addr, "GET /admin HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert_eq!(admin.status, 200);
+        assert!(admin.body_str().contains("Field Medicine Pack"));
+
+        let health = send_http(addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert_eq!(health.status, 200);
+        let health_json: serde_json::Value =
+            serde_json::from_slice(&health.body).expect("parse health json");
+        assert_eq!(health_json["status"], "ok");
+        assert_eq!(health_json["packs"], 2);
+        assert_eq!(health_json["documents"], 2);
+
+        // 9. Static brand assets: logo SVG & self-hosted Manrope font
+        let logo = send_http(
+            addr,
+            "GET /static/logo.svg HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(logo.status, 200);
+        assert_eq!(
+            logo.header("content-type"),
+            Some("image/svg+xml; charset=utf-8")
+        );
+        assert!(logo.body_str().contains("<svg "));
+
+        let font = send_http(
+            addr,
+            "GET /static/fonts/manrope-700-latin.woff2 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(font.status, 200);
+        assert_eq!(font.header("content-type"), Some("font/woff2"));
+        assert!(font.body.starts_with(b"wOF2"));
+
+        server_task.abort();
+    }
+
+    #[test]
+    fn strip_leading_matching_h1_removes_duplicate_title_only() {
+        let html = "  <h1 id=\"top\">Emergency <span>Water</span> Care</h1>\n<p>Body</p>";
+        assert_eq!(
+            strip_leading_matching_h1(html, "emergency water care"),
+            "<p>Body</p>"
+        );
+
+        let diff = "<h1>Different Heading</h1><p>Body</p>";
+        assert_eq!(
+            strip_leading_matching_h1(diff, "Emergency Water Care"),
+            diff
+        );
+
+        let no_h1 = "<h2>Section</h2><p>Body</p>";
+        assert_eq!(strip_leading_matching_h1(no_h1, "Section"), no_h1);
+    }
+}

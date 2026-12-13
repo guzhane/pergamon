@@ -1,5 +1,42 @@
 //! HTTP server library for Pergamon.
 
+use std::sync::Arc;
+
+use pergamon_core::config::Config;
+use pergamon_core::error::Result;
+use tokio::net::TcpListener;
+
 pub mod registry;
+pub mod routes;
 pub mod search;
 pub mod theme;
+
+/// Starts the Pergamon HTTP server with the given configuration and runs until `Ctrl+C`.
+pub async fn serve(cfg: Config) -> Result<()> {
+    let registry = registry::PackRegistry::new(&cfg)?;
+    let bind_addr = cfg.server.bind.clone();
+    let bind_port = cfg.server.port;
+
+    let state = Arc::new(routes::AppState {
+        config: cfg,
+        registry,
+    });
+    let router = routes::build_router(state);
+
+    let listener = TcpListener::bind((bind_addr.as_str(), bind_port)).await?;
+    let local_addr = listener.local_addr()?;
+    tracing::info!(url = %format!("http://{local_addr}"), "Pergamon server listening");
+
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    if let Err(err) = tokio::signal::ctrl_c().await {
+        tracing::warn!(error = %err, "failed to install Ctrl+C shutdown handler");
+    }
+    tracing::info!("shutdown signal received; stopping Pergamon server");
+}
