@@ -293,7 +293,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 
 ## Section 6 — Deployment Modes, Pi Benchmarking & "Build Your Ark" Onboarding
 
-### `[ ]` PGM-601 — LAN Co-existence Systemd Unit & mDNS (`pergamon.local`)
+### `[x]` PGM-601 — LAN Co-existence Systemd Unit & mDNS (`pergamon.local`)
 - **Priority**: `P0` · **Size**: `S` · **Depends on**: `PGM-003`, `PGM-301`
 - **Scope**: Ship production systemd unit (`MemoryMax=128M`, `Nice=10`), Avahi/mDNS service definition (`pergamon.local`), and configurable reverse-proxy/port documentation for co-existing cleanly alongside `ember native` or other Pi services.
 - **Acceptance Criteria**:

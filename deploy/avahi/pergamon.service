@@ -1,0 +1,20 @@
+<?xml version="1.0" standalone="no"?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<!--
+  Avahi/mDNS service definition for Pergamon Offline Library.
+  Install to: /etc/avahi/services/pergamon.service
+
+  Advertises http://pergamon.local:8080 on the local network when the host
+  is named `pergamon` (or when `pergamon.local` is published as an Avahi alias).
+  If you change [server] port in /etc/pergamon/pergamon.toml, update <port>
+  below to match.
+-->
+<service-group>
+  <name>Pergamon Offline Library</name>
+  <service>
+    <type>_http._tcp</type>
+    <port>8080</port>
+    <txt-record>path=/</txt-record>
+    <txt-record>version=1</txt-record>
+  </service>
+</service-group>
