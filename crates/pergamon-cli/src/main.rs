@@ -392,11 +392,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 data_dir = %cfg.storage.data_dir.display(),
                 "configuration resolved"
             );
-            println!(
-                "pergamon serve: HTTP server is not implemented yet (scheduled for Section 3). \
-                 Resolved bind={}:{}, profile={}.",
-                cfg.server.bind, cfg.server.port, cfg.profile
-            );
+            let workers = cfg.effective_worker_threads();
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(workers)
+                .enable_all()
+                .build()?;
+            runtime.block_on(pergamon_server::serve(cfg))?;
         }
         Commands::Config { action } => match action {
             ConfigAction::Show(overrides) => {
