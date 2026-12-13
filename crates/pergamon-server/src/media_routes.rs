@@ -378,11 +378,14 @@ async fn media_stream_handler(
         return (StatusCode::BAD_REQUEST, "Invalid media filename").into_response();
     };
 
-    let Some(pack) = state.registry.get(&pack_id) else {
+    let Some(entry) = state.registry.get_catalog(&pack_id) else {
         return (StatusCode::NOT_FOUND, "Pack not found").into_response();
     };
 
-    let media_path = media_root_for(&pack.path).join(&filename);
+    let media_path = entry
+        .media_dir
+        .unwrap_or_else(|| media_root_for(&entry.path))
+        .join(&filename);
     let range_header = headers
         .get(header::RANGE)
         .map(|val| val.to_str().unwrap_or(""));
@@ -424,6 +427,7 @@ struct VttCue {
 struct VideoTemplate {
     theme: Theme,
     active_profile: Option<String>,
+    keeper_available: bool,
     is_signed_in: bool,
     is_bookmarked: bool,
     reading_lists: Vec<String>,
@@ -466,195 +470,209 @@ async fn video_player_handler(
     Query(query): Query<VideoQueryParams>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
-    let current = profiles_routes::current_profile(&state, &headers);
-    let is_signed_in = current.is_some();
-    let active_profile = current.as_ref().map(|p| p.display_name.clone());
+    let keeper_available = state.keeper.is_available().await;
+    let state_bg = Arc::clone(&state);
 
-    let Some(pack) = state.registry.get(&pack_id) else {
-        return (StatusCode::NOT_FOUND, "Pack not found").into_response();
-    };
+    let res = tokio::task::spawn_blocking(move || -> Result<VideoTemplate, (StatusCode, &'static str)> {
+        let current = profiles_routes::current_profile(&state_bg, &headers);
+        let is_signed_in = current.is_some();
+        let active_profile = current.as_ref().map(|p| p.display_name.clone());
 
-    let doc = match pack.reader.get_document_by_slug(&slug) {
-        Ok(doc) => doc,
-        Err(PergamonError::NotFound(_)) => {
-            return (StatusCode::NOT_FOUND, "Document not found").into_response();
-        }
-        Err(err) => {
-            tracing::error!(error = %err, pack_id = %pack_id, slug = %slug, "failed to load video document");
-            return (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response();
-        }
-    };
+        let Some(pack) = state_bg.registry.get(&pack_id) else {
+            return Err((StatusCode::NOT_FOUND, "Pack not found"));
+        };
 
-    let Some(raw_meta) = doc.metadata_json.as_deref() else {
-        return (StatusCode::NOT_FOUND, "Video metadata not found").into_response();
-    };
-    let video_meta: VideoMetadata = match serde_json::from_str(raw_meta) {
-        Ok(meta) => meta,
-        Err(err) => {
+        let doc = match pack.reader.get_document_by_slug(&slug) {
+            Ok(doc) => doc,
+            Err(PergamonError::NotFound(_)) => {
+                return Err((StatusCode::NOT_FOUND, "Document not found"));
+            }
+            Err(err) => {
+                tracing::error!(error = %err, pack_id = %pack_id, slug = %slug, "failed to load video document");
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, "Internal server error"));
+            }
+        };
+
+        let Some(raw_meta) = doc.metadata_json.as_deref() else {
+            return Err((StatusCode::NOT_FOUND, "Video metadata not found"));
+        };
+        let video_meta: VideoMetadata = match serde_json::from_str(raw_meta) {
+            Ok(meta) => meta,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    pack_id = %pack_id,
+                    slug = %slug,
+                    "invalid video metadata_json"
+                );
+                return Err((StatusCode::NOT_FOUND, "Video metadata not found"));
+            }
+        };
+
+        let Some(validated_mime) = validate_media_filename(&video_meta.media_filename) else {
             tracing::warn!(
-                error = %err,
                 pack_id = %pack_id,
                 slug = %slug,
-                "invalid video metadata_json"
+                media_filename = %video_meta.media_filename,
+                "rejecting unsafe video media_filename in metadata_json"
             );
-            return (StatusCode::NOT_FOUND, "Video metadata not found").into_response();
-        }
-    };
+            return Err((StatusCode::NOT_FOUND, "Video metadata not found"));
+        };
+        let mime_type = match video_meta.mime_type.as_str() {
+            "video/mp4" | "video/webm" => video_meta.mime_type.clone(),
+            _ => validated_mime.to_owned(),
+        };
 
-    let Some(validated_mime) = validate_media_filename(&video_meta.media_filename) else {
-        tracing::warn!(
-            pack_id = %pack_id,
-            slug = %slug,
-            media_filename = %video_meta.media_filename,
-            "rejecting unsafe video media_filename in metadata_json"
-        );
-        return (StatusCode::NOT_FOUND, "Video metadata not found").into_response();
-    };
-    let mime_type = match video_meta.mime_type.as_str() {
-        "video/mp4" | "video/webm" => video_meta.mime_type.clone(),
-        _ => validated_mime.to_owned(),
-    };
+        let explicit_t = query.t.as_deref().and_then(parse_start_secs);
 
-    let explicit_t = query.t.as_deref().and_then(parse_start_secs);
+        let (start_secs, is_bookmarked, reading_lists) = if let Some(ref profile) = current {
+            let existing_progress = state_bg
+                .library
+                .list_reading_progress(&profile.profile_id, 500)
+                .ok()
+                .and_then(|items| {
+                    items
+                        .into_iter()
+                        .find(|p| p.pack_id == pack.pack_id && p.slug == doc.slug)
+                });
+            let (scroll_percent, prev_video_secs) = existing_progress
+                .map(|p| (p.scroll_percent, p.video_secs))
+                .unwrap_or((0, 0));
+            let resolved_secs = explicit_t.unwrap_or(prev_video_secs);
+            let chapter_slug = doc.parent_doc_id.map(|_| doc.slug.as_str());
+            if let Err(err) = state_bg.library.upsert_reading_progress(
+                &profile.profile_id,
+                &pack.pack_id,
+                &doc.slug,
+                &doc.title,
+                chapter_slug,
+                scroll_percent,
+                resolved_secs,
+            ) {
+                tracing::warn!(error = %err, "failed to record video reading progress");
+            }
 
-    let (start_secs, is_bookmarked, reading_lists) = if let Some(ref profile) = current {
-        let existing_progress = state
-            .library
-            .list_reading_progress(&profile.profile_id, 500)
-            .ok()
-            .and_then(|items| {
-                items
-                    .into_iter()
-                    .find(|p| p.pack_id == pack.pack_id && p.slug == doc.slug)
+            let bookmarked = state_bg
+                .library
+                .is_bookmarked(&profile.profile_id, &pack.pack_id, &doc.slug)
+                .unwrap_or(false);
+            let lists = state_bg
+                .library
+                .list_reading_list_names(&profile.profile_id)
+                .unwrap_or_default();
+            (resolved_secs, bookmarked, lists)
+        } else {
+            (explicit_t.unwrap_or(0), false, Vec::new())
+        };
+
+        let query_trimmed = query.q.as_deref().map(str::trim).unwrap_or("").to_owned();
+        let query_encoded = percent_encode(&query_trimmed);
+
+        let mut match_count = 0usize;
+        let start_f64 = start_secs as f64;
+        let mut cues = Vec::with_capacity(video_meta.cues.len());
+        for cue in &video_meta.cues {
+            let cue_start = if cue.start_secs.is_finite() && cue.start_secs >= 0.0 {
+                cue.start_secs
+            } else {
+                0.0
+            };
+            let cue_end = if cue.end_secs.is_finite() && cue.end_secs >= cue_start {
+                cue.end_secs
+            } else {
+                cue_start
+            };
+            let start_secs_int = cue_start.floor() as u64;
+            let (text_html, is_match) = highlight_cue_text(&cue.text, &query_trimmed);
+            if is_match {
+                match_count += 1;
+            }
+            let is_initial = start_secs > 0
+                && (start_secs_int == start_secs
+                    || (cue_end > cue_start && start_f64 >= cue_start && start_f64 < cue_end));
+            cues.push(VideoCueView {
+                start_secs: cue_start,
+                end_secs: cue_end,
+                start_secs_int,
+                timestamp_label: format_timestamp_label(cue_start),
+                text_html,
+                is_match,
+                is_initial,
             });
-        let (scroll_percent, prev_video_secs) = existing_progress
-            .map(|p| (p.scroll_percent, p.video_secs))
-            .unwrap_or((0, 0));
-        let resolved_secs = explicit_t.unwrap_or(prev_video_secs);
-        let chapter_slug = doc.parent_doc_id.map(|_| doc.slug.as_str());
-        if let Err(err) = state.library.upsert_reading_progress(
-            &profile.profile_id,
-            &pack.pack_id,
-            &doc.slug,
-            &doc.title,
-            chapter_slug,
-            scroll_percent,
-            resolved_secs,
-        ) {
-            tracing::warn!(error = %err, "failed to record video reading progress");
         }
 
-        let bookmarked = state
-            .library
-            .is_bookmarked(&profile.profile_id, &pack.pack_id, &doc.slug)
-            .unwrap_or(false);
-        let lists = state
-            .library
-            .list_reading_list_names(&profile.profile_id)
+        let duration_secs = if video_meta.duration_secs.is_finite() && video_meta.duration_secs > 0.0 {
+            video_meta.duration_secs
+        } else {
+            cues.iter().map(|c| c.end_secs).fold(0.0_f64, f64::max)
+        };
+        let duration_label = if duration_secs > 0.0 {
+            format_timestamp_label(duration_secs)
+        } else {
+            String::new()
+        };
+
+        let size_bytes = if video_meta.size_bytes > 0 {
+            video_meta.size_bytes
+        } else {
+            let media_path = media_root_for(&pack.path).join(&video_meta.media_filename);
+            std::fs::metadata(&media_path).map(|m| m.len()).unwrap_or(0)
+        };
+        let size_human = if size_bytes > 0 {
+            format_bytes_human(size_bytes)
+        } else {
+            String::new()
+        };
+
+        let taxa = pack
+            .reader
+            .list_document_taxa(doc.doc_id)
             .unwrap_or_default();
-        (resolved_secs, bookmarked, lists)
-    } else {
-        (explicit_t.unwrap_or(0), false, Vec::new())
-    };
+        let pack_meta = pack.reader.meta();
 
-    let query_trimmed = query.q.as_deref().map(str::trim).unwrap_or("").to_owned();
-    let query_encoded = percent_encode(&query_trimmed);
+        Ok(VideoTemplate {
+            theme,
+            active_profile,
+            keeper_available,
+            is_signed_in,
+            is_bookmarked,
+            reading_lists,
+            pack_id: pack.pack_id,
+            pack_title: pack_meta.title.clone(),
+            pack_license: pack_meta.license.clone(),
+            pack_root_hash: pack_meta.root_hash.clone(),
+            slug: doc.slug,
+            title: doc.title,
+            subtitle: doc.subtitle.unwrap_or_default(),
+            author: doc.author.unwrap_or_default(),
+            summary: doc.summary.unwrap_or_default(),
+            taxa,
+            media_filename: video_meta.media_filename,
+            mime_type,
+            size_human,
+            duration_label,
+            start_secs,
+            start_label: format_timestamp_label(start_secs as f64),
+            query: query_trimmed,
+            query_encoded,
+            match_count,
+            cues,
+        })
+    })
+    .await;
 
-    let mut match_count = 0usize;
-    let start_f64 = start_secs as f64;
-    let mut cues = Vec::with_capacity(video_meta.cues.len());
-    for cue in &video_meta.cues {
-        let cue_start = if cue.start_secs.is_finite() && cue.start_secs >= 0.0 {
-            cue.start_secs
-        } else {
-            0.0
-        };
-        let cue_end = if cue.end_secs.is_finite() && cue.end_secs >= cue_start {
-            cue.end_secs
-        } else {
-            cue_start
-        };
-        let start_secs_int = cue_start.floor() as u64;
-        let (text_html, is_match) = highlight_cue_text(&cue.text, &query_trimmed);
-        if is_match {
-            match_count += 1;
-        }
-        let is_initial = start_secs > 0
-            && (start_secs_int == start_secs
-                || (cue_end > cue_start && start_f64 >= cue_start && start_f64 < cue_end));
-        cues.push(VideoCueView {
-            start_secs: cue_start,
-            end_secs: cue_end,
-            start_secs_int,
-            timestamp_label: format_timestamp_label(cue_start),
-            text_html,
-            is_match,
-            is_initial,
-        });
-    }
-
-    let duration_secs = if video_meta.duration_secs.is_finite() && video_meta.duration_secs > 0.0 {
-        video_meta.duration_secs
-    } else {
-        cues.iter().map(|c| c.end_secs).fold(0.0_f64, f64::max)
-    };
-    let duration_label = if duration_secs > 0.0 {
-        format_timestamp_label(duration_secs)
-    } else {
-        String::new()
-    };
-
-    let size_bytes = if video_meta.size_bytes > 0 {
-        video_meta.size_bytes
-    } else {
-        let media_path = media_root_for(&pack.path).join(&video_meta.media_filename);
-        std::fs::metadata(&media_path).map(|m| m.len()).unwrap_or(0)
-    };
-    let size_human = if size_bytes > 0 {
-        format_bytes_human(size_bytes)
-    } else {
-        String::new()
-    };
-
-    let taxa = pack
-        .reader
-        .list_document_taxa(doc.doc_id)
-        .unwrap_or_default();
-    let pack_meta = pack.reader.meta();
-
-    let tmpl = VideoTemplate {
-        theme,
-        active_profile,
-        is_signed_in,
-        is_bookmarked,
-        reading_lists,
-        pack_id: pack.pack_id,
-        pack_title: pack_meta.title.clone(),
-        pack_license: pack_meta.license.clone(),
-        pack_root_hash: pack_meta.root_hash.clone(),
-        slug: doc.slug,
-        title: doc.title,
-        subtitle: doc.subtitle.unwrap_or_default(),
-        author: doc.author.unwrap_or_default(),
-        summary: doc.summary.unwrap_or_default(),
-        taxa,
-        media_filename: video_meta.media_filename,
-        mime_type,
-        size_human,
-        duration_label,
-        start_secs,
-        start_label: format_timestamp_label(start_secs as f64),
-        query: query_trimmed,
-        query_encoded,
-        match_count,
-        cues,
-    };
-
-    match tmpl.render() {
-        Ok(html) => (StatusCode::OK, Html(html)).into_response(),
+    match res {
+        Ok(Ok(tmpl)) => match tmpl.render() {
+            Ok(html) => (StatusCode::OK, Html(html)).into_response(),
+            Err(err) => {
+                tracing::error!(error = %err, "video template render failed");
+                (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
+            }
+        },
+        Ok(Err((status, msg))) => (status, msg).into_response(),
         Err(err) => {
-            tracing::error!(error = %err, "video template render failed");
-            (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
+            tracing::error!(error = %err, "blocking video_player task failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
         }
     }
 }

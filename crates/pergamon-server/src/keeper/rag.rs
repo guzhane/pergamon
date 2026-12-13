@@ -6,7 +6,6 @@
 //! strictly grounded prompt construction for the local Keeper sidecar.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use pergamon_core::config::KeeperTier;
@@ -15,7 +14,7 @@ use pergamon_core::library::wiki::LocalSearchHit;
 use pergamon_core::pack::reader::sanitize_fts_query;
 use pergamon_core::pack::schema;
 use pergamon_core::pack::types::{ContentFormat, DocType, DocumentRecord, SearchHit};
-use pergamon_core::vec_sidecar::{self, VecSidecarReader};
+use pergamon_core::vec_sidecar;
 use pulldown_cmark::{Event, Options, Parser};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -611,18 +610,23 @@ async fn retrieve_passages_internal(
 
     let query_terms = extract_query_terms(question);
     let candidate_limit = (budget.max_passages.saturating_mul(4)).clamp(12, 48);
-    let packs = registry.list_packs();
 
-    // 1. Federated BM25 FTS5 retrieval across mounted packs + non-keeper local wiki/uploads
+    // 1. Federated BM25 FTS5 retrieval across cataloged packs + non-keeper local wiki/uploads
     //    inside `tokio::task::spawn_blocking`.
     let bm25_hits = match &library {
         LibrarySource::Shared(lib_arc) => {
-            let packs_bg = packs.clone();
+            let reg_bg = registry.clone();
             let lib_bg = Arc::clone(lib_arc);
             let q_bg = question.to_owned();
             let terms_bg = query_terms.clone();
             match tokio::task::spawn_blocking(move || {
-                run_fts_candidates(&packs_bg, Some(&lib_bg), &q_bg, &terms_bg, candidate_limit)
+                run_fts_candidates(
+                    Some(&reg_bg),
+                    Some(&lib_bg),
+                    &q_bg,
+                    &terms_bg,
+                    candidate_limit,
+                )
             })
             .await
             {
@@ -634,11 +638,11 @@ async fn retrieve_passages_internal(
             }
         }
         LibrarySource::Borrowed(lib_ref) => {
-            let packs_bg = packs.clone();
+            let reg_bg = registry.clone();
             let q_bg = question.to_owned();
             let terms_bg = query_terms.clone();
             let pack_hits = match tokio::task::spawn_blocking(move || {
-                run_fts_candidates(&packs_bg, None, &q_bg, &terms_bg, candidate_limit)
+                run_fts_candidates(Some(&reg_bg), None, &q_bg, &terms_bg, candidate_limit)
             })
             .await
             {
@@ -652,9 +656,9 @@ async fn retrieve_passages_internal(
         }
     };
 
-    // 2. Optional Tier 3+ hybrid `.perg-vec` retrieval + RRF fusion.
+    // 2. Optional Tier 3+ hybrid `.perg-vec` retrieval + RRF fusion using cached sidecars.
     let mut ranked = if budget.use_hybrid_vec && client.is_configured() {
-        fuse_with_vec_sidecars(&packs, client, question, bm25_hits, candidate_limit).await
+        fuse_with_vec_sidecars(registry, client, question, bm25_hits, candidate_limit).await
     } else {
         bm25_hits
             .into_iter()
@@ -664,12 +668,12 @@ async fn retrieve_passages_internal(
 
     // 3. Optional Tier 3+ multi-hop cross-pack enrichment (inside `spawn_blocking`).
     if budget.use_multi_hop && !ranked.is_empty() {
-        let packs_bg = packs.clone();
+        let reg_bg = registry.clone();
         let max_passages = budget.max_passages;
         let ranked_in = std::mem::take(&mut ranked);
         ranked = match tokio::task::spawn_blocking(move || {
             let mut list = ranked_in;
-            enrich_multi_hop(&packs_bg, &mut list, max_passages);
+            enrich_multi_hop(&reg_bg, &mut list, max_passages);
             list
         })
         .await
@@ -684,17 +688,15 @@ async fn retrieve_passages_internal(
 
     // 4. Decompress bodies, strip markup, and extract focused excerpts within the tier budget
     //    inside `tokio::task::spawn_blocking`.
-    let pack_map: HashMap<String, MountedPack> =
-        packs.into_iter().map(|p| (p.pack_id.clone(), p)).collect();
-
     match library {
         LibrarySource::Shared(lib_arc) => {
+            let reg_bg = registry.clone();
             let terms_bg = query_terms;
             let max_passages = budget.max_passages;
             let max_words = budget.max_words_per_passage;
             match tokio::task::spawn_blocking(move || {
                 materialize_all_passages(
-                    &pack_map,
+                    &reg_bg,
                     &lib_arc,
                     ranked,
                     &terms_bg,
@@ -729,10 +731,12 @@ async fn retrieve_passages_internal(
                         budget.max_words_per_passage,
                         next_index,
                     )
-                } else if let Some(pack) = pack_map.get(&candidate.pack_id).cloned() {
+                } else {
+                    let reg_bg = registry.clone();
                     let terms = query_terms.clone();
                     let max_words = budget.max_words_per_passage;
                     match tokio::task::spawn_blocking(move || {
+                        let pack = reg_bg.get(&candidate.pack_id)?;
                         materialize_pack_passage(&pack, &candidate, &terms, max_words, next_index)
                     })
                     .await
@@ -746,8 +750,6 @@ async fn retrieve_passages_internal(
                             None
                         }
                     }
-                } else {
-                    None
                 };
 
                 if let Some(passage) = maybe_passage {
@@ -760,7 +762,7 @@ async fn retrieve_passages_internal(
 }
 
 fn materialize_all_passages(
-    pack_map: &HashMap<String, MountedPack>,
+    registry: &PackRegistry,
     library: &LibraryDb,
     ranked: Vec<CandidateHit>,
     query_terms: &[String],
@@ -778,8 +780,8 @@ fn materialize_all_passages(
             || candidate.href.starts_with("/uploads/")
         {
             materialize_local_passage(library, &candidate, query_terms, max_words, next_index)
-        } else if let Some(pack) = pack_map.get(&candidate.pack_id) {
-            materialize_pack_passage(pack, &candidate, query_terms, max_words, next_index)
+        } else if let Some(pack) = registry.get(&candidate.pack_id) {
+            materialize_pack_passage(&pack, &candidate, query_terms, max_words, next_index)
         } else {
             None
         };
@@ -1176,7 +1178,7 @@ fn federated_hit_from_local(hit: LocalSearchHit) -> FederatedHit {
 }
 
 fn search_packs_and_local_excluding_keeper(
-    packs: &[MountedPack],
+    registry: Option<&PackRegistry>,
     library: Option<&LibraryDb>,
     raw_query: &str,
     limit: usize,
@@ -1189,19 +1191,24 @@ fn search_packs_and_local_excluding_keeper(
     }
 
     let mut hits = Vec::new();
-    for pack in packs {
-        match pack.reader.search_fts(&fts_query, limit) {
-            Ok(pack_hits) => {
-                for hit in pack_hits {
-                    hits.push(federated_hit_from_pack(pack, hit));
+    if let Some(reg) = registry {
+        for entry in reg.list_catalog() {
+            let Some(pack) = reg.get(&entry.pack_id) else {
+                continue;
+            };
+            match pack.reader.search_fts(&fts_query, limit) {
+                Ok(pack_hits) => {
+                    for hit in pack_hits {
+                        hits.push(federated_hit_from_pack(&pack, hit));
+                    }
                 }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    pack_id = %pack.pack_id,
-                    error = %err,
-                    "Keeper FTS5 search failed for pack; skipping"
-                );
+                Err(err) => {
+                    tracing::warn!(
+                        pack_id = %pack.pack_id,
+                        error = %err,
+                        "Keeper FTS5 search failed for pack; skipping"
+                    );
+                }
             }
         }
     }
@@ -1233,7 +1240,7 @@ fn search_packs_and_local_excluding_keeper(
 }
 
 fn run_fts_candidates(
-    packs: &[MountedPack],
+    registry: Option<&PackRegistry>,
     library: Option<&LibraryDb>,
     raw_question: &str,
     query_terms: &[String],
@@ -1245,7 +1252,7 @@ fn run_fts_candidates(
         query_terms.join(" ")
     };
 
-    let mut hits = search_packs_and_local_excluding_keeper(packs, library, &primary_q, limit);
+    let mut hits = search_packs_and_local_excluding_keeper(registry, library, &primary_q, limit);
 
     if hits.len() >= limit || query_terms.len() <= 1 {
         return hits;
@@ -1261,7 +1268,7 @@ fn run_fts_candidates(
     let fallback_keywords = select_fallback_keywords(query_terms);
     let mut by_key: HashMap<(String, String), (usize, f64, FederatedHit)> = HashMap::new();
     for kw in fallback_keywords {
-        let kw_hits = search_packs_and_local_excluding_keeper(packs, library, kw, limit);
+        let kw_hits = search_packs_and_local_excluding_keeper(registry, library, kw, limit);
         for hit in kw_hits {
             let key = (hit.pack_id.clone(), hit.slug.clone());
             if seen.contains(&key) {
@@ -1307,7 +1314,7 @@ fn merge_local_fts_candidates(
     query_terms: &[String],
     limit: usize,
 ) -> Vec<FederatedHit> {
-    let local_hits = run_fts_candidates(&[], Some(library), raw_question, query_terms, limit);
+    let local_hits = run_fts_candidates(None, Some(library), raw_question, query_terms, limit);
     if local_hits.is_empty() {
         return pack_hits;
     }
@@ -1352,39 +1359,40 @@ fn select_fallback_keywords(query_terms: &[String]) -> Vec<&str> {
 }
 
 async fn fuse_with_vec_sidecars(
-    packs: &[MountedPack],
+    registry: &PackRegistry,
     client: &KeeperClient,
     question: &str,
     bm25_hits: Vec<FederatedHit>,
     candidate_limit: usize,
 ) -> Vec<CandidateHit> {
-    let packs_owned = packs.to_vec();
-    let packs_with_sidecars: Vec<(MountedPack, PathBuf)> =
-        match tokio::task::spawn_blocking(move || {
-            packs_owned
+    let reg_discover = registry.clone();
+    let sidecar_pack_ids: Vec<String> = match tokio::task::spawn_blocking(move || {
+        reg_discover
+            .list_catalog()
+            .into_iter()
+            .filter_map(|entry| {
+                let has_sidecar = entry.vec_sidecar_path.is_some()
+                    || vec_sidecar::sidecar_path_for_pack(&entry.path).is_file();
+                has_sidecar.then_some(entry.pack_id)
+            })
+            .collect()
+    })
+    .await
+    {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "blocking sidecar discovery failed; falling back to pure FTS5 retrieval"
+            );
+            return bm25_hits
                 .into_iter()
-                .filter_map(|pack| {
-                    let sidecar_path = vec_sidecar::sidecar_path_for_pack(&pack.path);
-                    sidecar_path.is_file().then_some((pack, sidecar_path))
-                })
-                .collect()
-        })
-        .await
-        {
-            Ok(list) => list,
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "blocking sidecar discovery failed; falling back to pure FTS5 retrieval"
-                );
-                return bm25_hits
-                    .into_iter()
-                    .map(CandidateHit::from_federated)
-                    .collect();
-            }
-        };
+                .map(CandidateHit::from_federated)
+                .collect();
+        }
+    };
 
-    if packs_with_sidecars.is_empty() {
+    if sidecar_pack_ids.is_empty() {
         return bm25_hits
             .into_iter()
             .map(CandidateHit::from_federated)
@@ -1414,9 +1422,11 @@ async fn fuse_with_vec_sidecars(
     };
 
     let fallback_hits = bm25_hits.clone();
+    let reg_search = registry.clone();
     match tokio::task::spawn_blocking(move || {
         fuse_with_vec_sidecars_blocking(
-            packs_with_sidecars,
+            &reg_search,
+            &sidecar_pack_ids,
             &embed_model_used,
             &query_embedding,
             bm25_hits,
@@ -1440,7 +1450,8 @@ async fn fuse_with_vec_sidecars(
 }
 
 fn fuse_with_vec_sidecars_blocking(
-    packs_with_sidecars: Vec<(MountedPack, PathBuf)>,
+    registry: &PackRegistry,
+    sidecar_pack_ids: &[String],
     embed_model_used: &str,
     query_embedding: &[f32],
     bm25_hits: Vec<FederatedHit>,
@@ -1461,29 +1472,24 @@ fn fuse_with_vec_sidecars_blocking(
     let mut hybrid_packs: HashSet<String> = HashSet::new();
     let raw_vec_limit = candidate_limit.saturating_mul(3);
 
-    for (pack, sidecar_path) in packs_with_sidecars {
-        let reader = match VecSidecarReader::open(&sidecar_path) {
-            Ok(r) => r,
-            Err(err) => {
-                tracing::warn!(
-                    pack_id = %pack.pack_id,
-                    path = %sidecar_path.display(),
-                    error = %err,
-                    "failed to open .perg-vec sidecar; falling back to FTS5 for pack"
-                );
-                continue;
-            }
+    for pack_id in sidecar_pack_ids {
+        let Some(reader) = registry.get_vec_sidecar(pack_id) else {
+            continue;
         };
 
         if !reader.matches_model(embed_model_used) {
             tracing::warn!(
-                pack_id = %pack.pack_id,
+                pack_id = %pack_id,
                 sidecar_model = %reader.model_name(),
                 configured_embedding_model = %embed_model_used,
                 "skipping .perg-vec sidecar due to embedding model mismatch; falling back to FTS5 for pack"
             );
             continue;
         }
+
+        let Some(pack) = registry.get(pack_id) else {
+            continue;
+        };
 
         // Search a wider chunk window and deduplicate by `doc_id` preserving the
         // first/highest-ranked chunk order and its best-scoring chunk excerpt.
@@ -1598,11 +1604,11 @@ fn resolve_pack_slugs_by_doc_ids(pack: &MountedPack, doc_ids: &[i64]) -> HashMap
 }
 
 fn enrich_multi_hop(
-    packs: &[MountedPack],
+    registry: &PackRegistry,
     candidates: &mut Vec<CandidateHit>,
     max_passages: usize,
 ) {
-    if max_passages == 0 || packs.len() <= 1 {
+    if max_passages == 0 || registry.pack_count() <= 1 {
         return;
     }
 
@@ -1614,7 +1620,7 @@ fn enrich_multi_hop(
         return;
     };
 
-    let Some(pack) = packs.iter().find(|p| p.pack_id == seed.pack_id) else {
+    let Some(pack) = registry.get(&seed.pack_id) else {
         return;
     };
     let Ok(doc) = pack.reader.get_document_by_slug(&seed.slug) else {
@@ -1644,7 +1650,8 @@ fn enrich_multi_hop(
         return;
     }
 
-    let related = find_related_across_packs_in_slice(packs, &seed.pack_id, &doc, &taxa, needed);
+    let related =
+        find_related_across_packs_in_registry(registry, &seed.pack_id, &doc, &taxa, needed);
     let mut seen: HashSet<(String, String)> = candidates[..top_window]
         .iter()
         .map(|c| (c.pack_id.clone(), c.slug.clone()))
@@ -1673,8 +1680,8 @@ fn enrich_multi_hop(
     }
 }
 
-fn find_related_across_packs_in_slice(
-    packs: &[MountedPack],
+fn find_related_across_packs_in_registry(
+    registry: &PackRegistry,
     current_pack_id: &str,
     doc: &DocumentRecord,
     taxa: &[String],
@@ -1684,11 +1691,13 @@ fn find_related_across_packs_in_slice(
         return Vec::new();
     }
 
-    let other_packs: Vec<&MountedPack> = packs
-        .iter()
-        .filter(|p| p.pack_id != current_pack_id)
+    let other_ids: Vec<String> = registry
+        .list_catalog()
+        .into_iter()
+        .filter(|e| e.pack_id != current_pack_id)
+        .map(|e| e.pack_id)
         .collect();
-    if other_packs.is_empty() {
+    if other_ids.is_empty() {
         return Vec::new();
     }
 
@@ -1697,11 +1706,14 @@ fn find_related_across_packs_in_slice(
 
     let fts_query = build_multi_hop_fts_query(&doc.title);
     if !fts_query.is_empty() {
-        for pack in &other_packs {
+        for pack_id in &other_ids {
+            let Some(pack) = registry.get(pack_id) else {
+                continue;
+            };
             if let Ok(pack_hits) = pack.reader.search_fts(&fts_query, limit) {
                 for hit in pack_hits {
                     if seen.insert((pack.pack_id.clone(), hit.slug.clone())) {
-                        hits.push(federated_hit_from_pack(pack, hit));
+                        hits.push(federated_hit_from_pack(&pack, hit));
                     }
                 }
             }
@@ -1716,11 +1728,14 @@ fn find_related_across_packs_in_slice(
 
     if hits.len() < limit && !taxa.is_empty() {
         'taxon_loop: for taxon in taxa {
-            for pack in &other_packs {
+            for pack_id in &other_ids {
+                let Some(pack) = registry.get(pack_id) else {
+                    continue;
+                };
                 if let Ok(related_docs) = pack.reader.list_documents_by_taxon(taxon, limit, 0) {
                     for related_doc in related_docs {
                         if seen.insert((pack.pack_id.clone(), related_doc.slug.clone())) {
-                            hits.push(federated_hit_from_doc(pack, related_doc, 0.0));
+                            hits.push(federated_hit_from_doc(&pack, related_doc, 0.0));
                             if hits.len() >= limit {
                                 break 'taxon_loop;
                             }

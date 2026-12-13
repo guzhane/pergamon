@@ -78,6 +78,7 @@ pub fn active_profile_name(state: &AppState, headers: &HeaderMap) -> Option<Stri
 struct ProfilesTemplate {
     theme: Theme,
     active_profile: Option<String>,
+    keeper_available: bool,
     current: Option<Profile>,
     profiles: Vec<Profile>,
     error: Option<String>,
@@ -100,7 +101,7 @@ struct LoginProfileForm {
 }
 
 async fn profiles_page_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    render_profiles_page(&state, &headers, StatusCode::OK, None)
+    render_profiles_page(&state, &headers, StatusCode::OK, None).await
 }
 
 async fn profiles_create_handler(
@@ -108,36 +109,28 @@ async fn profiles_create_handler(
     headers: HeaderMap,
     Form(form): Form<CreateProfileForm>,
 ) -> Response {
-    let library = Arc::clone(&state.library);
+    let state_bg = Arc::clone(&state);
+    let headers_bg = headers.clone();
     let username = form.username;
     let display_name = form.display_name;
     let pin = form.pin;
 
     let create_res = tokio::task::spawn_blocking(move || {
         let pin_opt = (!pin.is_empty()).then_some(pin.as_str());
-        library.create_profile(&username, &display_name, pin_opt)
+        let profile = state_bg
+            .library
+            .create_profile(&username, &display_name, pin_opt)?;
+        let token = state_bg.library.create_session(&profile.profile_id)?;
+        revoke_existing_sessions(&state_bg, &headers_bg);
+        Ok::<_, PergamonError>(token)
     })
     .await;
 
     match create_res {
-        Ok(Ok(profile)) => match state.library.create_session(&profile.profile_id) {
-            Ok(token) => {
-                revoke_existing_sessions(&state, &headers);
-                redirect_with_session_cookie("/profiles", &token)
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "failed to create session for new profile");
-                render_profiles_page(
-                    &state,
-                    &headers,
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Some("Profile created, but starting a session failed.".to_owned()),
-                )
-            }
-        },
+        Ok(Ok(token)) => redirect_with_session_cookie("/profiles", &token),
         Ok(Err(err)) => {
             let (status, message) = classify_profile_create_error(&err);
-            render_profiles_page(&state, &headers, status, Some(message))
+            render_profiles_page(&state, &headers, status, Some(message)).await
         }
         Err(err) => {
             tracing::error!(error = %err, "profile creation task panicked");
@@ -147,6 +140,7 @@ async fn profiles_create_handler(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Some("Could not create profile due to an internal error.".to_owned()),
             )
+            .await
         }
     }
 }
@@ -156,38 +150,44 @@ async fn profiles_login_handler(
     headers: HeaderMap,
     Form(form): Form<LoginProfileForm>,
 ) -> Response {
-    let library = Arc::clone(&state.library);
+    let state_bg = Arc::clone(&state);
+    let headers_bg = headers.clone();
     let username = form.username;
     let pin = form.pin;
 
     let auth_res = tokio::task::spawn_blocking(move || {
         let pin_opt = (!pin.is_empty()).then_some(pin.as_str());
-        library.authenticate_profile(&username, pin_opt)
+        match state_bg.library.authenticate_profile(&username, pin_opt)? {
+            Some(profile) => {
+                let token = state_bg.library.create_session(&profile.profile_id)?;
+                revoke_existing_sessions(&state_bg, &headers_bg);
+                Ok::<_, PergamonError>(Some(token))
+            }
+            None => Ok(None),
+        }
     })
     .await;
 
     match auth_res {
-        Ok(Ok(Some(profile))) => match state.library.create_session(&profile.profile_id) {
-            Ok(token) => {
-                revoke_existing_sessions(&state, &headers);
-                redirect_with_session_cookie("/profiles", &token)
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "failed to create session during login");
-                render_profiles_page(
-                    &state,
-                    &headers,
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Some("Failed to start session.".to_owned()),
-                )
-            }
-        },
-        Ok(Ok(None)) => render_profiles_page(
-            &state,
-            &headers,
-            StatusCode::UNAUTHORIZED,
-            Some("Invalid username or PIN.".to_owned()),
-        ),
+        Ok(Ok(Some(token))) => redirect_with_session_cookie("/profiles", &token),
+        Ok(Ok(None)) => {
+            render_profiles_page(
+                &state,
+                &headers,
+                StatusCode::UNAUTHORIZED,
+                Some("Invalid username or PIN.".to_owned()),
+            )
+            .await
+        }
+        Ok(Err(PergamonError::Io(io_err))) if io_err.kind() == ErrorKind::PermissionDenied => {
+            render_profiles_page(
+                &state,
+                &headers,
+                StatusCode::TOO_MANY_REQUESTS,
+                Some(io_err.to_string()),
+            )
+            .await
+        }
         Ok(Err(err)) => {
             tracing::error!(error = %err, "profile authentication failed");
             render_profiles_page(
@@ -196,6 +196,7 @@ async fn profiles_login_handler(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Some("Authentication failed due to an internal error.".to_owned()),
             )
+            .await
         }
         Err(err) => {
             tracing::error!(error = %err, "profile authentication task panicked");
@@ -205,6 +206,7 @@ async fn profiles_login_handler(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Some("Authentication failed due to an internal error.".to_owned()),
             )
+            .await
         }
     }
 }
@@ -213,7 +215,11 @@ async fn profiles_logout_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    revoke_existing_sessions(&state, &headers);
+    let state_bg = Arc::clone(&state);
+    let _ = tokio::task::spawn_blocking(move || {
+        revoke_existing_sessions(&state_bg, &headers);
+    })
+    .await;
 
     let mut response = Redirect::to("/profiles").into_response();
     response.headers_mut().insert(
@@ -244,26 +250,37 @@ fn redirect_with_session_cookie(target: &str, token: &str) -> Response {
     response
 }
 
-fn render_profiles_page(
-    state: &AppState,
+async fn render_profiles_page(
+    state: &Arc<AppState>,
     headers: &HeaderMap,
     status: StatusCode,
     error: Option<String>,
 ) -> Response {
     let theme = theme_from_headers(headers);
-    let current = current_profile(state, headers);
+    let keeper_available = state.keeper.is_available().await;
+    let state_bg = Arc::clone(state);
+    let headers_bg = headers.clone();
+
+    let (current, profiles) = tokio::task::spawn_blocking(move || {
+        let current = current_profile(&state_bg, &headers_bg);
+        let profiles = match state_bg.library.list_profiles() {
+            Ok(list) => list,
+            Err(err) => {
+                tracing::error!(error = %err, "failed to list local profiles");
+                Vec::new()
+            }
+        };
+        (current, profiles)
+    })
+    .await
+    .unwrap_or((None, Vec::new()));
+
     let active_profile = current.as_ref().map(|p| p.display_name.clone());
-    let profiles = match state.library.list_profiles() {
-        Ok(list) => list,
-        Err(err) => {
-            tracing::error!(error = %err, "failed to list local profiles");
-            Vec::new()
-        }
-    };
 
     let tmpl = ProfilesTemplate {
         theme,
         active_profile,
+        keeper_available,
         current,
         profiles,
         error,

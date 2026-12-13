@@ -28,7 +28,7 @@ use pergamon_core::pack::types::{DocType, DocumentRecord};
 
 use crate::media_routes;
 use crate::profiles_routes;
-use crate::registry::MountedPack;
+use crate::registry::PackCatalogEntry;
 use crate::routes::{AppState, theme_from_headers};
 use crate::search::{self, SearchParams};
 use crate::theme::Theme;
@@ -684,6 +684,7 @@ struct PinSvg {
 struct MapsTemplate {
     theme: Theme,
     active_profile: Option<String>,
+    keeper_available: bool,
     query: String,
     center_lat: String,
     center_lon: String,
@@ -762,6 +763,7 @@ async fn maps_handler(
     Query(raw_query): Query<MapsQueryParams>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
+    let keeper_available = state.keeper.is_available().await;
     let parsed = raw_query.parse();
 
     let state_bg = Arc::clone(&state);
@@ -858,6 +860,7 @@ async fn maps_handler(
         let tmpl = MapsTemplate {
             theme,
             active_profile,
+            keeper_available,
             query: parsed.q,
             center_lat: format!("{:.6}", viewport.center_lat),
             center_lon: format!("{:.6}", viewport.center_lon),
@@ -978,7 +981,7 @@ async fn maps_tile_handler(
 // ============================================================================
 
 fn load_gazetteer_places(state: &AppState, query: &ParsedMapsQuery) -> Vec<PlaceView> {
-    let mut raw_docs: Vec<(MountedPack, DocumentRecord)> = Vec::new();
+    let mut raw_docs: Vec<(PackCatalogEntry, DocumentRecord)> = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
 
     if !query.q.is_empty() {
@@ -996,9 +999,11 @@ fn load_gazetteer_places(state: &AppState, query: &ParsedMapsQuery) -> Vec<Place
             if !seen.insert((hit.pack_id.clone(), hit.slug.clone())) {
                 continue;
             }
-            if let Some(pack) = state.registry.get(&hit.pack_id) {
-                match pack.reader.get_document_by_slug(&hit.slug) {
-                    Ok(doc) => raw_docs.push((pack, doc)),
+            if let Some(entry) = state.registry.get_catalog(&hit.pack_id)
+                && let Some(reader) = state.registry.get_reader(&hit.pack_id)
+            {
+                match reader.get_document_by_slug(&hit.slug) {
+                    Ok(doc) => raw_docs.push((entry, doc)),
                     Err(err) => {
                         tracing::warn!(
                             pack_id = %hit.pack_id,
@@ -1011,25 +1016,28 @@ fn load_gazetteer_places(state: &AppState, query: &ParsedMapsQuery) -> Vec<Place
             }
         }
     } else {
-        for pack in state.registry.list_packs() {
+        for entry in state.registry.list_catalog() {
+            let Some(reader) = state.registry.get_reader(&entry.pack_id) else {
+                continue;
+            };
             for taxon in ["local/maps", "local"] {
                 if raw_docs.len() >= MAX_PLACES {
                     break;
                 }
-                match pack.reader.list_documents_by_taxon(taxon, MAX_PLACES, 0) {
+                match reader.list_documents_by_taxon(taxon, MAX_PLACES, 0) {
                     Ok(docs) => {
                         for doc in docs {
                             if doc.doc_type != DocType::Place {
                                 continue;
                             }
-                            if seen.insert((pack.pack_id.clone(), doc.slug.clone())) {
-                                raw_docs.push((pack.clone(), doc));
+                            if seen.insert((entry.pack_id.clone(), doc.slug.clone())) {
+                                raw_docs.push((entry.clone(), doc));
                             }
                         }
                     }
                     Err(err) => {
                         tracing::warn!(
-                            pack_id = %pack.pack_id,
+                            pack_id = %entry.pack_id,
                             taxon,
                             error = %err,
                             "failed to list place documents by taxon"
@@ -1050,11 +1058,11 @@ fn load_gazetteer_places(state: &AppState, query: &ParsedMapsQuery) -> Vec<Place
         raw_docs.truncate(MAX_PLACES);
     }
 
-    let all_packs = state.registry.list_packs();
+    let all_catalog = state.registry.list_catalog();
     let q_ref = (!query.q.is_empty()).then_some(query.q.as_str());
     let mut places = Vec::with_capacity(raw_docs.len());
 
-    for (pack, doc) in raw_docs {
+    for (entry, doc) in raw_docs {
         let Some(meta) = parse_place_metadata(doc.metadata_json.as_deref()) else {
             continue;
         };
@@ -1071,13 +1079,13 @@ fn load_gazetteer_places(state: &AppState, query: &ParsedMapsQuery) -> Vec<Place
             .is_some_and(|sel| sel.eq_ignore_ascii_case(&doc.slug));
         let wiki_links = find_wiki_links_for_place(
             state,
-            &all_packs,
-            &pack.pack_id,
+            &all_catalog,
+            &entry.pack_id,
             &doc.slug,
             &doc.title,
             meta.wiki_slug.as_deref(),
         );
-        let read_href = format!("/read/{}/{}", pack.pack_id, doc.slug);
+        let read_href = format!("/read/{}/{}", entry.pack_id, doc.slug);
         let map_href = build_maps_href(lat, lon, DEFAULT_PLACE_ZOOM, q_ref, Some(&doc.slug));
         let feature_label = meta
             .feature_class
@@ -1086,8 +1094,8 @@ fn load_gazetteer_places(state: &AppState, query: &ParsedMapsQuery) -> Vec<Place
         let elevation_label = meta.elevation_m.map(|m| format!("{m} m"));
 
         places.push(PlaceView {
-            pack_id: pack.pack_id.clone(),
-            pack_title: pack.reader.meta().title.clone(),
+            pack_id: entry.pack_id.clone(),
+            pack_title: entry.meta.title.clone(),
             slug: doc.slug,
             title: doc.title,
             lat,
@@ -1119,11 +1127,11 @@ fn parse_place_metadata(raw: Option<&str>) -> Option<PlaceMetadata> {
     serde_json::from_str(text).ok()
 }
 
-/// Resolves direct `O(log N)` slug lookups across local wiki articles and mounted packs
-/// without running any FTS5 fan-out queries.
+/// Resolves direct `O(log N)` slug lookups across local wiki articles and cataloged packs
+/// via the bounded LRU reader pool without running any FTS5 fan-out queries.
 fn find_wiki_links_for_place(
     state: &AppState,
-    packs: &[MountedPack],
+    catalog: &[PackCatalogEntry],
     place_pack_id: &str,
     place_slug: &str,
     place_title: &str,
@@ -1153,26 +1161,29 @@ fn find_wiki_links_for_place(
         }
     }
 
-    for pack in packs {
+    for entry in catalog {
         if links.len() >= MAX_WIKI_LINKS_PER_PLACE {
             return links;
         }
+        let Some(reader) = state.registry.get_reader(&entry.pack_id) else {
+            continue;
+        };
         for cand in &candidates {
-            if let Ok(doc) = pack.reader.get_document_by_slug(cand) {
+            if let Ok(doc) = reader.get_document_by_slug(cand) {
                 if doc.doc_type == DocType::Place
-                    || (pack.pack_id == place_pack_id && doc.slug == place_slug)
+                    || (entry.pack_id == place_pack_id && doc.slug == place_slug)
                 {
                     continue;
                 }
                 let href = match doc.doc_type {
-                    DocType::Video => format!("/video/{}/{}", pack.pack_id, doc.slug),
-                    _ => format!("/read/{}/{}", pack.pack_id, doc.slug),
+                    DocType::Video => format!("/video/{}/{}", entry.pack_id, doc.slug),
+                    _ => format!("/read/{}/{}", entry.pack_id, doc.slug),
                 };
                 if seen_hrefs.insert(href.clone()) {
                     links.push(WikiLinkView {
                         title: doc.title,
                         href,
-                        source: pack.reader.meta().title.clone(),
+                        source: entry.meta.title.clone(),
                     });
                     break;
                 }
@@ -2556,11 +2567,11 @@ mod tests {
             registry,
             library: Arc::new(library),
         };
-        let packs = state.registry.list_packs();
+        let catalog = state.registry.list_catalog();
 
         let links = find_wiki_links_for_place(
             &state,
-            &packs,
+            &catalog,
             "gaz-pack",
             "place-mont-blanc",
             "Mont Blanc",

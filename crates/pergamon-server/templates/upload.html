@@ -1,6 +1,9 @@
 {% extends "base.html" %}
 
 {% block title %}Upload Local Files · Pergamon{% endblock %}
+{% block nav_keeper %}{% if keeper_available %}<a class="nav-btn" href="/keeper">Keeper</a>{% endif %}{% endblock %}
+{% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
+{% block nav_upload_current %}aria-current="page"{% endblock %}
 
 {% block content %}
 <div class="wrap">
@@ -43,6 +46,17 @@
           <span class="form-hint">Categorize this file under a civilization pillar or keep it in Local Archive.</span>
         </div>
 
+        {% if is_signed_in %}
+        <div class="form-field">
+          <label class="form-label" for="upload-visibility">Visibility</label>
+          <select id="upload-visibility" name="visibility" class="sb-select">
+            <option value="public" selected>Public (shared &amp; searchable on this node)</option>
+            <option value="private">Private (visible only to your profile)</option>
+          </select>
+          <span class="form-hint">Private uploads are excluded from global search and sneakernet sync exports.</span>
+        </div>
+        {% endif %}
+
         <div>
           <button type="submit" class="btn btn-primary">Upload &amp; Index</button>
         </div>
@@ -68,6 +82,9 @@
           </div>
         </div>
         <div class="reader-top-actions">
+          {% if !item.is_public %}
+          <span class="pill">Private</span>
+          {% endif %}
           {% for tag in item.taxonomy %}
           <span class="pill">{{ tag }}</span>
           {% endfor %}

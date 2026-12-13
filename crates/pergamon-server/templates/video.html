@@ -1,6 +1,8 @@
 {% extends "base.html" %}
 
 {% block title %}{{ title }} · Pergamon{% endblock %}
+{% block nav_keeper %}{% if keeper_available %}<a class="nav-btn" href="/keeper">Keeper</a>{% endif %}{% endblock %}
+{% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 
 {% block content %}
 <style>

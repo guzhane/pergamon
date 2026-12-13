@@ -7,14 +7,48 @@
 
 {% block content %}
 <div class="wrap">
+  {% if admin_locked %}
+  <div class="page-head">
+    <div>
+      <h1 class="page-title">Admin Unlock</h1>
+      <p class="page-sub">This Pergamon node requires an administrator token to view system paths, manage packs, verify models, or import/export sync bundles.</p>
+    </div>
+    <a class="btn btn-sm" href="/">&larr; Back to Library</a>
+  </div>
+
+  {% if let Some(err) = admin_error %}
+  <div class="form-alert" role="alert">{{ err }}</div>
+  {% endif %}
+
+  <section class="card" style="max-width: 480px;" aria-labelledby="admin-unlock-heading">
+    <div class="section-label" id="admin-unlock-heading">Administrator Authentication</div>
+    <form action="/admin/login" method="post" class="profile-form">
+      <div class="form-field">
+        <label class="form-label" for="admin-token-input">Admin Token</label>
+        <input id="admin-token-input" name="admin_token" type="password" class="text-input" required autocomplete="current-password" placeholder="Enter configured [server] admin_token">
+        <span class="form-hint">Sets an <code class="mono">HttpOnly; SameSite=Strict</code> session cookie scoped to <code class="mono">/admin</code>.</span>
+      </div>
+      <div>
+        <button type="submit" class="btn btn-primary">Unlock Admin</button>
+      </div>
+    </form>
+  </section>
+  {% else %}
   <div class="page-head">
     <div>
       <h1 class="page-title">System &amp; Mounted Packs</h1>
       <p class="page-sub">Read-only <code class="mono">.perg</code> cartridges &middot; <code class="mono">{{ packs_dir }}</code></p>
     </div>
-    <form action="/admin/rescan" method="post">
-      <button type="submit" class="btn btn-sm btn-primary">Rescan /packs</button>
-    </form>
+    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+      <form action="/admin/rescan" method="post">
+        <button type="submit" class="btn btn-sm btn-primary">Rescan /packs</button>
+      </form>
+      {% if admin_auth_enabled %}
+      <form action="/admin/logout" method="post">
+        <button type="submit" class="btn btn-sm">Lock Admin</button>
+      </form>
+      {% endif %}
+    </div>
   </div>
 
   {% if let Some(msg) = sync_msg %}
@@ -30,16 +64,18 @@
       <div class="metric-val num">{{ rss_mb }} MB</div>
     </div>
     <div class="metric-card">
-      <div class="section-label" style="margin-bottom: 0;">Mounted Packs</div>
+      <div class="section-label" style="margin-bottom: 0;">Cataloged Packs</div>
       <div class="metric-val num">{{ pack_count }}</div>
+      <div class="metric-sub mono">{{ open_handles }}/{{ max_open_packs }} open LRU</div>
     </div>
     <div class="metric-card">
       <div class="section-label" style="margin-bottom: 0;">Total Documents</div>
       <div class="metric-val num">{{ total_documents }}</div>
     </div>
     <div class="metric-card">
-      <div class="section-label" style="margin-bottom: 0;">Hardware Profile</div>
+      <div class="section-label" style="margin-bottom: 0;">Hardware / Disk</div>
       <div class="metric-val">{{ profile }}</div>
+      <div class="metric-sub mono">{{ disk_space }}</div>
     </div>
   </div>
 
@@ -134,5 +170,6 @@
       </div>
     </form>
   </section>
+  {% endif %}
 </div>
 {% endblock %}

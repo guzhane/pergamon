@@ -16,6 +16,7 @@ pub mod profiles_routes;
 pub mod registry;
 pub mod routes;
 pub mod search;
+pub mod security;
 pub mod sync_routes;
 pub mod theme;
 pub mod upload_routes;

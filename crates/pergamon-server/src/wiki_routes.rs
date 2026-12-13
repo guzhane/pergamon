@@ -1,4 +1,4 @@
-//! HTTP routes for local wiki and field notes (PGM-404).
+//! HTTP routes for local wiki and field notes (PGM-404 / PGM-707).
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
@@ -13,6 +13,7 @@ use axum::{Form, Router};
 use serde::Deserialize;
 
 use pergamon_core::error::PergamonError;
+use pergamon_core::library::LibraryDb;
 use pergamon_core::library::wiki::{
     DEFAULT_WIKI_AUTHOR, WikiArticle, WikiDiffLine, WikiRevision, diff_lines,
 };
@@ -48,6 +49,7 @@ pub fn router() -> Router<Arc<AppState>> {
 struct WikiIndexTemplate {
     theme: Theme,
     active_profile: Option<String>,
+    keeper_available: bool,
     articles: Vec<WikiArticle>,
 }
 
@@ -56,6 +58,7 @@ struct WikiIndexTemplate {
 struct WikiViewTemplate {
     theme: Theme,
     active_profile: Option<String>,
+    keeper_available: bool,
     article: WikiArticle,
     revision: WikiRevision,
     rev_short_id: String,
@@ -68,6 +71,7 @@ struct WikiViewTemplate {
 struct WikiEditTemplate {
     theme: Theme,
     active_profile: Option<String>,
+    keeper_available: bool,
     is_edit: bool,
     slug: String,
     title: String,
@@ -85,6 +89,7 @@ struct WikiEditTemplate {
 struct WikiHistoryTemplate {
     theme: Theme,
     active_profile: Option<String>,
+    keeper_available: bool,
     article: WikiArticle,
     total_revisions: usize,
     truncated_history: bool,
@@ -145,11 +150,24 @@ struct HistoryQueryParams {
 
 async fn wiki_index_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let theme = theme_from_headers(&headers);
-    let active_profile = profiles_routes::active_profile_name(&state, &headers);
-    let articles = match state.library.list_wiki_articles(WIKI_INDEX_LIMIT) {
-        Ok(list) => list,
-        Err(err) => {
+    let keeper_available = state.keeper.is_available().await;
+    let state_bg = Arc::clone(&state);
+
+    let res = tokio::task::spawn_blocking(move || {
+        let active_profile = profiles_routes::active_profile_name(&state_bg, &headers);
+        let articles = state_bg.library.list_wiki_articles(WIKI_INDEX_LIMIT)?;
+        Ok::<_, PergamonError>((active_profile, articles))
+    })
+    .await;
+
+    let (active_profile, articles) = match res {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
             tracing::error!(error = %err, "failed to list wiki articles");
+            return internal_error();
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "blocking wiki_index task failed");
             return internal_error();
         }
     };
@@ -159,6 +177,7 @@ async fn wiki_index_handler(State(state): State<Arc<AppState>>, headers: HeaderM
         &WikiIndexTemplate {
             theme,
             active_profile,
+            keeper_available,
             articles,
         },
     )
@@ -166,7 +185,14 @@ async fn wiki_index_handler(State(state): State<Arc<AppState>>, headers: HeaderM
 
 async fn wiki_new_form_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let theme = theme_from_headers(&headers);
-    let active_profile = profiles_routes::active_profile_name(&state, &headers);
+    let keeper_available = state.keeper.is_available().await;
+    let state_bg = Arc::clone(&state);
+    let active_profile = tokio::task::spawn_blocking(move || {
+        profiles_routes::active_profile_name(&state_bg, &headers)
+    })
+    .await
+    .ok()
+    .flatten();
     let author_placeholder = default_author_label(active_profile.as_deref());
 
     render_template(
@@ -174,6 +200,7 @@ async fn wiki_new_form_handler(State(state): State<Arc<AppState>>, headers: Head
         &WikiEditTemplate {
             theme,
             active_profile,
+            keeper_available,
             is_edit: false,
             slug: String::new(),
             title: String::new(),
@@ -194,20 +221,46 @@ async fn wiki_create_handler(
     Form(form): Form<CreateWikiForm>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
-    let active_profile = profiles_routes::active_profile_name(&state, &headers);
-    let author_placeholder = default_author_label(active_profile.as_deref());
-    let effective_author = resolve_author(&form.author_name, active_profile.as_deref());
-    let taxonomy = parse_taxonomy_csv(&form.taxonomy);
-    let slug_override = (!form.slug.trim().is_empty()).then_some(form.slug.as_str());
+    let keeper_available = state.keeper.is_available().await;
+    let state_bg = Arc::clone(&state);
 
-    match state.library.create_wiki_article(
-        &form.title,
-        slug_override,
-        &form.body_md,
-        &effective_author,
-        &taxonomy,
-        &form.change_note,
-    ) {
+    let title = form.title.clone();
+    let slug = form.slug.clone();
+    let taxonomy_raw = form.taxonomy.clone();
+    let body_md = form.body_md.clone();
+    let change_note = form.change_note.clone();
+    let author_raw = form.author_name.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        let current = profiles_routes::current_profile(&state_bg, &headers);
+        let active_profile = current.as_ref().map(|p| p.display_name.clone());
+        let effective_author =
+            resolve_author(&state_bg.library, &author_raw, active_profile.as_deref());
+        let taxonomy = parse_taxonomy_csv(&taxonomy_raw);
+        let slug_override = (!slug.trim().is_empty()).then_some(slug.as_str());
+
+        let outcome = state_bg.library.create_wiki_article(
+            &title,
+            slug_override,
+            &body_md,
+            &effective_author,
+            &taxonomy,
+            &change_note,
+        );
+        (active_profile, outcome)
+    })
+    .await;
+
+    let (active_profile, outcome) = match res {
+        Ok(pair) => pair,
+        Err(err) => {
+            tracing::error!(error = %err, "blocking wiki_create task failed");
+            return internal_error();
+        }
+    };
+    let author_placeholder = default_author_label(active_profile.as_deref());
+
+    match outcome {
         Ok(created) => Redirect::to(&format!("/wiki/{}", created.article.slug)).into_response(),
         Err(err) => {
             let (status, message) = classify_wiki_write_error(&err);
@@ -216,6 +269,7 @@ async fn wiki_create_handler(
                 &WikiEditTemplate {
                     theme,
                     active_profile,
+                    keeper_available,
                     is_edit: false,
                     slug: form.slug,
                     title: form.title,
@@ -238,22 +292,37 @@ async fn wiki_view_handler(
     Path(slug): Path<String>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
-    let active_profile = profiles_routes::active_profile_name(&state, &headers);
+    let keeper_available = state.keeper.is_available().await;
+    let state_bg = Arc::clone(&state);
+    let slug_bg = slug.clone();
 
-    let doc = match state.library.get_wiki_article(&slug) {
-        Ok(Some(doc)) => doc,
-        Ok(None) => return not_found("Wiki article not found"),
-        Err(err) => {
+    let res = tokio::task::spawn_blocking(move || {
+        let active_profile = profiles_routes::active_profile_name(&state_bg, &headers);
+        let Some(doc) = state_bg.library.get_wiki_article(&slug_bg)? else {
+            return Ok::<_, PergamonError>(None);
+        };
+        let revision_count = state_bg
+            .library
+            .list_wiki_revisions(&doc.article.article_id)
+            .map(|revs| revs.len())
+            .unwrap_or(1);
+        Ok(Some((active_profile, doc, revision_count)))
+    })
+    .await;
+
+    let (active_profile, doc, revision_count) = match res {
+        Ok(Ok(Some(triple))) => triple,
+        Ok(Ok(None)) => return not_found("Wiki article not found"),
+        Ok(Err(err)) => {
             tracing::error!(slug = %slug, error = %err, "failed to load wiki article");
+            return internal_error();
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "blocking wiki_view task failed");
             return internal_error();
         }
     };
 
-    let revision_count = state
-        .library
-        .list_wiki_revisions(&doc.article.article_id)
-        .map(|revs| revs.len())
-        .unwrap_or(1);
     let rev_short_id = short_rev_id(&doc.revision.rev_id);
 
     render_template(
@@ -261,6 +330,7 @@ async fn wiki_view_handler(
         &WikiViewTemplate {
             theme,
             active_profile,
+            keeper_available,
             article: doc.article,
             revision: doc.revision,
             rev_short_id,
@@ -276,23 +346,37 @@ async fn wiki_edit_form_handler(
     Path(slug): Path<String>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
-    let active_profile = profiles_routes::active_profile_name(&state, &headers);
-    let author_placeholder = default_author_label(active_profile.as_deref());
+    let keeper_available = state.keeper.is_available().await;
+    let state_bg = Arc::clone(&state);
+    let slug_bg = slug.clone();
 
-    let doc = match state.library.get_wiki_article(&slug) {
-        Ok(Some(doc)) => doc,
-        Ok(None) => return not_found("Wiki article not found"),
-        Err(err) => {
+    let res = tokio::task::spawn_blocking(move || {
+        let active_profile = profiles_routes::active_profile_name(&state_bg, &headers);
+        let doc = state_bg.library.get_wiki_article(&slug_bg)?;
+        Ok::<_, PergamonError>((active_profile, doc))
+    })
+    .await;
+
+    let (active_profile, doc) = match res {
+        Ok(Ok((active_profile, Some(doc)))) => (active_profile, doc),
+        Ok(Ok((_, None))) => return not_found("Wiki article not found"),
+        Ok(Err(err)) => {
             tracing::error!(slug = %slug, error = %err, "failed to load wiki article for edit");
             return internal_error();
         }
+        Err(err) => {
+            tracing::error!(error = %err, "blocking wiki_edit_form task failed");
+            return internal_error();
+        }
     };
+    let author_placeholder = default_author_label(active_profile.as_deref());
 
     render_template(
         StatusCode::OK,
         &WikiEditTemplate {
             theme,
             active_profile,
+            keeper_available,
             is_edit: true,
             slug: doc.article.slug,
             title: doc.article.title,
@@ -314,19 +398,43 @@ async fn wiki_edit_submit_handler(
     Form(form): Form<EditWikiForm>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
-    let active_profile = profiles_routes::active_profile_name(&state, &headers);
-    let author_placeholder = default_author_label(active_profile.as_deref());
-    let effective_author = resolve_author(&form.author_name, active_profile.as_deref());
-    let taxonomy = parse_taxonomy_csv(&form.taxonomy);
+    let keeper_available = state.keeper.is_available().await;
+    let state_bg = Arc::clone(&state);
 
-    match state.library.edit_wiki_article(
-        &slug,
-        &form.title,
-        &form.body_md,
-        &effective_author,
-        &taxonomy,
-        &form.change_note,
-    ) {
+    let slug_bg = slug.clone();
+    let title = form.title.clone();
+    let taxonomy_raw = form.taxonomy.clone();
+    let body_md = form.body_md.clone();
+    let change_note = form.change_note.clone();
+    let author_raw = form.author_name.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        let active_profile = profiles_routes::active_profile_name(&state_bg, &headers);
+        let effective_author =
+            resolve_author(&state_bg.library, &author_raw, active_profile.as_deref());
+        let taxonomy = parse_taxonomy_csv(&taxonomy_raw);
+        let outcome = state_bg.library.edit_wiki_article(
+            &slug_bg,
+            &title,
+            &body_md,
+            &effective_author,
+            &taxonomy,
+            &change_note,
+        );
+        (active_profile, outcome)
+    })
+    .await;
+
+    let (active_profile, outcome) = match res {
+        Ok(pair) => pair,
+        Err(err) => {
+            tracing::error!(error = %err, "blocking wiki_edit_submit task failed");
+            return internal_error();
+        }
+    };
+    let author_placeholder = default_author_label(active_profile.as_deref());
+
+    match outcome {
         Ok(updated) => Redirect::to(&format!("/wiki/{}", updated.article.slug)).into_response(),
         Err(PergamonError::NotFound(_)) => not_found("Wiki article not found"),
         Err(err) => {
@@ -336,6 +444,7 @@ async fn wiki_edit_submit_handler(
                 &WikiEditTemplate {
                     theme,
                     active_profile,
+                    keeper_available,
                     is_edit: true,
                     slug,
                     title: form.title,
@@ -359,21 +468,31 @@ async fn wiki_history_handler(
     Query(query): Query<HistoryQueryParams>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
-    let active_profile = profiles_routes::active_profile_name(&state, &headers);
+    let keeper_available = state.keeper.is_available().await;
+    let state_bg = Arc::clone(&state);
+    let slug_bg = slug.clone();
 
-    let doc = match state.library.get_wiki_article(&slug) {
-        Ok(Some(doc)) => doc,
-        Ok(None) => return not_found("Wiki article not found"),
-        Err(err) => {
-            tracing::error!(slug = %slug, error = %err, "failed to load wiki article for history");
+    let res = tokio::task::spawn_blocking(move || {
+        let active_profile = profiles_routes::active_profile_name(&state_bg, &headers);
+        let Some(doc) = state_bg.library.get_wiki_article(&slug_bg)? else {
+            return Ok::<_, PergamonError>(None);
+        };
+        let raw_revisions = state_bg
+            .library
+            .list_wiki_revisions(&doc.article.article_id)?;
+        Ok(Some((active_profile, doc, raw_revisions)))
+    })
+    .await;
+
+    let (active_profile, doc, raw_revisions) = match res {
+        Ok(Ok(Some(triple))) => triple,
+        Ok(Ok(None)) => return not_found("Wiki article not found"),
+        Ok(Err(err)) => {
+            tracing::error!(slug = %slug, error = %err, "failed to load wiki history");
             return internal_error();
         }
-    };
-
-    let raw_revisions = match state.library.list_wiki_revisions(&doc.article.article_id) {
-        Ok(revs) => revs,
         Err(err) => {
-            tracing::error!(slug = %slug, error = %err, "failed to list wiki revisions");
+            tracing::error!(error = %err, "blocking wiki_history task failed");
             return internal_error();
         }
     };
@@ -421,6 +540,7 @@ async fn wiki_history_handler(
         &WikiHistoryTemplate {
             theme,
             active_profile,
+            keeper_available,
             article: doc.article,
             total_revisions,
             truncated_history,
@@ -436,14 +556,30 @@ async fn wiki_restore_handler(
     headers: HeaderMap,
     Path((slug, rev_id)): Path<(String, String)>,
 ) -> Response {
-    let active_profile = profiles_routes::active_profile_name(&state, &headers);
-    let author = default_author_label(active_profile.as_deref());
+    let state_bg = Arc::clone(&state);
+    let slug_bg = slug.clone();
+    let rev_bg = rev_id.clone();
 
-    match state.library.restore_wiki_revision(&slug, &rev_id, &author) {
-        Ok(restored) => Redirect::to(&format!("/wiki/{}", restored.article.slug)).into_response(),
-        Err(PergamonError::NotFound(_)) => not_found("Wiki article or revision not found"),
-        Err(err) => {
+    let res = tokio::task::spawn_blocking(move || {
+        let active_profile = profiles_routes::active_profile_name(&state_bg, &headers);
+        let author = default_author_label(active_profile.as_deref());
+        state_bg
+            .library
+            .restore_wiki_revision(&slug_bg, &rev_bg, &author)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(restored)) => {
+            Redirect::to(&format!("/wiki/{}", restored.article.slug)).into_response()
+        }
+        Ok(Err(PergamonError::NotFound(_))) => not_found("Wiki article or revision not found"),
+        Ok(Err(err)) => {
             tracing::error!(slug = %slug, rev_id = %rev_id, error = %err, "failed to restore wiki revision");
+            internal_error()
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "blocking wiki_restore task failed");
             internal_error()
         }
     }
@@ -572,12 +708,45 @@ fn trim_diff_to_hunks(lines: Vec<WikiDiffLine>, context: usize) -> Vec<DiffLineV
     out
 }
 
-fn resolve_author(form_author: &str, active_profile: Option<&str>) -> String {
-    let trimmed = form_author.trim();
-    if !trimmed.is_empty() {
-        return trimmed.to_owned();
+/// Resolves wiki revision author attribution safely:
+/// - Signed-in readers are always attributed to their authenticated `Profile` display name
+///   (ignoring any spoofed `form_author`).
+/// - Anonymous readers supplying a name that matches any PIN-protected profile's `username`
+///   or `display_name` (case-insensitive) receive an `" (unverified)"` suffix so signed-in
+///   authors cannot be impersonated.
+fn resolve_author(library: &LibraryDb, form_author: &str, active_profile: Option<&str>) -> String {
+    if let Some(authenticated) = active_profile.map(str::trim).filter(|s| !s.is_empty()) {
+        return authenticated.to_owned();
     }
-    default_author_label(active_profile)
+
+    let trimmed = form_author.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_WIKI_AUTHOR.to_owned();
+    }
+
+    let candidate_norm = normalize_author_identifier(trimmed);
+    if !candidate_norm.is_empty()
+        && let Ok(profiles) = library.list_profiles()
+    {
+        let matches_protected = profiles.iter().any(|p| {
+            p.has_pin
+                && (normalize_author_identifier(&p.username) == candidate_norm
+                    || normalize_author_identifier(&p.display_name) == candidate_norm)
+        });
+        if matches_protected {
+            return format!("{trimmed} (unverified)");
+        }
+    }
+
+    trimmed.to_owned()
+}
+
+fn normalize_author_identifier(raw: &str) -> String {
+    raw.trim_start_matches('@')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 fn default_author_label(active_profile: Option<&str>) -> String {
@@ -653,6 +822,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use crate::registry::PackRegistry;
+    use crate::security::fetch_test_csrf;
 
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -740,14 +910,21 @@ mod tests {
         }
     }
 
-    fn post_form_request(path: &str, form_body: &str, cookie: Option<&str>) -> String {
-        let cookie_line = cookie
-            .map(|c| format!("Cookie: {c}\r\n"))
-            .unwrap_or_default();
+    fn post_form_request(
+        path: &str,
+        form_body: &str,
+        csrf_cookie: &str,
+        csrf_token: &str,
+        extra_cookie: Option<&str>,
+    ) -> String {
+        let cookie = match extra_cookie {
+            Some(c) => format!("{csrf_cookie}; {c}"),
+            None => csrf_cookie.to_owned(),
+        };
         format!(
-            "POST {path} HTTP/1.1\r\n\
+            "POST {path}?_csrf={csrf_token} HTTP/1.1\r\n\
              Host: localhost\r\n\
-             {cookie_line}\
+             Cookie: {cookie}\r\n\
              Content-Type: application/x-www-form-urlencoded\r\n\
              Content-Length: {}\r\n\
              \r\n\
@@ -778,9 +955,7 @@ mod tests {
             registry,
             library,
         });
-        let app = router()
-            .merge(profiles_routes::router())
-            .with_state(Arc::clone(&state));
+        let app = crate::routes::build_router(Arc::clone(&state));
 
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -796,6 +971,7 @@ mod tests {
     #[tokio::test]
     async fn wiki_end_to_end_create_view_edit_history_and_restore_flow() {
         let (addr, state, _guard, handle) = spawn_test_wiki_server().await;
+        let (csrf_cookie, csrf_token) = fetch_test_csrf(addr).await;
 
         // 1. Empty index page renders cleanly with New Field Note CTA.
         let idx = send_http(addr, "GET /wiki HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
@@ -815,12 +991,20 @@ mod tests {
             &body_md=%23+Field+Procedure%0A%0ADig+a+pit+and+place+cup.%0A%0A%3Cscript%3Ealert(1)%3C%2Fscript%3E\
             &change_note=Initial+still+notes\
             &author_name=";
-        let created = send_http(addr, &post_form_request("/wiki/new", create_body, None)).await;
+        let created = send_http(
+            addr,
+            &post_form_request("/wiki/new", create_body, &csrf_cookie, &csrf_token, None),
+        )
+        .await;
         assert_eq!(created.status, 303);
         assert_eq!(created.header("location"), Some("/wiki/solar-water-still"));
 
         // Duplicate slug returns 409 Conflict.
-        let dup = send_http(addr, &post_form_request("/wiki/new", create_body, None)).await;
+        let dup = send_http(
+            addr,
+            &post_form_request("/wiki/new", create_body, &csrf_cookie, &csrf_token, None),
+        )
+        .await;
         assert_eq!(dup.status, 409);
         assert!(dup.body.contains("already exists"));
 
@@ -864,16 +1048,35 @@ mod tests {
         assert_eq!(conflict_view.status, 200);
         assert!(conflict_view.body.contains("Sync conflict detected"));
 
-        // Create a local profile and session cookie to verify automatic author attribution.
+        // Create a PIN-protected local profile to verify both automatic attribution and anti-spoofing.
         let profile = state
             .library
-            .create_profile("ada", "Ada Lovelace", None)
+            .create_profile("ada", "Ada Lovelace", Some("pin1234"))
             .expect("create profile");
         let session_token = state
             .library
             .create_session(&profile.profile_id)
             .expect("create session");
         let cookie_header = format!("{}={}", profiles_routes::SESSION_COOKIE_NAME, session_token);
+
+        // Anonymous attempt to spoof PIN-protected author gets marked "(unverified)".
+        let spoof_body =
+            "title=Spoof+Check&taxonomy=local&body_md=Testing+author&author_name=Ada+Lovelace";
+        let spoof_resp = send_http(
+            addr,
+            &post_form_request("/wiki/new", spoof_body, &csrf_cookie, &csrf_token, None),
+        )
+        .await;
+        assert_eq!(spoof_resp.status, 303);
+        let spoofed_doc = state
+            .library
+            .get_wiki_article("spoof-check")
+            .expect("get spoof check")
+            .expect("exists");
+        assert_eq!(
+            spoofed_doc.revision.author_name,
+            "Ada Lovelace (unverified)"
+        );
 
         let edit_form = send_http(
             addr,
@@ -885,16 +1088,19 @@ mod tests {
         assert_eq!(edit_form.status, 200);
         assert!(edit_form.body.contains("Ada Lovelace"));
 
+        // Signed-in profile always attributes to authenticated Profile even if form author_name is tampered.
         let edit_body = "title=Solar+Water+Still+(Updated)\
             &taxonomy=agriculture%2Fwater%2C+medicine%2Fsanitation\
             &body_md=%23+Field+Procedure%0A%0ADig+a+pit+and+add+green+leaves+for+yield.\
             &change_note=Added+foliage+tip\
-            &author_name=";
+            &author_name=Impostor";
         let edited = send_http(
             addr,
             &post_form_request(
                 "/wiki/solar-water-still/edit",
                 edit_body,
+                &csrf_cookie,
+                &csrf_token,
                 Some(&cookie_header),
             ),
         )
@@ -910,16 +1116,19 @@ mod tests {
         assert_eq!(view2.status, 200);
         assert!(view2.body.contains("Solar Water Still (Updated)"));
         assert!(view2.body.contains("Ada Lovelace"));
+        assert!(!view2.body.contains("Impostor"));
         assert!(view2.body.contains("add green leaves"));
         assert!(!view2.body.contains("Sync conflict detected"));
 
-        // 6. GET /wiki/{slug}/history shows both revisions, diff, and restore button.
+        // 6. GET /wiki/{slug}/history shows both revisions, diff classes, and restore button.
         let history = send_http(
             addr,
             "GET /wiki/solar-water-still/history HTTP/1.1\r\nHost: localhost\r\n\r\n",
         )
         .await;
         assert_eq!(history.status, 200);
+        assert!(history.body.contains("wiki-diff-added"));
+        assert!(history.body.contains("wiki-diff-removed"));
         assert!(history.body.contains("Added foliage tip"));
         assert!(history.body.contains("Initial still notes"));
         assert!(history.body.contains("Dig a pit and place cup."));
@@ -930,7 +1139,6 @@ mod tests {
                 .contains(&format!("/wiki/solar-water-still/restore/{rev1_id}"))
         );
 
-        // Explicit ?compare=<rev_id> query renders cleanly.
         let history_cmp = send_http(
             addr,
             &format!(
@@ -947,6 +1155,8 @@ mod tests {
             &post_form_request(
                 &format!("/wiki/solar-water-still/restore/{rev1_id}"),
                 "",
+                &csrf_cookie,
+                &csrf_token,
                 Some(&cookie_header),
             ),
         )
@@ -964,7 +1174,6 @@ mod tests {
         assert!(view3.body.contains("Restored revision "));
         assert!(view3.body.contains("History (3)"));
 
-        // Missing slug returns 404.
         let missing = send_http(
             addr,
             "GET /wiki/does-not-exist HTTP/1.1\r\nHost: localhost\r\n\r\n",
@@ -972,7 +1181,6 @@ mod tests {
         .await;
         assert_eq!(missing.status, 404);
 
-        // Index lists the article.
         let idx_after = send_http(addr, "GET /wiki HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
         assert_eq!(idx_after.status, 200);
         assert!(idx_after.body.contains("Solar Water Still (Updated)"));
@@ -1022,9 +1230,42 @@ mod tests {
         assert!(!trimmed.iter().any(|l| l.text == "line 1"));
         assert!(!trimmed.iter().any(|l| l.text == "line 15"));
 
-        // Identical revisions yield an empty diff.
         assert!(
             trim_diff_to_hunks(diff_lines(&old_text, &old_text), DIFF_CONTEXT_LINES).is_empty()
         );
+    }
+
+    #[test]
+    fn resolve_author_normalizes_whitespace_at_prefix_and_unicode_case() {
+        let guard = TempDirGuard::new("author_norm");
+        let library = LibraryDb::open(&guard.path.join("library.db")).expect("open library");
+        library
+            .create_profile("elena_med", "Élèna   Ríos", Some("pin1234"))
+            .expect("create pin-protected profile");
+
+        // Signed-in user always gets authenticated profile name.
+        assert_eq!(
+            resolve_author(&library, "Anyone", Some("Dr. Smith")),
+            "Dr. Smith"
+        );
+
+        // Double spaces, leading `@`, and non-ASCII case variants are flagged as unverified.
+        assert_eq!(
+            resolve_author(&library, "ÉLÈNA   RÍOS", None),
+            "ÉLÈNA   RÍOS (unverified)"
+        );
+        assert_eq!(
+            resolve_author(&library, "élèna ríos", None),
+            "élèna ríos (unverified)"
+        );
+        assert_eq!(
+            resolve_author(&library, "@ELENA_MED", None),
+            "@ELENA_MED (unverified)"
+        );
+        assert_eq!(
+            resolve_author(&library, "@@elena_med", None),
+            "@@elena_med (unverified)"
+        );
+        assert_eq!(resolve_author(&library, "Field Medic", None), "Field Medic");
     }
 }

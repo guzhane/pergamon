@@ -1,18 +1,26 @@
-//! Unified federated FTS5 search and cross-pack related document discovery.
+//! Unified concurrent federated FTS5 search, SQL-level facet filtering,
+//! cross-pack BM25 score normalization, and related document discovery.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pergamon_core::library::LibraryDb;
 use pergamon_core::library::wiki::LocalSearchHit;
+use pergamon_core::pack::reader::{
+    PackSearchFilter, sanitize_fts_query as core_sanitize_fts_query,
+};
 use pergamon_core::pack::types::{DocType, DocumentRecord, SearchHit};
 
-use crate::registry::{MountedPack, PackRegistry};
+use crate::registry::{PackCatalogEntry, PackRegistry};
 
 const DEFAULT_SEARCH_LIMIT: usize = 25;
 const MAX_SEARCH_LIMIT: usize = 100;
 const RELATED_MIN_KEYWORD_CHARS: usize = 4;
 
-/// Query parameters for [`federated_search`].
+/// Query parameters for [`federated_search`] and [`federated_search_with_local`].
+///
+/// Preserves its exact 5-field public layout for compatibility with existing callers
+/// such as `maps_routes.rs`. Use [`SearchFilterOptions`] for additional facets such as `lang`.
 #[derive(Clone, Debug, Default)]
 pub struct SearchParams {
     pub q: String,
@@ -22,7 +30,31 @@ pub struct SearchParams {
     pub limit: usize,
 }
 
-impl SearchParams {
+/// Extended query parameters including the `lang` (Language) facet.
+#[derive(Clone, Debug, Default)]
+pub struct SearchFilterOptions {
+    pub q: String,
+    pub pack: Option<String>,
+    pub taxon: Option<String>,
+    pub doc_type: Option<DocType>,
+    pub lang: Option<String>,
+    pub limit: usize,
+}
+
+impl From<&SearchParams> for SearchFilterOptions {
+    fn from(params: &SearchParams) -> Self {
+        Self {
+            q: params.q.clone(),
+            pack: params.pack.clone(),
+            taxon: params.taxon.clone(),
+            doc_type: params.doc_type,
+            lang: None,
+            limit: params.limit,
+        }
+    }
+}
+
+impl SearchFilterOptions {
     fn effective_limit(&self) -> usize {
         if self.limit == 0 {
             DEFAULT_SEARCH_LIMIT
@@ -54,28 +86,44 @@ fn pack_doc_href(pack_id: &str, slug: &str, doc_type: DocType) -> String {
     }
 }
 
+/// Normalizes a raw SQLite FTS5 `bm25()` score (more negative = stronger match) into a
+/// bounded negative score in `(-1.0, 0.0]` combining saturation (`abs / (1 + abs)`) with
+/// per-pack rank position so specialized 50-doc survival manuals are not buried beneath
+/// million-doc encyclopedias whose IDF scale is larger.
+#[must_use]
+pub fn normalize_bm25_score(raw_bm25: f64, rank_in_pack: usize) -> f64 {
+    let strength = if raw_bm25.is_finite() {
+        (-raw_bm25).max(0.0)
+    } else {
+        0.0
+    };
+    let saturated = strength / (1.0 + strength);
+    let rank_component = 1.0 / (1.0 + rank_in_pack as f64);
+    -(0.7 * saturated + 0.3 * rank_component)
+}
+
 impl FederatedHit {
-    fn from_search_hit(pack: &MountedPack, hit: SearchHit) -> Self {
-        let href = pack_doc_href(&pack.pack_id, &hit.slug, hit.doc_type);
+    fn from_catalog_hit(entry: &PackCatalogEntry, hit: SearchHit, rank_in_pack: usize) -> Self {
+        let href = pack_doc_href(&entry.pack_id, &hit.slug, hit.doc_type);
         Self {
-            pack_id: pack.pack_id.clone(),
-            pack_title: pack.reader.meta().title.clone(),
+            pack_id: entry.pack_id.clone(),
+            pack_title: entry.meta.title.clone(),
             doc_id: hit.doc_id,
             slug: hit.slug,
             title: hit.title,
             author: hit.author,
             doc_type: hit.doc_type,
             summary: hit.summary,
-            score: hit.score,
+            score: normalize_bm25_score(hit.score, rank_in_pack),
             href,
         }
     }
 
-    fn from_document(pack: &MountedPack, doc: DocumentRecord, score: f64) -> Self {
-        let href = pack_doc_href(&pack.pack_id, &doc.slug, doc.doc_type);
+    fn from_catalog_document(entry: &PackCatalogEntry, doc: DocumentRecord, score: f64) -> Self {
+        let href = pack_doc_href(&entry.pack_id, &doc.slug, doc.doc_type);
         Self {
-            pack_id: pack.pack_id.clone(),
-            pack_title: pack.reader.meta().title.clone(),
+            pack_id: entry.pack_id.clone(),
+            pack_title: entry.meta.title.clone(),
             doc_id: doc.doc_id,
             slug: doc.slug,
             title: doc.title,
@@ -87,7 +135,7 @@ impl FederatedHit {
         }
     }
 
-    fn from_local_hit(hit: LocalSearchHit) -> Self {
+    fn from_local_hit(hit: LocalSearchHit, rank: usize) -> Self {
         let (pack_id, pack_title, href) = match hit.kind.as_str() {
             "wiki" => (
                 "wiki".to_owned(),
@@ -116,7 +164,7 @@ impl FederatedHit {
             author,
             doc_type: DocType::Article,
             summary,
-            score: hit.score,
+            score: normalize_bm25_score(hit.score, rank),
             href,
         }
     }
@@ -124,52 +172,27 @@ impl FederatedHit {
 
 /// Sanitizes raw user input into a valid SQLite FTS5 query string.
 ///
-/// Extracts alphanumeric tokens, wraps each in double quotes (`"token"`), and
-/// joins them with spaces (implicit FTS5 `AND`) so punctuation such as `C++`,
-/// `foo:bar`, `OR`, unmatched quotes, or `-` never triggers an FTS5 syntax error.
-/// Returns an empty string if no alphanumeric tokens are present.
+/// Extracts alphanumeric tokens (capped at 64), wraps each in double quotes (`"token"`),
+/// and joins them with spaces (implicit FTS5 `AND`). Returns an empty string if no
+/// alphanumeric tokens are present.
 #[must_use]
 pub fn sanitize_fts_query(raw: &str) -> String {
-    raw.split(|c: char| !c.is_alphanumeric())
-        .filter(|tok| !tok.is_empty())
-        .map(|tok| format!("\"{tok}\""))
-        .collect::<Vec<_>>()
-        .join(" ")
+    core_sanitize_fts_query(raw).unwrap_or_default()
 }
 
-/// Runs a unified FTS5 search across mounted packs in `registry`.
-///
-/// Results are filtered by optional `pack`, `doc_type`, and `taxon` facets,
-/// sorted by `score` ascending (more negative SQLite `bm25()` = better match)
-/// with deterministic `(pack_id, slug)` tie-breaking, and truncated to the
-/// effective limit (default `25`, maximum `100`).
+/// Runs a unified concurrent FTS5 search across all cataloged packs in `registry`.
 #[must_use]
 pub fn federated_search(registry: &PackRegistry, params: &SearchParams) -> Vec<FederatedHit> {
-    let fts_query = sanitize_fts_query(&params.q);
-    if fts_query.is_empty() {
-        return Vec::new();
-    }
-
-    let effective_limit = params.effective_limit();
-    let per_pack_limit = compute_per_pack_limit(params, effective_limit);
-    let mut all_hits = search_mounted_packs(registry, &fts_query, params, per_pack_limit);
-
-    sort_hits_by_score(&mut all_hits);
-    all_hits.truncate(effective_limit);
-    all_hits
+    let opts = SearchFilterOptions::from(params);
+    federated_search_filtered(registry, &opts)
 }
 
-/// Runs a unified FTS5 search across mounted `.perg` packs in `registry` AND local
-/// user-authored content (`fts_local`: Field Notes / Local Wiki and Local Uploads) in `library`.
-///
-/// Local content is queried when `params.pack` is `None`, `"local"`, `"wiki"`, or `"uploads"`.
-/// Hits from all sources are merged by SQLite `bm25()` score (most negative = best match)
-/// with deterministic tie-breaking and truncated to the effective limit.
+/// Runs a unified concurrent FTS5 search across all cataloged packs in `registry`
+/// with full SQL-level `pack`, `taxon`, `doc_type`, and `lang` facet filtering.
 #[must_use]
-pub fn federated_search_with_local(
+pub fn federated_search_filtered(
     registry: &PackRegistry,
-    library: &LibraryDb,
-    params: &SearchParams,
+    params: &SearchFilterOptions,
 ) -> Vec<FederatedHit> {
     let fts_query = sanitize_fts_query(&params.q);
     if fts_query.is_empty() {
@@ -177,9 +200,40 @@ pub fn federated_search_with_local(
     }
 
     let effective_limit = params.effective_limit();
-    let per_pack_limit = compute_per_pack_limit(params, effective_limit);
+    let mut all_hits = search_catalog_packs(registry, &fts_query, params, effective_limit);
 
-    let mut all_hits = search_mounted_packs(registry, &fts_query, params, per_pack_limit);
+    sort_hits_by_score(&mut all_hits);
+    all_hits.truncate(effective_limit);
+    all_hits
+}
+
+/// Runs a unified concurrent FTS5 search across cataloged `.perg` packs in `registry` AND
+/// local user-authored content (`fts_local`: Field Notes / Local Wiki and Local Uploads).
+#[must_use]
+pub fn federated_search_with_local(
+    registry: &PackRegistry,
+    library: &LibraryDb,
+    params: &SearchParams,
+) -> Vec<FederatedHit> {
+    let opts = SearchFilterOptions::from(params);
+    federated_search_with_local_filtered(registry, library, &opts)
+}
+
+/// Runs a unified concurrent FTS5 search across cataloged `.perg` packs AND local content
+/// with `pack`, `taxon`, `doc_type`, and `lang` facet filtering and normalized BM25 ranking.
+#[must_use]
+pub fn federated_search_with_local_filtered(
+    registry: &PackRegistry,
+    library: &LibraryDb,
+    params: &SearchFilterOptions,
+) -> Vec<FederatedHit> {
+    let fts_query = sanitize_fts_query(&params.q);
+    if fts_query.is_empty() {
+        return Vec::new();
+    }
+
+    let effective_limit = params.effective_limit();
+    let mut all_hits = search_catalog_packs(registry, &fts_query, params, effective_limit);
 
     let local_kind_filter: Option<Option<&str>> = match params.pack.as_deref() {
         None | Some("local") => Some(None),
@@ -188,18 +242,34 @@ pub fn federated_search_with_local(
         Some(_) => None,
     };
 
+    let lang_allows_local = params
+        .lang
+        .as_deref()
+        .is_none_or(|l| l.trim().is_empty() || l.trim().eq_ignore_ascii_case("en"));
+
     if let Some(kind_filter) = local_kind_filter
         && params.doc_type.is_none_or(|dt| dt == DocType::Article)
+        && lang_allows_local
     {
-        match library.search_local_fts(&fts_query, kind_filter, per_pack_limit) {
+        let local_fetch_limit = if params.taxon.is_some() {
+            effective_limit.saturating_mul(4).max(MAX_SEARCH_LIMIT)
+        } else {
+            effective_limit
+        };
+        match library.search_local_fts(&fts_query, kind_filter, local_fetch_limit) {
             Ok(local_hits) => {
+                let mut rank = 0usize;
                 for hit in local_hits {
                     if let Some(ref taxon_filter) = params.taxon
                         && !local_hit_matches_taxon(library, &hit, taxon_filter)
                     {
                         continue;
                     }
-                    all_hits.push(FederatedHit::from_local_hit(hit));
+                    all_hits.push(FederatedHit::from_local_hit(hit, rank));
+                    rank += 1;
+                    if rank >= effective_limit {
+                        break;
+                    }
                 }
             }
             Err(err) => {
@@ -216,71 +286,130 @@ pub fn federated_search_with_local(
     all_hits
 }
 
-fn compute_per_pack_limit(params: &SearchParams, effective_limit: usize) -> usize {
-    let has_post_filters = params.doc_type.is_some() || params.taxon.is_some();
-    if has_post_filters {
-        effective_limit.saturating_mul(4).max(MAX_SEARCH_LIMIT)
-    } else {
-        effective_limit
-    }
-}
-
-fn search_mounted_packs(
+fn search_catalog_packs(
     registry: &PackRegistry,
     fts_query: &str,
-    params: &SearchParams,
+    params: &SearchFilterOptions,
     per_pack_limit: usize,
 ) -> Vec<FederatedHit> {
-    let mut all_hits = Vec::new();
-    for pack in registry.list_packs() {
-        if let Some(ref pack_filter) = params.pack
-            && &pack.pack_id != pack_filter
-        {
-            continue;
-        }
-
-        let pack_hits = match pack.reader.search_fts(fts_query, per_pack_limit) {
-            Ok(hits) => hits,
-            Err(err) => {
-                tracing::warn!(
-                    pack_id = %pack.pack_id,
-                    error = %err,
-                    "FTS5 search failed for pack; skipping"
-                );
-                continue;
-            }
-        };
-
-        for hit in pack_hits {
-            if let Some(doc_type_filter) = params.doc_type
-                && hit.doc_type != doc_type_filter
+    let entries: Vec<PackCatalogEntry> = registry
+        .list_catalog()
+        .into_iter()
+        .filter(|entry| {
+            if let Some(ref pack_filter) = params.pack
+                && &entry.pack_id != pack_filter
             {
-                continue;
+                return false;
             }
+            true
+        })
+        .collect();
 
-            if let Some(ref taxon_filter) = params.taxon {
-                match pack.reader.list_document_taxa(hit.doc_id) {
-                    Ok(doc_taxa) => {
-                        if !taxon_matches(&doc_taxa, taxon_filter) {
-                            continue;
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            pack_id = %pack.pack_id,
-                            doc_id = hit.doc_id,
-                            error = %err,
-                            "failed to load document taxa; skipping hit"
-                        );
-                        continue;
-                    }
-                }
-            }
-
-            all_hits.push(FederatedHit::from_search_hit(&pack, hit));
-        }
+    if entries.is_empty() {
+        return Vec::new();
     }
-    all_hits
+
+    let filter = PackSearchFilter {
+        taxon: params.taxon.as_deref(),
+        doc_type: params.doc_type,
+        language: params.lang.as_deref(),
+    };
+
+    if entries.len() == 1 {
+        return search_single_catalog_entry(
+            registry,
+            &entries[0],
+            fts_query,
+            filter,
+            per_pack_limit,
+        );
+    }
+
+    let worker_count = registry
+        .search_worker_threads()
+        .clamp(1, 4)
+        .min(registry.max_open_packs().max(1))
+        .min(entries.len());
+
+    if worker_count <= 1 {
+        let mut all = Vec::new();
+        for entry in &entries {
+            all.extend(search_single_catalog_entry(
+                registry,
+                entry,
+                fts_query,
+                filter,
+                per_pack_limit,
+            ));
+        }
+        return all;
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let mut merged = Vec::new();
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let entries_ref = &entries;
+            let next_ref = &next_idx;
+            handles.push(scope.spawn(move || {
+                let mut local_hits = Vec::new();
+                loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    let Some(entry) = entries_ref.get(idx) else {
+                        break;
+                    };
+                    local_hits.extend(search_single_catalog_entry(
+                        registry,
+                        entry,
+                        fts_query,
+                        filter,
+                        per_pack_limit,
+                    ));
+                }
+                local_hits
+            }));
+        }
+
+        for handle in handles {
+            if let Ok(worker_hits) = handle.join() {
+                merged.extend(worker_hits);
+            }
+        }
+    });
+
+    merged
+}
+
+fn search_single_catalog_entry(
+    registry: &PackRegistry,
+    entry: &PackCatalogEntry,
+    fts_query: &str,
+    filter: PackSearchFilter<'_>,
+    per_pack_limit: usize,
+) -> Vec<FederatedHit> {
+    let Some(reader) = registry.get_reader(&entry.pack_id) else {
+        return Vec::new();
+    };
+
+    let pack_hits = match reader.search_fts_filtered(fts_query, filter, per_pack_limit) {
+        Ok(hits) => hits,
+        Err(err) => {
+            tracing::warn!(
+                pack_id = %entry.pack_id,
+                error = %err,
+                "filtered FTS5 search failed for pack; skipping"
+            );
+            return Vec::new();
+        }
+    };
+
+    pack_hits
+        .into_iter()
+        .enumerate()
+        .map(|(rank, hit)| FederatedHit::from_catalog_hit(entry, hit, rank))
+        .collect()
 }
 
 fn local_hit_matches_taxon(library: &LibraryDb, hit: &LocalSearchHit, taxon_filter: &str) -> bool {
@@ -297,13 +426,12 @@ fn local_hit_matches_taxon(library: &LibraryDb, hit: &LocalSearchHit, taxon_filt
     }
 }
 
-/// Discovers related documents in *other* mounted packs for `doc` in `current_pack_id`.
+/// Discovers related documents in *other* cataloged packs for `doc` in `current_pack_id`.
 ///
-/// Searches other packs using OR-joined quoted significant title keywords
-/// (`>= 4` characters) via FTS5, and falls back to `list_documents_by_taxon`
-/// across shared `taxa` if FTS5 yields fewer than `limit` hits. Results are
-/// deduplicated by `(pack_id, slug)`, never include `(current_pack_id, doc.slug)`,
-/// and are truncated to `limit`.
+/// Searches other packs using OR-joined quoted significant title keywords (`>= 4` chars)
+/// via FTS5, and falls back to `list_documents_by_taxon` across shared `taxa` if FTS5
+/// yields fewer than `limit` hits. Uses `list_catalog` + `get_reader` so handles remain
+/// bounded by `max_open_packs`.
 #[must_use]
 pub fn find_related_across_packs(
     registry: &PackRegistry,
@@ -316,13 +444,13 @@ pub fn find_related_across_packs(
         return Vec::new();
     }
 
-    let other_packs: Vec<MountedPack> = registry
-        .list_packs()
+    let other_entries: Vec<PackCatalogEntry> = registry
+        .list_catalog()
         .into_iter()
-        .filter(|p| p.pack_id != current_pack_id)
+        .filter(|e| e.pack_id != current_pack_id)
         .collect();
 
-    if other_packs.is_empty() {
+    if other_entries.is_empty() {
         return Vec::new();
     }
 
@@ -331,12 +459,15 @@ pub fn find_related_across_packs(
 
     let fts_query = build_related_fts_query(&doc.title);
     if !fts_query.is_empty() {
-        for pack in &other_packs {
-            let pack_hits = match pack.reader.search_fts(&fts_query, limit) {
+        for entry in &other_entries {
+            let Some(reader) = registry.get_reader(&entry.pack_id) else {
+                continue;
+            };
+            let pack_hits = match reader.search_fts(&fts_query, limit) {
                 Ok(h) => h,
                 Err(err) => {
                     tracing::warn!(
-                        pack_id = %pack.pack_id,
+                        pack_id = %entry.pack_id,
                         error = %err,
                         "cross-pack related FTS5 search failed; skipping"
                     );
@@ -344,12 +475,12 @@ pub fn find_related_across_packs(
                 }
             };
 
-            for hit in pack_hits {
-                if pack.pack_id == current_pack_id && hit.slug == doc.slug {
+            for (rank, hit) in pack_hits.into_iter().enumerate() {
+                if entry.pack_id == current_pack_id && hit.slug == doc.slug {
                     continue;
                 }
-                if seen.insert((pack.pack_id.clone(), hit.slug.clone())) {
-                    hits.push(FederatedHit::from_search_hit(pack, hit));
+                if seen.insert((entry.pack_id.clone(), hit.slug.clone())) {
+                    hits.push(FederatedHit::from_catalog_hit(entry, hit, rank));
                 }
             }
         }
@@ -358,12 +489,15 @@ pub fn find_related_across_packs(
 
     if hits.len() < limit && !taxa.is_empty() {
         'taxon_loop: for taxon in taxa {
-            for pack in &other_packs {
-                let related_docs = match pack.reader.list_documents_by_taxon(taxon, limit, 0) {
+            for entry in &other_entries {
+                let Some(reader) = registry.get_reader(&entry.pack_id) else {
+                    continue;
+                };
+                let related_docs = match reader.list_documents_by_taxon(taxon, limit, 0) {
                     Ok(docs) => docs,
                     Err(err) => {
                         tracing::warn!(
-                            pack_id = %pack.pack_id,
+                            pack_id = %entry.pack_id,
                             taxon = %taxon,
                             error = %err,
                             "cross-pack taxon fallback failed; skipping"
@@ -373,11 +507,11 @@ pub fn find_related_across_packs(
                 };
 
                 for related_doc in related_docs {
-                    if pack.pack_id == current_pack_id && related_doc.slug == doc.slug {
+                    if entry.pack_id == current_pack_id && related_doc.slug == doc.slug {
                         continue;
                     }
-                    if seen.insert((pack.pack_id.clone(), related_doc.slug.clone())) {
-                        hits.push(FederatedHit::from_document(pack, related_doc, 0.0));
+                    if seen.insert((entry.pack_id.clone(), related_doc.slug.clone())) {
+                        hits.push(FederatedHit::from_catalog_document(entry, related_doc, 0.0));
                         if hits.len() >= limit {
                             break 'taxon_loop;
                         }
@@ -460,14 +594,20 @@ mod tests {
         taxa: &'a [&'a str],
     }
 
-    fn write_test_pack(path: &Path, pack_id: &str, pack_title: &str, docs: Vec<TestDoc<'_>>) {
+    fn write_test_pack_with_lang(
+        path: &Path,
+        pack_id: &str,
+        pack_title: &str,
+        language: &str,
+        docs: Vec<TestDoc<'_>>,
+    ) {
         let meta = PackMetaInput {
             pack_id: pack_id.to_owned(),
             title: pack_title.to_owned(),
             description: "Search test pack".to_owned(),
             source_url: "https://example.org/search-test".to_owned(),
             license: "CC0-1.0".to_owned(),
-            language: "en".to_owned(),
+            language: language.to_owned(),
             media_tier: MediaTier::Text,
             created_at: "2026-12-13T00:00:00Z".to_owned(),
         };
@@ -488,7 +628,7 @@ mod tests {
                 subtitle: None,
                 author: Some("Archivist".to_owned()),
                 published_year: Some(2026),
-                language: "en".to_owned(),
+                language: language.to_owned(),
                 summary: Some(format!("Summary for {}", doc.title)),
                 content_format: ContentFormat::Html,
                 body,
@@ -502,13 +642,21 @@ mod tests {
         writer.finish().expect("finish pack");
     }
 
-    fn build_registry(dir: &Path) -> PackRegistry {
+    fn write_test_pack(path: &Path, pack_id: &str, pack_title: &str, docs: Vec<TestDoc<'_>>) {
+        write_test_pack_with_lang(path, pack_id, pack_title, "en", docs);
+    }
+
+    fn build_registry_with_cap(dir: &Path, max_open_packs: usize) -> PackRegistry {
         let mut cfg = Config::default();
         cfg.storage.packs_dir = dir.to_path_buf();
         cfg.storage.sqlite_cache_kb = Some(512);
         cfg.storage.block_lru_mb = Some(1);
-        cfg.storage.max_open_packs = Some(10);
+        cfg.storage.max_open_packs = Some(max_open_packs);
         PackRegistry::new(&cfg).expect("create registry")
+    }
+
+    fn build_registry(dir: &Path) -> PackRegistry {
+        build_registry_with_cap(dir, 10)
     }
 
     #[test]
@@ -524,6 +672,20 @@ mod tests {
         assert_eq!(sanitize_fts_query("-"), "");
         assert_eq!(sanitize_fts_query(""), "");
         assert_eq!(sanitize_fts_query("   --- !!!   "), "");
+    }
+
+    #[test]
+    fn normalize_bm25_score_prevents_large_pack_idf_monopoly() {
+        // Specialized small manual #1 hit (raw bm25 = -1.8, rank = 0)
+        // vs massive encyclopedia #5 hit (raw bm25 = -8.0, rank = 4)
+        let small_top = normalize_bm25_score(-1.8, 0);
+        let big_fifth = normalize_bm25_score(-8.0, 4);
+        assert!(
+            small_top < big_fifth,
+            "top hit from specialized pack ({small_top}) should outrank weak 5th hit ({big_fifth})"
+        );
+        // Strictly monotonic within a pack
+        assert!(normalize_bm25_score(-10.0, 0) < normalize_bm25_score(-5.0, 1));
     }
 
     #[test]
@@ -577,7 +739,6 @@ mod tests {
         let pack_ids: HashSet<&str> = all.iter().map(|h| h.pack_id.as_str()).collect();
         assert!(pack_ids.contains("pack-a"));
         assert!(pack_ids.contains("pack-b"));
-        // Scores should be sorted ascending (most negative bm25 first).
         for win in all.windows(2) {
             assert!(win[0].score <= win[1].score);
         }
@@ -653,6 +814,54 @@ mod tests {
     }
 
     #[test]
+    fn language_facet_and_concurrent_search_beyond_max_open_packs() {
+        let guard = TempDirGuard::new("lang_and_lru");
+        for idx in 1..=6 {
+            let lang = if idx % 2 == 0 { "es" } else { "en" };
+            write_test_pack_with_lang(
+                &guard.path.join(format!("{idx:02}.perg")),
+                &format!("pack-{idx}"),
+                &format!("Pack {idx}"),
+                lang,
+                vec![TestDoc {
+                    slug: &format!("solar-{idx}"),
+                    title: &format!("Solar Distillation {idx}"),
+                    doc_type: DocType::Manual,
+                    body_text: "Solar distillation produces safe potable water.",
+                    taxa: &["agriculture/water"],
+                }],
+            );
+        }
+
+        // Only 2 live SQLite handles allowed, yet all 6 packs must be searchable!
+        let registry = build_registry_with_cap(&guard.path, 2);
+        let all = federated_search_filtered(
+            &registry,
+            &SearchFilterOptions {
+                q: "distillation".to_owned(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(all.len(), 6);
+        assert!(registry.open_handle_count() <= 2);
+
+        let spanish_only = federated_search_filtered(
+            &registry,
+            &SearchFilterOptions {
+                q: "distillation".to_owned(),
+                lang: Some("es".to_owned()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(spanish_only.len(), 3);
+        assert!(
+            spanish_only
+                .iter()
+                .all(|h| matches!(h.pack_id.as_str(), "pack-2" | "pack-4" | "pack-6"))
+        );
+    }
+
+    #[test]
     fn find_related_across_packs_surfaces_other_pack_and_excludes_self() {
         let guard = TempDirGuard::new("related");
         write_test_pack(
@@ -712,7 +921,6 @@ mod tests {
         let related = find_related_across_packs(&registry, "pack-a", &doc_a, &taxa_a, 5);
 
         assert!(!related.is_empty());
-        // Must never return the current document or anything from pack-a.
         assert!(related.iter().all(|h| h.pack_id != "pack-a"));
         assert!(
             related
@@ -720,9 +928,6 @@ mod tests {
                 .all(|h| !(h.pack_id == "pack-a" && h.slug == "distillation"))
         );
 
-        // Both the FTS title keyword match ("Methods" -> filtration-guide) and
-        // the taxon fallback ("water/purification" -> charcoal-filter) from pack-b
-        // should be surfaced without duplicates.
         let slugs: Vec<&str> = related.iter().map(|h| h.slug.as_str()).collect();
         assert!(slugs.contains(&"filtration-guide"));
         assert!(slugs.contains(&"charcoal-filter"));
@@ -779,7 +984,6 @@ mod tests {
             )
             .expect("store upload");
 
-        // 1. Unfiltered unified search merges pack, local wiki, and uploaded file.
         let all = federated_search_with_local(
             &registry,
             &library,
@@ -797,7 +1001,6 @@ mod tests {
             assert!(win[0].score <= win[1].score);
         }
 
-        // 2. Pack filter = "local" returns only wiki + upload.
         let local_only = federated_search_with_local(
             &registry,
             &library,
@@ -810,7 +1013,6 @@ mod tests {
         assert_eq!(local_only.len(), 2);
         assert!(local_only.iter().all(|h| h.pack_id != "water-pack"));
 
-        // 3. Pack filter = "wiki" returns only wiki.
         let wiki_only = federated_search_with_local(
             &registry,
             &library,
@@ -823,7 +1025,6 @@ mod tests {
         assert_eq!(wiki_only.len(), 1);
         assert_eq!(wiki_only[0].href, format!("/wiki/{}", wiki.article.slug));
 
-        // 4. Pack filter = "uploads" returns only uploads.
         let uploads_only = federated_search_with_local(
             &registry,
             &library,
@@ -839,7 +1040,6 @@ mod tests {
             format!("/uploads/{}", upload.upload_id)
         );
 
-        // 5. Pack filter = specific .perg pack excludes local items.
         let pack_only = federated_search_with_local(
             &registry,
             &library,
@@ -852,7 +1052,6 @@ mod tests {
         assert_eq!(pack_only.len(), 1);
         assert_eq!(pack_only[0].href, "/read/water-pack/biosand-manual");
 
-        // 6. Taxon filter applies to both mounted packs and local items.
         let agri_only = federated_search_with_local(
             &registry,
             &library,

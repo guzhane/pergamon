@@ -1,6 +1,8 @@
 {% extends "base.html" %}
 
 {% block title %}History: {{ article.title }} · Field Notes · Pergamon{% endblock %}
+{% block nav_keeper %}{% if keeper_available %}<a class="nav-btn" href="/keeper">Keeper</a>{% endif %}{% endblock %}
+{% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 
 {% block content %}
 <div class="wrap">
@@ -36,12 +38,16 @@
     {% if compare_diff.is_empty() %}
     <p class="muted" style="font-size: 0.875rem;">No line differences between these revisions.</p>
     {% else %}
-    <div class="mono" style="border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-x: auto; font-size: 0.8125rem; line-height: 1.5; background: var(--bg);">
+    <div class="wiki-diff">
       {% for line in compare_diff %}
       {% if line.kind == "hunk" %}
-      <div style="padding: 3px 10px; background: var(--surface-subtle); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); color: var(--ink-muted); font-style: italic;">{{ line.prefix }} {{ line.text }}</div>
+      <div class="wiki-diff-hunk">{{ line.prefix }} {{ line.text }}</div>
+      {% else if line.kind == "added" %}
+      <div class="wiki-diff-line wiki-diff-added">{{ line.prefix }} {{ line.text }}</div>
+      {% else if line.kind == "removed" %}
+      <div class="wiki-diff-line wiki-diff-removed">{{ line.prefix }} {{ line.text }}</div>
       {% else %}
-      <div style="padding: 2px 10px; white-space: pre-wrap; word-break: break-word;{% if line.kind == "added" %} background: var(--ok-soft); border-left: 3px solid var(--ok); color: var(--ink);{% else if line.kind == "removed" %} background: var(--emergency-soft); border-left: 3px solid var(--emergency); color: var(--ink);{% else %} border-left: 3px solid transparent; color: var(--ink-secondary);{% endif %}">{{ line.prefix }} {{ line.text }}</div>
+      <div class="wiki-diff-line wiki-diff-context">{{ line.prefix }} {{ line.text }}</div>
       {% endif %}
       {% endfor %}
     </div>

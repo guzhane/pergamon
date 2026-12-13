@@ -1233,25 +1233,31 @@ mod tests {
         body: &str,
         cookie: Option<&str>,
     ) -> RawHttpResponse {
-        let mut req = format!(
+        let (csrf_cookie, csrf_token) = crate::security::fetch_test_csrf(addr).await;
+        let combined_cookie = match cookie {
+            Some(c) => format!("{csrf_cookie}; {c}"),
+            None => csrf_cookie,
+        };
+        let req = format!(
             "POST {path} HTTP/1.1\r\n\
              Host: localhost\r\n\
+             Cookie: {combined_cookie}\r\n\
+             X-CSRF-Token: {csrf_token}\r\n\
              Content-Type: application/x-www-form-urlencoded\r\n\
-             Content-Length: {}\r\n",
+             Content-Length: {}\r\n\r\n\
+             {body}",
             body.len()
         );
-        if let Some(c) = cookie {
-            req.push_str(&format!("Cookie: {c}\r\n"));
-        }
-        req.push_str("\r\n");
-        req.push_str(body);
         send_http(addr, &req).await
     }
 
     async fn post_json(addr: std::net::SocketAddr, path: &str, body: &str) -> RawHttpResponse {
+        let (csrf_cookie, csrf_token) = crate::security::fetch_test_csrf(addr).await;
         let req = format!(
             "POST {path} HTTP/1.1\r\n\
              Host: localhost\r\n\
+             Cookie: {csrf_cookie}\r\n\
+             X-CSRF-Token: {csrf_token}\r\n\
              Content-Type: application/json\r\n\
              Content-Length: {}\r\n\r\n\
              {body}",
@@ -1490,7 +1496,7 @@ mod tests {
         assert!(search_html.contains("href=\"/keeper\""));
         assert!(search_html.contains("/keeper?q=water"));
 
-        // 2. GET /keeper?q=... renders Keeper UI with model and tier.
+        // 2. GET /keeper?q=... renders Keeper UI with model, tier, and <meta name="csrf-token"> inside <head>.
         let get_keeper = send_http(
             addr,
             "GET /keeper?q=wound+bleeding+water HTTP/1.1\r\nHost: localhost\r\n\r\n",
@@ -1498,6 +1504,11 @@ mod tests {
         .await;
         assert_eq!(get_keeper.status, 200);
         let get_html = get_keeper.body_str();
+        let head_end = get_html.find("</head>").expect("keeper </head>");
+        assert!(
+            get_html[..head_end].contains("<meta name=\"csrf-token\" content=\""),
+            "GET /keeper must inject <meta name=\"csrf-token\"> inside <head>"
+        );
         assert!(get_html.contains("Library Keeper"));
         assert!(get_html.contains("tier2"));
         assert!(get_html.contains("qwen2.5-1.5b-instruct-q4"));
@@ -1516,7 +1527,7 @@ mod tests {
         assert!(post_html.contains("Clean wounds with boiled water"));
         assert!(post_html.contains("href=\"/read/field-med/wound-water-care\""));
         assert!(post_html.contains("Medical Safety Notice"));
-        assert!(post_html.contains("action=\"/keeper/save-wiki\""));
+        assert!(post_html.contains("action=\"/keeper/save-wiki?_csrf="));
 
         // 4. POST /keeper/stream (form-encoded) returns SSE meta, token, and done events.
         let stream_resp = post_form(

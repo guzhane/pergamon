@@ -1,6 +1,8 @@
 {% extends "base.html" %}
 
 {% block title %}{{ title }} · Pergamon{% endblock %}
+{% block nav_keeper %}{% if keeper_available %}<a class="nav-btn" href="/keeper">Keeper</a>{% endif %}{% endblock %}
+{% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 
 {% block content %}
 <div class="ws-shell">
@@ -39,7 +41,7 @@
       <ul class="sb-links">
         {% for r in related %}
         <li>
-          <a class="sb-link" href="/read/{{ r.pack_id }}/{{ r.slug }}">
+          <a class="sb-link" href="{{ r.href }}">
             <span>{{ r.title }}</span>
             <span class="sb-link-sub">{{ r.pack_title }} &middot; {{ r.doc_type }}</span>
           </a>

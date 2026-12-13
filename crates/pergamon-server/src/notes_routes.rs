@@ -1,4 +1,4 @@
-//! HTTP routes for highlights and margin notes (PGM-403).
+//! HTTP routes for highlights and margin notes (PGM-403 / PGM-707).
 
 use std::io::ErrorKind;
 use std::sync::Arc;
@@ -14,7 +14,9 @@ use serde::Deserialize;
 use pergamon_core::error::PergamonError;
 use pergamon_core::library::annotations::{Annotation, NewAnnotation};
 
+use crate::bookmarks_routes::resolve_doc_href;
 use crate::profiles_routes::current_profile;
+use crate::registry::PackRegistry;
 use crate::routes::{AppState, theme_from_headers};
 use crate::theme::Theme;
 
@@ -27,14 +29,44 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/notes/delete", post(notes_delete_handler))
 }
 
+struct NoteItemView {
+    annotation_id: String,
+    pack_id: String,
+    doc_title: String,
+    href: String,
+    text_quote: String,
+    note_body: String,
+    color: String,
+    is_public: bool,
+    updated_at: String,
+}
+
+impl NoteItemView {
+    fn from_annotation(ann: Annotation, registry: &PackRegistry) -> Self {
+        let href = resolve_doc_href(registry, &ann.pack_id, &ann.slug);
+        Self {
+            annotation_id: ann.annotation_id,
+            pack_id: ann.pack_id,
+            doc_title: ann.doc_title,
+            href,
+            text_quote: ann.text_quote,
+            note_body: ann.note_body,
+            color: ann.color,
+            is_public: ann.is_public,
+            updated_at: ann.updated_at,
+        }
+    }
+}
+
 #[derive(Template)]
 #[template(path = "notes.html")]
 struct NotesTemplate {
     theme: Theme,
     active_profile: Option<String>,
+    keeper_available: bool,
     is_signed_in: bool,
     query: String,
-    annotations: Vec<Annotation>,
+    annotations: Vec<NoteItemView>,
 }
 
 #[derive(Deserialize, Default)]
@@ -91,32 +123,48 @@ async fn notes_page_handler(
     Query(params): Query<NotesQuery>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
-    let current = current_profile(&state, &headers);
-    let is_signed_in = current.is_some();
-    let active_profile = current.as_ref().map(|p| p.display_name.clone());
+    let keeper_available = state.keeper.is_available().await;
     let query = params.q.trim().to_owned();
+    let query_bg = query.clone();
+    let state_bg = Arc::clone(&state);
 
-    let annotations = match current {
-        Some(profile) => {
-            let filter = (!query.is_empty()).then_some(query.as_str());
-            match state
-                .library
-                .list_annotations_for_profile(&profile.profile_id, filter)
-            {
-                Ok(list) => list,
-                Err(err) => {
-                    tracing::error!(error = %err, "failed to list profile annotations");
-                    return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to load notes")
-                        .into_response();
-                }
+    let loaded = tokio::task::spawn_blocking(move || {
+        let current = current_profile(&state_bg, &headers);
+        let is_signed_in = current.is_some();
+        let active_profile = current.as_ref().map(|p| p.display_name.clone());
+
+        let annotations = match current {
+            Some(profile) => {
+                let filter = (!query_bg.is_empty()).then_some(query_bg.as_str());
+                let raw = state_bg
+                    .library
+                    .list_annotations_for_profile(&profile.profile_id, filter)?;
+                raw.into_iter()
+                    .map(|ann| NoteItemView::from_annotation(ann, &state_bg.registry))
+                    .collect()
             }
+            None => Vec::new(),
+        };
+        Ok::<_, PergamonError>((is_signed_in, active_profile, annotations))
+    })
+    .await;
+
+    let (is_signed_in, active_profile, annotations) = match loaded {
+        Ok(Ok(triple)) => triple,
+        Ok(Err(err)) => {
+            tracing::error!(error = %err, "failed to list profile annotations");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to load notes").into_response();
         }
-        None => Vec::new(),
+        Err(err) => {
+            tracing::error!(error = %err, "blocking notes_page task failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to load notes").into_response();
+        }
     };
 
     let tmpl = NotesTemplate {
         theme,
         active_profile,
+        keeper_available,
         is_signed_in,
         query,
         annotations,
@@ -136,34 +184,49 @@ async fn notes_add_handler(
     headers: HeaderMap,
     Form(form): Form<AddAnnotationForm>,
 ) -> Response {
-    let Some(profile) = current_profile(&state, &headers) else {
-        return (
+    let redirect_target = safe_redirect(&form.redirect_to, "/notes");
+    let state_bg = Arc::clone(&state);
+
+    let res = tokio::task::spawn_blocking(move || {
+        let Some(profile) = current_profile(&state_bg, &headers) else {
+            return Ok(None);
+        };
+        let input = NewAnnotation {
+            profile_id: profile.profile_id,
+            pack_id: form.pack_id,
+            slug: form.slug,
+            doc_title: form.doc_title,
+            text_quote: form.text_quote,
+            prefix: form.prefix,
+            suffix: form.suffix,
+            note_body: form.note_body,
+            color: form.color,
+            is_public: parse_checkbox(form.is_public.as_deref()),
+        };
+        state_bg.library.create_annotation(input).map(Some)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(Some(_))) => Redirect::to(&redirect_target).into_response(),
+        Ok(Ok(None)) => (
             StatusCode::UNAUTHORIZED,
             "Sign in to a local profile at /profiles to save highlights and notes.",
         )
-            .into_response();
-    };
-
-    let input = NewAnnotation {
-        profile_id: profile.profile_id,
-        pack_id: form.pack_id,
-        slug: form.slug,
-        doc_title: form.doc_title,
-        text_quote: form.text_quote,
-        prefix: form.prefix,
-        suffix: form.suffix,
-        note_body: form.note_body,
-        color: form.color,
-        is_public: parse_checkbox(form.is_public.as_deref()),
-    };
-
-    match state.library.create_annotation(input) {
-        Ok(_) => Redirect::to(&safe_redirect(&form.redirect_to, "/notes")).into_response(),
-        Err(PergamonError::Io(io_err)) if io_err.kind() == ErrorKind::InvalidInput => {
+            .into_response(),
+        Ok(Err(PergamonError::Io(io_err))) if io_err.kind() == ErrorKind::InvalidInput => {
             (StatusCode::BAD_REQUEST, io_err.to_string()).into_response()
         }
-        Err(err) => {
+        Ok(Err(err)) => {
             tracing::error!(error = %err, "failed to create annotation");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not save annotation.",
+            )
+                .into_response()
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "blocking notes_add task failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Could not save annotation.",
@@ -178,29 +241,48 @@ async fn notes_edit_handler(
     headers: HeaderMap,
     Form(form): Form<EditAnnotationForm>,
 ) -> Response {
-    let Some(profile) = current_profile(&state, &headers) else {
-        return (
+    let redirect_target = safe_redirect(&form.redirect_to, "/notes");
+    let is_public = parse_checkbox(form.is_public.as_deref());
+    let state_bg = Arc::clone(&state);
+
+    let res = tokio::task::spawn_blocking(move || {
+        let Some(profile) = current_profile(&state_bg, &headers) else {
+            return Ok(None);
+        };
+        state_bg
+            .library
+            .update_annotation(
+                &profile.profile_id,
+                &form.annotation_id,
+                &form.note_body,
+                &form.color,
+                is_public,
+            )
+            .map(Some)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(Some(true))) => Redirect::to(&redirect_target).into_response(),
+        Ok(Ok(Some(false))) => (StatusCode::NOT_FOUND, "Annotation not found.").into_response(),
+        Ok(Ok(None)) => (
             StatusCode::UNAUTHORIZED,
             "Sign in to a local profile at /profiles to edit notes.",
         )
-            .into_response();
-    };
-
-    let is_public = parse_checkbox(form.is_public.as_deref());
-    match state.library.update_annotation(
-        &profile.profile_id,
-        &form.annotation_id,
-        &form.note_body,
-        &form.color,
-        is_public,
-    ) {
-        Ok(true) => Redirect::to(&safe_redirect(&form.redirect_to, "/notes")).into_response(),
-        Ok(false) => (StatusCode::NOT_FOUND, "Annotation not found.").into_response(),
-        Err(PergamonError::Io(io_err)) if io_err.kind() == ErrorKind::InvalidInput => {
+            .into_response(),
+        Ok(Err(PergamonError::Io(io_err))) if io_err.kind() == ErrorKind::InvalidInput => {
             (StatusCode::BAD_REQUEST, io_err.to_string()).into_response()
         }
-        Err(err) => {
+        Ok(Err(err)) => {
             tracing::error!(error = %err, "failed to update annotation");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not update annotation.",
+            )
+                .into_response()
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "blocking notes_edit task failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Could not update annotation.",
@@ -215,22 +297,38 @@ async fn notes_delete_handler(
     headers: HeaderMap,
     Form(form): Form<DeleteAnnotationForm>,
 ) -> Response {
-    let Some(profile) = current_profile(&state, &headers) else {
-        return (
+    let redirect_target = safe_redirect(&form.redirect_to, "/notes");
+    let state_bg = Arc::clone(&state);
+
+    let res = tokio::task::spawn_blocking(move || {
+        let Some(profile) = current_profile(&state_bg, &headers) else {
+            return Ok(None);
+        };
+        state_bg
+            .library
+            .delete_annotation(&profile.profile_id, &form.annotation_id)
+            .map(Some)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(Some(true))) => Redirect::to(&redirect_target).into_response(),
+        Ok(Ok(Some(false))) => (StatusCode::NOT_FOUND, "Annotation not found.").into_response(),
+        Ok(Ok(None)) => (
             StatusCode::UNAUTHORIZED,
             "Sign in to a local profile at /profiles to delete notes.",
         )
-            .into_response();
-    };
-
-    match state
-        .library
-        .delete_annotation(&profile.profile_id, &form.annotation_id)
-    {
-        Ok(true) => Redirect::to(&safe_redirect(&form.redirect_to, "/notes")).into_response(),
-        Ok(false) => (StatusCode::NOT_FOUND, "Annotation not found.").into_response(),
-        Err(err) => {
+            .into_response(),
+        Ok(Err(err)) => {
             tracing::error!(error = %err, "failed to delete annotation");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not delete annotation.",
+            )
+                .into_response()
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "blocking notes_delete task failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Could not delete annotation.",
@@ -251,9 +349,6 @@ fn parse_checkbox(value: Option<&str>) -> bool {
 }
 
 /// Validates that a redirect target is a safe same-origin absolute path.
-///
-/// Rejects external URLs, protocol-relative URLs (`//...`), backslashes, and control
-/// characters, falling back to `fallback`.
 pub(crate) fn safe_redirect(target: &str, fallback: &str) -> String {
     let trimmed = target.trim();
     if trimmed.is_empty()
@@ -282,6 +377,7 @@ mod tests {
 
     use crate::profiles_routes::SESSION_COOKIE_NAME;
     use crate::registry::PackRegistry;
+    use crate::security::fetch_test_csrf;
 
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -326,11 +422,15 @@ mod tests {
 
     async fn send_http(addr: std::net::SocketAddr, raw_req: &str) -> HttpResponse {
         let mut stream = TcpStream::connect(addr).await.expect("connect test server");
+        let wire_req = if raw_req.to_ascii_lowercase().contains("\r\nconnection:") {
+            raw_req.to_owned()
+        } else {
+            raw_req.replacen("\r\n\r\n", "\r\nConnection: close\r\n\r\n", 1)
+        };
         stream
-            .write_all(raw_req.as_bytes())
+            .write_all(wire_req.as_bytes())
             .await
             .expect("write request");
-        stream.shutdown().await.expect("shutdown write");
 
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).await.expect("read response");
@@ -368,20 +468,24 @@ mod tests {
         addr: std::net::SocketAddr,
         path: &str,
         body: &str,
-        cookie: Option<&str>,
+        csrf_cookie: &str,
+        csrf_token: &str,
+        extra_cookie: Option<&str>,
     ) -> HttpResponse {
-        let mut req = format!(
-            "POST {path} HTTP/1.1\r\n\
+        let cookie = match extra_cookie {
+            Some(c) => format!("{csrf_cookie}; {c}"),
+            None => csrf_cookie.to_owned(),
+        };
+        let req = format!(
+            "POST {path}?_csrf={csrf_token} HTTP/1.1\r\n\
              Host: localhost\r\n\
+             Cookie: {cookie}\r\n\
              Content-Type: application/x-www-form-urlencoded\r\n\
-             Content-Length: {}\r\n",
+             Content-Length: {}\r\n\
+             \r\n\
+             {body}",
             body.len()
         );
-        if let Some(c) = cookie {
-            req.push_str(&format!("Cookie: {c}\r\n"));
-        }
-        req.push_str("\r\n");
-        req.push_str(body);
         send_http(addr, &req).await
     }
 
@@ -407,7 +511,7 @@ mod tests {
             registry,
             library,
         });
-        let app = router().with_state(Arc::clone(&state));
+        let app = crate::routes::build_router(Arc::clone(&state));
 
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -443,6 +547,7 @@ mod tests {
     async fn anonymous_gating_and_signed_out_notes_page() {
         let guard = TempDirGuard::new("anon");
         let (addr, _state, server) = spawn_notes_test_server(&guard.path).await;
+        let (csrf_cookie, csrf_token) = fetch_test_csrf(addr).await;
 
         let get_notes = send_http(addr, "GET /notes HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
         assert_eq!(get_notes.status, 200);
@@ -455,6 +560,8 @@ mod tests {
             addr,
             "/notes/add",
             "pack_id=med-pack&slug=water&text_quote=boil&note_body=test",
+            &csrf_cookie,
+            &csrf_token,
             None,
         )
         .await;
@@ -464,12 +571,22 @@ mod tests {
             addr,
             "/notes/edit",
             "annotation_id=ann-1&note_body=new&color=green",
+            &csrf_cookie,
+            &csrf_token,
             None,
         )
         .await;
         assert_eq!(edit.status, 401);
 
-        let del = post_form(addr, "/notes/delete", "annotation_id=ann-1", None).await;
+        let del = post_form(
+            addr,
+            "/notes/delete",
+            "annotation_id=ann-1",
+            &csrf_cookie,
+            &csrf_token,
+            None,
+        )
+        .await;
         assert_eq!(del.status, 401);
 
         server.abort();
@@ -479,6 +596,7 @@ mod tests {
     async fn notes_crud_search_redirect_validation_and_isolation() {
         let guard = TempDirGuard::new("crud");
         let (addr, state, server) = spawn_notes_test_server(&guard.path).await;
+        let (csrf_cookie, csrf_token) = fetch_test_csrf(addr).await;
 
         let alice = state
             .library
@@ -500,11 +618,12 @@ mod tests {
             .expect("bob session");
         let bob_cookie = format!("{SESSION_COOKIE_NAME}={bob_tok}");
 
-        // 1. Add annotation with valid same-origin redirect_to
         let add1 = post_form(
             addr,
             "/notes/add",
             "pack_id=med-pack&slug=wound-irrigation&doc_title=Wound+Care&text_quote=clean+boiled+water&prefix=Use+&suffix=+for&note_body=Boil+one+minute&color=green&is_public=on&redirect_to=%2Fread%2Fmed-pack%2Fwound-irrigation",
+            &csrf_cookie,
+            &csrf_token,
             Some(&alice_cookie),
         )
         .await;
@@ -514,18 +633,18 @@ mod tests {
             Some("/read/med-pack/wound-irrigation")
         );
 
-        // 2. Add second annotation with unsafe external redirect_to -> falls back to /notes
         let add2 = post_form(
             addr,
             "/notes/add",
-            "pack_id=agri-pack&slug=compost&doc_title=Composting&text_quote=carbon+ratio&note_body=Add+dry+leaves&color=blue&redirect_to=https%3A%2F%2Fevil.example%2Fphish",
+            "pack_id=wiki&slug=compost-guide&doc_title=Composting&text_quote=carbon+ratio&note_body=Add+dry+leaves&color=blue&redirect_to=https%3A%2F%2Fevil.example%2Fphish",
+            &csrf_cookie,
+            &csrf_token,
             Some(&alice_cookie),
         )
         .await;
         assert_eq!(add2.status, 303);
         assert_eq!(add2.header("location"), Some("/notes"));
 
-        // 3. GET /notes lists both annotations
         let list_res = send_http(
             addr,
             &format!("GET /notes HTTP/1.1\r\nHost: localhost\r\nCookie: {alice_cookie}\r\n\r\n"),
@@ -536,11 +655,12 @@ mod tests {
         assert!(list_html.contains("Wound Care"));
         assert!(list_html.contains("Composting"));
         assert!(list_html.contains("/read/med-pack/wound-irrigation"));
+        // Wiki note links directly to /wiki/{slug} instead of /read/wiki/{slug}!
+        assert!(list_html.contains("href=\"/wiki/compost-guide\""));
         assert!(list_html.contains("Public"));
         assert!(list_html.contains("Private"));
         assert!(!list_html.contains("<script"));
 
-        // 4. GET /notes?q=compost filters results
         let search_res = send_http(
             addr,
             &format!(
@@ -565,11 +685,12 @@ mod tests {
             .annotation_id
             .clone();
 
-        // 5. Bob cannot edit or delete Alice's annotation
         let bob_edit = post_form(
             addr,
             "/notes/edit",
             &format!("annotation_id={target_id}&note_body=Tampered&color=rose"),
+            &csrf_cookie,
+            &csrf_token,
             Some(&bob_cookie),
         )
         .await;
@@ -579,18 +700,21 @@ mod tests {
             addr,
             "/notes/delete",
             &format!("annotation_id={target_id}"),
+            &csrf_cookie,
+            &csrf_token,
             Some(&bob_cookie),
         )
         .await;
         assert_eq!(bob_del.status, 404);
 
-        // 6. Alice edits her annotation (with protocol-relative redirect rejected -> /notes)
         let edit_res = post_form(
             addr,
             "/notes/edit",
             &format!(
                 "annotation_id={target_id}&note_body=Boil+three+minutes+at+altitude&color=rose&redirect_to=%2F%2Fevil.example"
             ),
+            &csrf_cookie,
+            &csrf_token,
             Some(&alice_cookie),
         )
         .await;
@@ -605,11 +729,12 @@ mod tests {
         assert_eq!(after_edit[0].color, "rose");
         assert!(!after_edit[0].is_public);
 
-        // 7. Alice deletes her annotation
         let del_res = post_form(
             addr,
             "/notes/delete",
             &format!("annotation_id={target_id}&redirect_to=%2Fnotes"),
+            &csrf_cookie,
+            &csrf_token,
             Some(&alice_cookie),
         )
         .await;
@@ -621,7 +746,7 @@ mod tests {
             .list_annotations_for_profile(&alice.profile_id, None)
             .expect("list remaining");
         assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].slug, "compost");
+        assert_eq!(remaining[0].slug, "compost-guide");
 
         server.abort();
     }

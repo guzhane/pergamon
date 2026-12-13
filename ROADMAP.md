@@ -357,7 +357,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 - **Priority**: `P1` · **Size**: `L` · **Depends on**: `PGM-701`, `PGM-703`
 - **Scope**: Wire separate `embedding_endpoint`/`embedding_model` and sidecar model verification, canonical safety banners + RAG `keeper`-tag exclusion, HTTP/SSE protocol & singleflight probe fixes, eliminate the `GET /maps` 2,750-query storm, and add a progressive 100% offline zero-dependency 2D Canvas PMTiles v3 MVT/raster map renderer.
 
-### `[ ]` PGM-707 — Server Security Middleware, True LRU `PackRegistry`, Concurrent Search, Streaming Routes & Base64 Field Sheets
+### `[x]` PGM-707 — Server Security Middleware, True LRU `PackRegistry`, Concurrent Search, Streaming Routes & Base64 Field Sheets
 - **Priority**: `P0` · **Size**: `L` · **Depends on**: `PGM-701`, `PGM-703`, `PGM-706`
 - **Scope**: Enforce zero-buffering CSRF protection, global CSP/`nosniff`, and optional `[server] admin_token` auth; upgrade `PackRegistry` to catalog all packs behind a bounded LRU `PackReader` pool + `SharedBlockCache`; offload sync I/O via `spawn_blocking`; stream `/upload` (with HTTP `206` `/uploads/{id}/raw`) and `/admin/sync/*`; inline base64 diagrams in field-sheet exports; add captive-portal probe redirects, `/admin` disk usage, and E-Ink/typography fixes.
 

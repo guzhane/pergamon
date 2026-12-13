@@ -1,6 +1,8 @@
 {% extends "base.html" %}
 
 {% block title %}{{ title }} · Pergamon{% endblock %}
+{% block nav_keeper %}{% if keeper_available %}<a class="nav-btn" href="/keeper">Keeper</a>{% endif %}{% endblock %}
+{% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 
 {% block content %}
 <div class="wrap">
@@ -46,7 +48,7 @@
         <span>{{ d.author }}</span>
         {% endif %}
       </div>
-      <h2 class="catalog-title"><a href="/read/{{ d.pack_id }}/{{ d.slug }}">{{ d.title }}</a></h2>
+      <h2 class="catalog-title"><a href="{{ d.href }}">{{ d.title }}</a></h2>
       {% if !d.summary.is_empty() %}
       <p class="catalog-excerpt">{{ d.summary }}</p>
       {% endif %}

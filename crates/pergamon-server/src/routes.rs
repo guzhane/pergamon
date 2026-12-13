@@ -1,12 +1,18 @@
-//! Axum HTTP router, HTML handlers, field-sheet export, and asset serving.
+//! Axum HTTP router, HTML handlers, base64 field-sheet export, hardened asset serving,
+//! captive-portal probes, and admin token authentication.
 
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
+use std::path::{Path as FsPath, PathBuf};
+use std::process::Command;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use askama::Template;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
@@ -18,21 +24,38 @@ use pergamon_core::error::PergamonError;
 use pergamon_core::library::LibraryDb;
 use pergamon_core::library::annotations::{Annotation, apply_inline_highlights};
 use pergamon_core::library::bookmarks::JumpBackInItem;
+use pergamon_core::library::wiki::LocalSearchHit;
 use pergamon_core::models::{DetectedModel, scan_models_dir, verify_model_blake3};
+use pergamon_core::pack::reader::PackReader;
 use pergamon_core::pack::types::{DocType, DocumentRecord};
 use pergamon_core::taxonomy::{CIVILIZATION_PILLARS, find_pillar};
 
 use crate::keeper::client::KeeperClient;
-use crate::registry::{MountedPack, PackRegistry};
-use crate::search::{self, FederatedHit, SearchParams};
+use crate::registry::{MountedPack, PackCatalogEntry, PackRegistry};
+use crate::search::{self, FederatedHit, SearchFilterOptions};
+use crate::security::{HeavyIoGate, SANDBOX_ASSET_CSP, SecurityState, security_middleware};
 use crate::theme::{ARCHIVAL_CSS, LOGO_SVG, MANROPE_700_WOFF2, Theme};
 use crate::{bookmarks_routes, notes_routes, profiles_routes, upload_routes, wiki_routes};
 
 const TOPIC_PAGE_SIZE: usize = 25;
+const MAX_TOPIC_PAGE: usize = 200;
 const RELATED_LIMIT: usize = 6;
 const JUMP_BACK_IN_LIMIT: usize = 6;
+const MAX_FIELD_SHEET_INLINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_GGUF_VERIFY_CACHE_ENTRIES: usize = 64;
+
+type GgufVerifyCacheKey = (PathBuf, String, u64, Option<SystemTime>);
+type GgufVerifyCacheMap = HashMap<GgufVerifyCacheKey, String>;
+
+static GGUF_VERIFY_CACHE: OnceLock<Mutex<GgufVerifyCacheMap>> = OnceLock::new();
+
+fn gguf_verify_cache() -> &'static Mutex<GgufVerifyCacheMap> {
+    GGUF_VERIFY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// Shared application state injected into every Axum handler.
+///
+/// Preserves its exact 4 public fields for compatibility with all callers and `maps_routes.rs`.
 pub struct AppState {
     pub config: Config,
     pub registry: PackRegistry,
@@ -40,8 +63,12 @@ pub struct AppState {
     pub keeper: Arc<KeeperClient>,
 }
 
-/// Builds the complete Pergamon HTTP router.
+/// Builds the complete Pergamon HTTP router with global security middleware, CSRF protection,
+/// optional `[server] admin_token` gating, and 1-permit heavy-I/O serialization.
 pub fn build_router(state: Arc<AppState>) -> Router {
+    let security = Arc::new(SecurityState::new(state.config.server.admin_token.clone()));
+    let heavy_io_gate = HeavyIoGate::new();
+
     Router::new()
         .route("/", get(home_handler))
         .route("/search", get(search_handler))
@@ -57,9 +84,22 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/theme", get(theme_handler))
         .route("/admin", get(admin_handler))
+        .route("/admin/login", post(admin_login_handler))
+        .route("/admin/logout", post(admin_logout_handler))
         .route("/admin/rescan", post(admin_rescan_handler))
         .route("/admin/models/verify", post(admin_models_verify_handler))
         .route("/health", get(health_handler))
+        // Captive-portal detection probes (iOS, Android, macOS, Windows, Firefox)
+        .route("/generate_204", get(captive_probe_204_handler))
+        .route("/gen_204", get(captive_probe_204_handler))
+        .route("/hotspot-detect.html", get(captive_probe_html_handler))
+        .route(
+            "/library/test/success.html",
+            get(captive_probe_html_handler),
+        )
+        .route("/connecttest.txt", get(captive_probe_html_handler))
+        .route("/ncsi.txt", get(captive_probe_html_handler))
+        .route("/canonical.html", get(captive_probe_html_handler))
         .merge(profiles_routes::router())
         .merge(bookmarks_routes::router())
         .merge(notes_routes::router())
@@ -70,6 +110,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(crate::maps_routes::router())
         .merge(crate::keeper::routes::router())
         .with_state(state)
+        .layer(middleware::from_fn(security_middleware))
+        .layer(Extension(heavy_io_gate))
+        .layer(Extension(security))
 }
 
 #[derive(Template)]
@@ -77,6 +120,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 struct HomeTemplate {
     theme: Theme,
     active_profile: Option<String>,
+    keeper_available: bool,
     total_documents: u64,
     pack_count: usize,
     emergency_links: Vec<EmergencyLinkView>,
@@ -92,10 +136,19 @@ struct JumpBackInView {
     list_name: Option<String>,
 }
 
-impl From<JumpBackInItem> for JumpBackInView {
-    fn from(item: JumpBackInItem) -> Self {
+impl JumpBackInView {
+    fn from_item(item: JumpBackInItem, registry: &PackRegistry) -> Self {
         let target_slug = item.chapter_slug.as_deref().unwrap_or(&item.slug);
-        let href = format!("/read/{}/{}", item.pack_id, target_slug);
+        let href = if item.video_secs.unwrap_or(0) > 0 {
+            format!(
+                "/video/{}/{}?t={}",
+                item.pack_id,
+                target_slug,
+                item.video_secs.unwrap_or(0)
+            )
+        } else {
+            bookmarks_routes::resolve_doc_href(registry, &item.pack_id, target_slug)
+        };
         let status_label = match (item.scroll_percent, item.video_secs) {
             (Some(pct), _) if pct > 0 => format!("{pct}% read"),
             (_, Some(secs)) if secs > 0 => format!("Resume {}", format_duration_secs(secs)),
@@ -134,12 +187,20 @@ struct SearchTemplate {
     selected_pack: String,
     selected_taxon: String,
     selected_type: String,
+    selected_lang: String,
     packs: Vec<PackOptionView>,
+    topics: Vec<TopicOptionView>,
+    languages: Vec<String>,
     hits: Vec<DocCardView>,
 }
 
 struct PackOptionView {
     pack_id: String,
+    title: String,
+}
+
+struct TopicOptionView {
+    slug: String,
     title: String,
 }
 
@@ -170,21 +231,54 @@ impl From<FederatedHit> for DocCardView {
 }
 
 impl DocCardView {
-    fn from_record(pack: &MountedPack, doc: DocumentRecord) -> Self {
+    fn from_catalog_record(entry: &PackCatalogEntry, doc: DocumentRecord) -> Self {
         let href = if doc.doc_type == DocType::Video {
-            format!("/video/{}/{}", pack.pack_id, doc.slug)
+            format!("/video/{}/{}", entry.pack_id, doc.slug)
         } else {
-            format!("/read/{}/{}", pack.pack_id, doc.slug)
+            format!("/read/{}/{}", entry.pack_id, doc.slug)
         };
         Self {
-            pack_id: pack.pack_id.clone(),
-            pack_title: pack.reader.meta().title.clone(),
+            pack_id: entry.pack_id.clone(),
+            pack_title: entry.meta.title.clone(),
             slug: doc.slug,
             href,
             title: doc.title,
             author: doc.author.unwrap_or_default(),
             doc_type: doc.doc_type.to_string(),
             summary: doc.summary.unwrap_or_default(),
+        }
+    }
+
+    fn from_local_hit(hit: LocalSearchHit) -> Self {
+        let (pack_id, pack_title, href, doc_type) = match hit.kind.as_str() {
+            "wiki" => (
+                "wiki".to_owned(),
+                "Field Notes (Local Wiki)".to_owned(),
+                format!("/wiki/{}", hit.slug),
+                "wiki".to_owned(),
+            ),
+            "upload" => (
+                "uploads".to_owned(),
+                "Local Uploads".to_owned(),
+                format!("/uploads/{}", hit.item_id),
+                "upload".to_owned(),
+            ),
+            other => (
+                other.to_owned(),
+                "Local Archive".to_owned(),
+                format!("/uploads/{}", hit.item_id),
+                "article".to_owned(),
+            ),
+        };
+        Self {
+            pack_id,
+            pack_title,
+            slug: hit.slug,
+            href,
+            title: hit.title,
+            author: hit.author,
+            doc_type,
+            summary: hit.summary,
         }
     }
 }
@@ -194,6 +288,7 @@ impl DocCardView {
 struct TopicTemplate {
     theme: Theme,
     active_profile: Option<String>,
+    keeper_available: bool,
     title: String,
     description: String,
     subtopics: Vec<SubtopicView>,
@@ -215,6 +310,7 @@ struct SubtopicView {
 struct ReadTemplate {
     theme: Theme,
     active_profile: Option<String>,
+    keeper_available: bool,
     is_signed_in: bool,
     is_bookmarked: bool,
     reading_lists: Vec<String>,
@@ -289,10 +385,16 @@ struct AdminTemplate {
     theme: Theme,
     active_profile: Option<String>,
     keeper_available: bool,
+    admin_locked: bool,
+    admin_auth_enabled: bool,
+    admin_error: Option<String>,
     pack_count: usize,
+    open_handles: usize,
+    max_open_packs: usize,
     total_documents: u64,
     profile: String,
     rss_mb: String,
+    disk_space: String,
     packs_dir: String,
     packs: Vec<AdminPackView>,
     models_dir: String,
@@ -331,16 +433,18 @@ impl AdminModelView {
         model: DetectedModel,
         verified_file: Option<&str>,
         verified_state: Option<&str>,
+        cached_state: Option<&str>,
     ) -> Self {
-        let verify_state = if verified_file == Some(model.filename.as_str()) {
-            match verified_state {
-                Some("ok") => "ok".to_owned(),
-                Some("mismatch") => "mismatch".to_owned(),
-                Some("computed") => "computed".to_owned(),
-                _ => String::new(),
-            }
+        let effective_state = if verified_file == Some(model.filename.as_str()) {
+            verified_state
         } else {
-            String::new()
+            cached_state
+        };
+        let verify_state = match effective_state {
+            Some("ok") => "ok".to_owned(),
+            Some("mismatch") => "mismatch".to_owned(),
+            Some("computed") => "computed".to_owned(),
+            _ => String::new(),
         };
         let (has_expected_blake3, expected_blake3_short) = match model.expected_blake3 {
             Some(ref hash) if !hash.trim().is_empty() => (true, shorten_hash(hash.trim())),
@@ -374,6 +478,8 @@ struct SearchQueryParams {
     taxon: String,
     #[serde(default)]
     doc_type: String,
+    #[serde(default)]
+    lang: String,
 }
 
 #[derive(Deserialize)]
@@ -397,6 +503,14 @@ struct AdminQueryParams {
     verified_file: Option<String>,
     #[serde(default)]
     verified_state: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AdminLoginForm {
+    #[serde(default)]
+    admin_token: String,
 }
 
 #[derive(Deserialize)]
@@ -406,23 +520,66 @@ struct VerifyModelForm {
 
 async fn home_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let theme = theme_from_headers(&headers);
-    let current = profiles_routes::current_profile(&state, &headers);
-    let active_profile = current.as_ref().map(|p| p.display_name.clone());
-    let packs = state.registry.list_packs();
-    let total_documents = state.registry.total_documents();
+    let keeper_available = state.keeper.is_available().await;
+    let state_bg = Arc::clone(&state);
 
-    let jump_back_in = match current {
-        Some(ref profile) => match state
-            .library
-            .jump_back_in(&profile.profile_id, JUMP_BACK_IN_LIMIT)
-        {
-            Ok(items) => items.into_iter().map(JumpBackInView::from).collect(),
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to load jump back in items");
-                Vec::new()
-            }
-        },
-        None => Vec::new(),
+    let loaded = tokio::task::spawn_blocking(move || {
+        let current = profiles_routes::current_profile(&state_bg, &headers);
+        let active_profile = current.as_ref().map(|p| p.display_name.clone());
+        let pack_count = state_bg.registry.pack_count();
+        let total_documents = state_bg.registry.total_documents();
+        let cached_pillars = state_bg.registry.pillar_counts();
+
+        let jump_back_in = match current {
+            Some(ref profile) => match state_bg
+                .library
+                .jump_back_in(&profile.profile_id, JUMP_BACK_IN_LIMIT)
+            {
+                Ok(items) => items
+                    .into_iter()
+                    .map(|item| JumpBackInView::from_item(item, &state_bg.registry))
+                    .collect(),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to load jump back in items");
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+
+        let pillars = CIVILIZATION_PILLARS
+            .iter()
+            .map(|pillar| {
+                let pack_docs = cached_pillars.get(pillar.slug).copied().unwrap_or(0);
+                let local_docs = state_bg
+                    .library
+                    .count_local_by_taxon(pillar.slug)
+                    .unwrap_or(0);
+                PillarView {
+                    slug: pillar.slug,
+                    title: pillar.title,
+                    description: pillar.description,
+                    doc_count: pack_docs.saturating_add(local_docs),
+                }
+            })
+            .collect::<Vec<_>>();
+
+        (
+            active_profile,
+            pack_count,
+            total_documents,
+            jump_back_in,
+            pillars,
+        )
+    })
+    .await;
+
+    let (active_profile, pack_count, total_documents, jump_back_in, pillars) = match loaded {
+        Ok(tuple) => tuple,
+        Err(err) => {
+            tracing::error!(error = %err, "blocking home_handler task failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response();
+        }
     };
 
     let emergency_links = state
@@ -442,21 +599,12 @@ async fn home_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
         })
         .collect();
 
-    let pillars = CIVILIZATION_PILLARS
-        .iter()
-        .map(|pillar| PillarView {
-            slug: pillar.slug,
-            title: pillar.title,
-            description: pillar.description,
-            doc_count: state.registry.count_by_taxon(pillar.slug),
-        })
-        .collect();
-
     render_template(&HomeTemplate {
         theme,
         active_profile,
+        keeper_available,
         total_documents,
-        pack_count: packs.len(),
+        pack_count,
         emergency_links,
         jump_back_in,
         pillars,
@@ -469,38 +617,85 @@ async fn search_handler(
     Query(params): Query<SearchQueryParams>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
-    let active_profile = profiles_routes::active_profile_name(&state, &headers);
+    let keeper_available = state.keeper.is_available().await;
+    let normalized_taxon = params.taxon.trim().to_ascii_lowercase();
+    let normalized_lang = params.lang.trim().to_ascii_lowercase();
     let pack_opt = non_empty(&params.pack);
-    let taxon_opt = non_empty(&params.taxon);
+    let taxon_opt = non_empty(&normalized_taxon);
+    let lang_opt = non_empty(&normalized_lang);
     let doc_type_opt = non_empty(&params.doc_type)
         .and_then(|s| pergamon_core::pack::types::DocType::from_str(&s).ok());
 
-    let hits = search::federated_search_with_local(
-        &state.registry,
-        &state.library,
-        &SearchParams {
-            q: params.q.clone(),
-            pack: pack_opt,
-            taxon: taxon_opt,
-            doc_type: doc_type_opt,
-            limit: 25,
-        },
-    )
-    .into_iter()
-    .map(DocCardView::from)
-    .collect();
+    let query_bg = params.q.clone();
+    let selected_taxon_bg = normalized_taxon.clone();
+    let selected_lang_bg = normalized_lang.clone();
+    let state_bg = Arc::clone(&state);
 
-    let packs = state
-        .registry
-        .list_packs()
+    let loaded = tokio::task::spawn_blocking(move || {
+        let active_profile = profiles_routes::active_profile_name(&state_bg, &headers);
+        let hits: Vec<DocCardView> = search::federated_search_with_local_filtered(
+            &state_bg.registry,
+            &state_bg.library,
+            &SearchFilterOptions {
+                q: query_bg,
+                pack: pack_opt,
+                taxon: taxon_opt,
+                doc_type: doc_type_opt,
+                lang: lang_opt,
+                limit: 25,
+            },
+        )
         .into_iter()
-        .map(|p| PackOptionView {
-            pack_id: p.pack_id,
-            title: p.reader.meta().title.clone(),
-        })
+        .map(DocCardView::from)
         .collect();
 
-    let keeper_available = state.keeper.is_available().await;
+        let catalog = state_bg.registry.list_catalog();
+        let packs: Vec<PackOptionView> = catalog
+            .iter()
+            .map(|entry| PackOptionView {
+                pack_id: entry.pack_id.clone(),
+                title: entry.meta.title.clone(),
+            })
+            .collect();
+
+        let mut lang_set: BTreeSet<String> = BTreeSet::new();
+        for entry in &catalog {
+            let lang = entry.meta.language.trim().to_ascii_lowercase();
+            if !lang.is_empty() {
+                lang_set.insert(lang);
+            }
+        }
+        if !selected_lang_bg.is_empty() {
+            lang_set.insert(selected_lang_bg);
+        }
+        let languages: Vec<String> = lang_set.into_iter().collect();
+
+        let mut topics: Vec<TopicOptionView> = CIVILIZATION_PILLARS
+            .iter()
+            .map(|p| TopicOptionView {
+                slug: p.slug.to_owned(),
+                title: p.title.to_owned(),
+            })
+            .collect();
+        if !selected_taxon_bg.is_empty() && !topics.iter().any(|t| t.slug == selected_taxon_bg) {
+            let (title, _, _) = resolve_topic_metadata(&selected_taxon_bg);
+            topics.push(TopicOptionView {
+                slug: selected_taxon_bg,
+                title,
+            });
+        }
+
+        (active_profile, packs, topics, languages, hits)
+    })
+    .await;
+
+    let (active_profile, packs, topics, languages, hits) = match loaded {
+        Ok(tuple) => tuple,
+        Err(err) => {
+            tracing::error!(error = %err, "blocking search_handler task failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response();
+        }
+    };
 
     render_template(&SearchTemplate {
         theme,
@@ -508,9 +703,12 @@ async fn search_handler(
         keeper_available,
         query: params.q,
         selected_pack: params.pack,
-        selected_taxon: params.taxon,
+        selected_taxon: normalized_taxon,
         selected_type: params.doc_type,
+        selected_lang: normalized_lang,
         packs,
+        topics,
+        languages,
         hits,
     })
 }
@@ -522,58 +720,97 @@ async fn topic_handler(
     Query(query): Query<TopicQueryParams>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
-    let active_profile = profiles_routes::active_profile_name(&state, &headers);
-    let slug = raw_slug.trim_matches('/');
-    let page = query.page.unwrap_or(1).max(1);
+    let keeper_available = state.keeper.is_available().await;
+    let slug = raw_slug.trim_matches('/').to_owned();
+    let page = query.page.unwrap_or(1).clamp(1, MAX_TOPIC_PAGE);
     let offset = (page - 1).saturating_mul(TOPIC_PAGE_SIZE);
+    let per_source_fetch = offset.saturating_add(TOPIC_PAGE_SIZE).saturating_add(1);
 
-    let (title, description, subtopics) = resolve_topic_metadata(slug);
+    let (title, description, subtopics) = resolve_topic_metadata(&slug);
+    let state_bg = Arc::clone(&state);
+    let slug_bg = slug.clone();
 
-    // Fetch enough rows from each pack to guarantee exact cross-pack title sorting and
-    // accurate `has_next` detection for the requested page.
-    let per_pack_fetch = offset.saturating_add(TOPIC_PAGE_SIZE).saturating_add(1);
-    let mut all_docs = Vec::new();
-    for pack in state.registry.list_packs() {
-        match pack.reader.list_documents_by_taxon(slug, per_pack_fetch, 0) {
-            Ok(docs) => {
-                for doc in docs {
-                    all_docs.push(DocCardView::from_record(&pack, doc));
+    let loaded = tokio::task::spawn_blocking(move || {
+        let active_profile = profiles_routes::active_profile_name(&state_bg, &headers);
+        let mut all_docs = Vec::new();
+
+        for entry in state_bg.registry.list_catalog() {
+            let Some(reader) = state_bg.registry.get_reader(&entry.pack_id) else {
+                continue;
+            };
+            match reader.list_documents_by_taxon(&slug_bg, per_source_fetch, 0) {
+                Ok(docs) => {
+                    for doc in docs {
+                        all_docs.push(DocCardView::from_catalog_record(&entry, doc));
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        pack_id = %entry.pack_id,
+                        taxon = %slug_bg,
+                        error = %err,
+                        "failed to list documents by taxon; skipping pack"
+                    );
+                }
+            }
+        }
+
+        // Merge local Field Notes (wiki) and public uploads tagged with this taxon.
+        match state_bg
+            .library
+            .list_local_by_taxon(&slug_bg, per_source_fetch, 0)
+        {
+            Ok(local_hits) => {
+                for hit in local_hits {
+                    all_docs.push(DocCardView::from_local_hit(hit));
                 }
             }
             Err(err) => {
                 tracing::warn!(
-                    pack_id = %pack.pack_id,
-                    taxon = %slug,
+                    taxon = %slug_bg,
                     error = %err,
-                    "failed to list documents by taxon; skipping pack"
+                    "failed to list local documents by taxon"
                 );
             }
         }
-    }
 
-    all_docs.sort_by(|a, b| {
-        a.title
-            .to_lowercase()
-            .cmp(&b.title.to_lowercase())
-            .then_with(|| a.title.cmp(&b.title))
-            .then_with(|| a.pack_id.cmp(&b.pack_id))
-            .then_with(|| a.slug.cmp(&b.slug))
-    });
+        all_docs.sort_by(|a, b| {
+            a.title
+                .to_lowercase()
+                .cmp(&b.title.to_lowercase())
+                .then_with(|| a.title.cmp(&b.title))
+                .then_with(|| a.pack_id.cmp(&b.pack_id))
+                .then_with(|| a.slug.cmp(&b.slug))
+        });
 
-    let has_next = all_docs.len() > offset.saturating_add(TOPIC_PAGE_SIZE);
-    let docs: Vec<DocCardView> = all_docs
-        .into_iter()
-        .skip(offset)
-        .take(TOPIC_PAGE_SIZE)
-        .collect();
+        let has_next =
+            page < MAX_TOPIC_PAGE && all_docs.len() > offset.saturating_add(TOPIC_PAGE_SIZE);
+        let docs: Vec<DocCardView> = all_docs
+            .into_iter()
+            .skip(offset)
+            .take(TOPIC_PAGE_SIZE)
+            .collect();
+
+        (active_profile, docs, has_next)
+    })
+    .await;
+
+    let (active_profile, docs, has_next) = match loaded {
+        Ok(triple) => triple,
+        Err(err) => {
+            tracing::error!(error = %err, "blocking topic_handler task failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response();
+        }
+    };
 
     let has_prev = page > 1;
     let prev_page = page.saturating_sub(1).max(1);
-    let next_page = page.saturating_add(1);
+    let next_page = page.saturating_add(1).min(MAX_TOPIC_PAGE);
 
     render_template(&TopicTemplate {
         theme,
         active_profile,
+        keeper_available,
         title,
         description,
         subtopics,
@@ -586,168 +823,287 @@ async fn topic_handler(
     })
 }
 
+enum ReadOutcome {
+    RedirectVideo(String),
+    NotFound(&'static str),
+    InternalErr(PergamonError),
+    Ready(Box<ReadTemplate>),
+}
+
 async fn read_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path((pack_id, slug)): Path<(String, String)>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
-    let current = profiles_routes::current_profile(&state, &headers);
-    let is_signed_in = current.is_some();
-    let active_profile = current.as_ref().map(|p| p.display_name.clone());
-    let Some(pack) = state.registry.get(&pack_id) else {
-        return not_found_response("Pack not found");
-    };
+    let keeper_available = state.keeper.is_available().await;
+    let state_bg = Arc::clone(&state);
 
-    let doc = match pack.reader.get_document_by_slug(&slug) {
-        Ok(doc) => doc,
-        Err(PergamonError::NotFound(_)) => return not_found_response("Document not found"),
-        Err(err) => return internal_error_response(&err),
-    };
+    let res = tokio::task::spawn_blocking(move || -> ReadOutcome {
+        let current = profiles_routes::current_profile(&state_bg, &headers);
+        let is_signed_in = current.is_some();
+        let active_profile = current.as_ref().map(|p| p.display_name.clone());
+        let Some(pack) = state_bg.registry.get(&pack_id) else {
+            return ReadOutcome::NotFound("Pack not found");
+        };
 
-    if doc.doc_type == DocType::Video {
-        return Redirect::to(&format!("/video/{pack_id}/{slug}")).into_response();
-    }
+        let doc = match pack.reader.get_document_by_slug(&slug) {
+            Ok(doc) => doc,
+            Err(PergamonError::NotFound(_)) => return ReadOutcome::NotFound("Document not found"),
+            Err(err) => return ReadOutcome::InternalErr(err),
+        };
 
-    let body_bytes = match pack.reader.read_document_body(&doc) {
-        Ok(bytes) => bytes,
-        Err(err) => return internal_error_response(&err),
-    };
-    let raw_body_html = String::from_utf8_lossy(&body_bytes);
-    let stripped_body_html = strip_leading_matching_h1(&raw_body_html, &doc.title);
+        if doc.doc_type == DocType::Video {
+            return ReadOutcome::RedirectVideo(format!("/video/{pack_id}/{slug}"));
+        }
 
-    let (is_bookmarked, reading_lists) = if let Some(ref profile) = current {
-        let existing_progress = state
-            .library
-            .list_reading_progress(&profile.profile_id, 500)
-            .ok()
-            .and_then(|items| {
-                items
-                    .into_iter()
-                    .find(|p| p.pack_id == pack.pack_id && p.slug == doc.slug)
-            });
-        let (scroll_percent, video_secs) = existing_progress
-            .map(|p| (p.scroll_percent, p.video_secs))
-            .unwrap_or((0, 0));
-        let chapter_slug = doc.parent_doc_id.map(|_| doc.slug.as_str());
-        if let Err(err) = state.library.upsert_reading_progress(
-            &profile.profile_id,
+        let body_bytes = match pack.reader.read_document_body(&doc) {
+            Ok(bytes) => bytes,
+            Err(err) => return ReadOutcome::InternalErr(err),
+        };
+        let raw_body_html = String::from_utf8_lossy(&body_bytes);
+        let stripped_body_html = strip_leading_matching_h1(&raw_body_html, &doc.title);
+
+        let (is_bookmarked, reading_lists) = if let Some(ref profile) = current {
+            let existing_progress = state_bg
+                .library
+                .list_reading_progress(&profile.profile_id, 500)
+                .ok()
+                .and_then(|items| {
+                    items
+                        .into_iter()
+                        .find(|p| p.pack_id == pack.pack_id && p.slug == doc.slug)
+                });
+            let (scroll_percent, video_secs) = existing_progress
+                .map(|p| (p.scroll_percent, p.video_secs))
+                .unwrap_or((0, 0));
+            let chapter_slug = doc.parent_doc_id.map(|_| doc.slug.as_str());
+            if let Err(err) = state_bg.library.upsert_reading_progress(
+                &profile.profile_id,
+                &pack.pack_id,
+                &doc.slug,
+                &doc.title,
+                chapter_slug,
+                scroll_percent,
+                video_secs,
+            ) {
+                tracing::warn!(error = %err, "failed to record reading progress");
+            }
+
+            let bookmarked = state_bg
+                .library
+                .is_bookmarked(&profile.profile_id, &pack.pack_id, &doc.slug)
+                .unwrap_or(false);
+            let lists = state_bg
+                .library
+                .list_reading_list_names(&profile.profile_id)
+                .unwrap_or_default();
+            (bookmarked, lists)
+        } else {
+            (false, Vec::new())
+        };
+
+        let current_profile_id = current.as_ref().map(|p| p.profile_id.as_str());
+        let raw_annotations = match state_bg.library.list_annotations_for_doc(
+            current_profile_id.unwrap_or(""),
             &pack.pack_id,
             &doc.slug,
-            &doc.title,
-            chapter_slug,
-            scroll_percent,
-            video_secs,
         ) {
-            tracing::warn!(error = %err, "failed to record reading progress");
-        }
-
-        let bookmarked = state
-            .library
-            .is_bookmarked(&profile.profile_id, &pack.pack_id, &doc.slug)
-            .unwrap_or(false);
-        let lists = state
-            .library
-            .list_reading_list_names(&profile.profile_id)
-            .unwrap_or_default();
-        (bookmarked, lists)
-    } else {
-        (false, Vec::new())
-    };
-
-    let current_profile_id = current.as_ref().map(|p| p.profile_id.as_str());
-    let raw_annotations = match state.library.list_annotations_for_doc(
-        current_profile_id.unwrap_or(""),
-        &pack.pack_id,
-        &doc.slug,
-    ) {
-        Ok(list) => list,
-        Err(err) => {
-            tracing::warn!(error = %err, "failed to load document annotations");
-            Vec::new()
-        }
-    };
-    let body_html = apply_inline_highlights(&stripped_body_html, &raw_annotations);
-    let annotations = raw_annotations
-        .into_iter()
-        .map(|ann| ReaderAnnotationView::from_annotation(ann, current_profile_id))
-        .collect();
-
-    let toc: Vec<TocItemView> = doc
-        .toc_json
-        .as_deref()
-        .and_then(|raw| serde_json::from_str(raw).ok())
-        .unwrap_or_default();
-
-    let (chapters, prev_chapter, next_chapter) = load_chapter_navigation(&pack, &doc);
-
-    let taxa = pack
-        .reader
-        .list_document_taxa(doc.doc_id)
-        .unwrap_or_default();
-
-    let related =
-        search::find_related_across_packs(&state.registry, &pack_id, &doc, &taxa, RELATED_LIMIT)
+            Ok(list) => list,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to load document annotations");
+                Vec::new()
+            }
+        };
+        let body_html = apply_inline_highlights(&stripped_body_html, &raw_annotations);
+        let annotations = raw_annotations
             .into_iter()
-            .map(DocCardView::from)
+            .map(|ann| ReaderAnnotationView::from_annotation(ann, current_profile_id))
             .collect();
 
-    let meta = pack.reader.meta();
+        let toc: Vec<TocItemView> = doc
+            .toc_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
 
-    render_template(&ReadTemplate {
-        theme,
-        active_profile,
-        is_signed_in,
-        is_bookmarked,
-        reading_lists,
-        pack_id: pack.pack_id,
-        pack_title: meta.title.clone(),
-        pack_license: meta.license.clone(),
-        pack_root_hash: meta.root_hash.clone(),
-        slug: doc.slug,
-        title: doc.title,
-        author: doc.author.unwrap_or_default(),
-        doc_type: doc.doc_type.to_string(),
-        taxa,
-        toc,
-        chapters,
-        prev_chapter,
-        next_chapter,
-        body_html,
-        annotations,
-        related,
+        let (chapters, prev_chapter, next_chapter) = load_chapter_navigation(&pack, &doc);
+
+        let taxa = pack
+            .reader
+            .list_document_taxa(doc.doc_id)
+            .unwrap_or_default();
+
+        let related = search::find_related_across_packs(
+            &state_bg.registry,
+            &pack_id,
+            &doc,
+            &taxa,
+            RELATED_LIMIT,
+        )
+        .into_iter()
+        .map(DocCardView::from)
+        .collect();
+
+        let meta = pack.reader.meta();
+
+        ReadOutcome::Ready(Box::new(ReadTemplate {
+            theme,
+            active_profile,
+            keeper_available,
+            is_signed_in,
+            is_bookmarked,
+            reading_lists,
+            pack_id: pack.pack_id,
+            pack_title: meta.title.clone(),
+            pack_license: meta.license.clone(),
+            pack_root_hash: meta.root_hash.clone(),
+            slug: doc.slug,
+            title: doc.title,
+            author: doc.author.unwrap_or_default(),
+            doc_type: doc.doc_type.to_string(),
+            taxa,
+            toc,
+            chapters,
+            prev_chapter,
+            next_chapter,
+            body_html,
+            annotations,
+            related,
+        }))
     })
+    .await;
+
+    match res {
+        Ok(ReadOutcome::Ready(tmpl)) => render_template(tmpl.as_ref()),
+        Ok(ReadOutcome::RedirectVideo(target)) => Redirect::to(&target).into_response(),
+        Ok(ReadOutcome::NotFound(msg)) => not_found_response(msg),
+        Ok(ReadOutcome::InternalErr(err)) => internal_error_response(&err),
+        Err(err) => {
+            tracing::error!(error = %err, "blocking read_handler task failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
+        }
+    }
 }
 
 async fn asset_handler(
     State(state): State<Arc<AppState>>,
     Path((pack_id, raw_path)): Path<(String, String)>,
 ) -> Response {
-    let Some(pack) = state.registry.get(&pack_id) else {
-        return not_found_response("Pack not found");
-    };
+    let asset_path = raw_path.trim_start_matches('/').to_owned();
+    let registry = state.registry.clone();
+    let asset_path_bg = asset_path.clone();
 
-    let asset_path = raw_path.trim_start_matches('/');
-    match pack.reader.get_asset_by_path(asset_path) {
-        Ok((mime, bytes)) => {
-            let content_type = HeaderValue::from_str(&mime)
-                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
-            (
-                StatusCode::OK,
-                [
-                    (header::CONTENT_TYPE, content_type),
-                    (
-                        header::CACHE_CONTROL,
-                        HeaderValue::from_static("public, max-age=86400, immutable"),
-                    ),
-                ],
-                bytes,
-            )
-                .into_response()
+    let fetched = tokio::task::spawn_blocking(move || {
+        let Some(reader) = registry.get_reader(&pack_id) else {
+            return Ok::<_, PergamonError>(None);
+        };
+        reader.get_asset_by_path(&asset_path_bg).map(Some)
+    })
+    .await;
+
+    match fetched {
+        Ok(Ok(Some((mime, bytes)))) => {
+            let normalized = mime
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+
+            let mut response = (StatusCode::OK, bytes).into_response();
+            let headers = response.headers_mut();
+            headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=86400, immutable"),
+            );
+
+            if normalized == "image/svg+xml" {
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("image/svg+xml"),
+                );
+                headers.insert(
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static(SANDBOX_ASSET_CSP),
+                );
+            } else if let Some(safe_ct) = allowlisted_inline_asset_mime(&normalized) {
+                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(safe_ct));
+            } else {
+                // Unknown, HTML, XML, or script MIME types are forced to download inside a sandbox.
+                let safe_name = sanitize_asset_filename(&asset_path);
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
+                );
+                if let Ok(disp) =
+                    HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\""))
+                {
+                    headers.insert(header::CONTENT_DISPOSITION, disp);
+                }
+                headers.insert(
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static(SANDBOX_ASSET_CSP),
+                );
+            }
+
+            response
         }
-        Err(PergamonError::NotFound(_)) => not_found_response("Asset not found"),
-        Err(err) => internal_error_response(&err),
+        Ok(Ok(None)) => not_found_response("Pack not found"),
+        Ok(Err(PergamonError::NotFound(_))) => not_found_response("Asset not found"),
+        Ok(Err(err)) => internal_error_response(&err),
+        Err(err) => {
+            tracing::error!(error = %err, "blocking asset_handler task failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
+        }
     }
+}
+
+fn allowlisted_inline_asset_mime(mime: &str) -> Option<&'static str> {
+    match mime {
+        "image/png" => Some("image/png"),
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/gif" => Some("image/gif"),
+        "image/webp" => Some("image/webp"),
+        "image/avif" => Some("image/avif"),
+        "image/x-icon" | "image/vnd.microsoft.icon" => Some("image/x-icon"),
+        "font/woff2" => Some("font/woff2"),
+        "font/woff" => Some("font/woff"),
+        "font/ttf" => Some("font/ttf"),
+        "text/css" => Some("text/css; charset=utf-8"),
+        "audio/mpeg" => Some("audio/mpeg"),
+        "audio/ogg" => Some("audio/ogg"),
+        "video/mp4" => Some("video/mp4"),
+        "video/webm" => Some("video/webm"),
+        "application/pdf" => Some("application/pdf"),
+        _ => None,
+    }
+}
+
+fn sanitize_asset_filename(path: &str) -> String {
+    let base = path.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .filter(|&c| c.is_ascii() && !c.is_control() && c != '"' && c != '\\' && c != ';')
+        .take(128)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "asset.bin".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+enum ExportOutcome {
+    RedirectVideo(String),
+    NotFound(&'static str),
+    InternalErr(PergamonError),
+    Ready { safe_slug: String, html: String },
 }
 
 async fn export_handler(
@@ -756,48 +1112,74 @@ async fn export_handler(
     Path((pack_id, slug)): Path<(String, String)>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
-    let Some(pack) = state.registry.get(&pack_id) else {
-        return not_found_response("Pack not found");
-    };
+    let registry = state.registry.clone();
 
-    let doc = match pack.reader.get_document_by_slug(&slug) {
-        Ok(doc) => doc,
-        Err(PergamonError::NotFound(_)) => return not_found_response("Document not found"),
-        Err(err) => return internal_error_response(&err),
-    };
+    let res = tokio::task::spawn_blocking(move || -> ExportOutcome {
+        let Some(pack) = registry.get(&pack_id) else {
+            return ExportOutcome::NotFound("Pack not found");
+        };
 
-    if doc.doc_type == DocType::Video {
-        return Redirect::to(&format!("/video/{pack_id}/{slug}")).into_response();
-    }
+        let doc = match pack.reader.get_document_by_slug(&slug) {
+            Ok(doc) => doc,
+            Err(PergamonError::NotFound(_)) => {
+                return ExportOutcome::NotFound("Document not found");
+            }
+            Err(err) => return ExportOutcome::InternalErr(err),
+        };
 
-    let body_bytes = match pack.reader.read_document_body(&doc) {
-        Ok(bytes) => bytes,
-        Err(err) => return internal_error_response(&err),
-    };
-    let raw_body_html = String::from_utf8_lossy(&body_bytes);
-    let body_html = strip_leading_matching_h1(&raw_body_html, &doc.title);
+        if doc.doc_type == DocType::Video {
+            return ExportOutcome::RedirectVideo(format!("/video/{pack_id}/{slug}"));
+        }
 
-    let meta = pack.reader.meta();
-    let html = build_field_sheet_html(theme, meta, &doc, &body_html);
+        let body_bytes = match pack.reader.read_document_body(&doc) {
+            Ok(bytes) => bytes,
+            Err(err) => return ExportOutcome::InternalErr(err),
+        };
+        let raw_body_html = String::from_utf8_lossy(&body_bytes);
+        let stripped = strip_leading_matching_h1(&raw_body_html, &doc.title);
+        let inlined_body = inline_field_sheet_assets(
+            &stripped,
+            &pack.pack_id,
+            &pack.reader,
+            MAX_FIELD_SHEET_INLINE_BYTES,
+        );
 
-    let safe_slug = sanitize_filename_segment(&doc.slug);
-    let disposition = format!("attachment; filename=\"{safe_slug}-field-sheet.html\"");
-    let disposition_header = HeaderValue::from_str(&disposition).unwrap_or_else(|_| {
-        HeaderValue::from_static("attachment; filename=\"pergamon-field-sheet.html\"")
-    });
+        let meta = pack.reader.meta();
+        let html = build_field_sheet_html(theme, meta, &doc, &inlined_body);
+        let safe_slug = sanitize_filename_segment(&doc.slug);
 
-    (
-        StatusCode::OK,
-        [
+        ExportOutcome::Ready { safe_slug, html }
+    })
+    .await;
+
+    match res {
+        Ok(ExportOutcome::Ready { safe_slug, html }) => {
+            let disposition = format!("attachment; filename=\"{safe_slug}-field-sheet.html\"");
+            let disposition_header = HeaderValue::from_str(&disposition).unwrap_or_else(|_| {
+                HeaderValue::from_static("attachment; filename=\"pergamon-field-sheet.html\"")
+            });
+
             (
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/html; charset=utf-8"),
-            ),
-            (header::CONTENT_DISPOSITION, disposition_header),
-        ],
-        html,
-    )
-        .into_response()
+                StatusCode::OK,
+                [
+                    (
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/html; charset=utf-8"),
+                    ),
+                    (header::CONTENT_DISPOSITION, disposition_header),
+                ],
+                html,
+            )
+                .into_response()
+        }
+        Ok(ExportOutcome::RedirectVideo(target)) => Redirect::to(&target).into_response(),
+        Ok(ExportOutcome::NotFound(msg)) => not_found_response(msg),
+        Ok(ExportOutcome::InternalErr(err)) => internal_error_response(&err),
+        Err(err) => {
+            tracing::error!(error = %err, "blocking export_handler task failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
+        }
+    }
 }
 
 async fn archival_css_handler() -> Response {
@@ -863,55 +1245,171 @@ async fn theme_handler(headers: HeaderMap, Query(params): Query<ThemeQueryParams
     response
 }
 
+async fn captive_probe_204_handler(headers: HeaderMap) -> Response {
+    if is_external_captive_host(&headers) {
+        return captive_portal_redirect();
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn captive_probe_html_handler(headers: HeaderMap) -> Response {
+    if is_external_captive_host(&headers) {
+        return captive_portal_redirect();
+    }
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        )],
+        "Success",
+    )
+        .into_response()
+}
+
+fn is_external_captive_host(headers: &HeaderMap) -> bool {
+    let Some(raw_host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let host_only = if trimmed.starts_with('[') {
+        trimmed
+            .find(']')
+            .map(|end| &trimmed[..=end])
+            .unwrap_or(trimmed)
+    } else {
+        trimmed.split(':').next().unwrap_or(trimmed)
+    };
+    let host_clean = host_only.trim_end_matches('.');
+    !matches!(
+        host_clean.to_ascii_lowercase().as_str(),
+        "pergamon.local" | "127.0.0.1" | "localhost" | "10.42.0.1" | "[::1]"
+    )
+}
+
+fn captive_portal_redirect() -> Response {
+    let mut resp = (StatusCode::FOUND, "Redirecting to Pergamon").into_response();
+    resp.headers_mut()
+        .insert(header::LOCATION, HeaderValue::from_static("/"));
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
 async fn admin_handler(
     State(state): State<Arc<AppState>>,
+    security: Option<Extension<Arc<SecurityState>>>,
     headers: HeaderMap,
     Query(query): Query<AdminQueryParams>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
-    let active_profile = profiles_routes::active_profile_name(&state, &headers);
     let keeper_available = state.keeper.is_available().await;
-    let mounted = state.registry.list_packs();
+    let admin_auth_enabled = security
+        .as_ref()
+        .is_some_and(|Extension(sec)| sec.has_admin_token());
+    let is_authenticated = security
+        .as_ref()
+        .is_none_or(|Extension(sec)| sec.is_admin_authenticated(&headers));
+
+    let state_bg = Arc::clone(&state);
+    let headers_bg = headers.clone();
+    let active_profile = tokio::task::spawn_blocking(move || {
+        profiles_routes::active_profile_name(&state_bg, &headers_bg)
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if admin_auth_enabled && !is_authenticated {
+        let admin_error = match query.error.as_deref() {
+            Some("invalid_token") => {
+                Some("Invalid administrator token. Please try again.".to_owned())
+            }
+            _ => None,
+        };
+        return render_template(&AdminTemplate {
+            theme,
+            active_profile,
+            keeper_available,
+            admin_locked: true,
+            admin_auth_enabled: true,
+            admin_error,
+            pack_count: 0,
+            open_handles: 0,
+            max_open_packs: 0,
+            total_documents: 0,
+            profile: String::new(),
+            rss_mb: String::new(),
+            disk_space: String::new(),
+            packs_dir: String::new(),
+            packs: Vec::new(),
+            models_dir: String::new(),
+            models: Vec::new(),
+            model_msg: None,
+            sync_msg: None,
+        });
+    }
+
+    let catalog = state.registry.list_catalog();
     let total_documents = state.registry.total_documents();
+    let open_handles = state.registry.open_handle_count();
+    let max_open_packs = state.registry.max_open_packs();
     let sync_msg = sanitize_admin_msg(query.sync_msg);
     let model_msg = sanitize_admin_msg(query.model_msg);
     let verified_file = sanitize_admin_msg(query.verified_file);
     let verified_state = sanitize_admin_msg(query.verified_state);
 
-    let packs = mounted
+    let packs = catalog
         .iter()
-        .map(|p| {
-            let meta = p.reader.meta();
-            AdminPackView {
-                pack_id: p.pack_id.clone(),
-                title: meta.title.clone(),
-                document_count: meta.document_count,
-                size_human: format_bytes_human(p.file_size_bytes),
-                media_tier: meta.media_tier.to_string(),
-                license: meta.license.clone(),
-                root_hash_short: shorten_hash(&meta.root_hash),
-            }
+        .map(|entry| AdminPackView {
+            pack_id: entry.pack_id.clone(),
+            title: entry.meta.title.clone(),
+            document_count: entry.meta.document_count,
+            size_human: format_bytes_human(entry.file_size_bytes),
+            media_tier: entry.meta.media_tier.to_string(),
+            license: entry.meta.license.clone(),
+            root_hash_short: shorten_hash(&entry.meta.root_hash),
         })
         .collect();
 
     let models_dir_path = state.config.storage.models_dir.clone();
     let models_dir = models_dir_path.display().to_string();
-    let detected_models = tokio::task::spawn_blocking(move || scan_models_dir(&models_dir_path))
-        .await
-        .ok()
-        .and_then(|res| match res {
-            Ok(list) => Some(list),
+    let packs_dir_path = state.registry.packs_dir().to_path_buf();
+    let packs_dir = packs_dir_path.display().to_string();
+
+    let (detected_models, disk_space) = tokio::task::spawn_blocking(move || {
+        let models = match scan_models_dir(&models_dir_path) {
+            Ok(list) => list,
             Err(err) => {
                 tracing::warn!(error = %err, "failed to scan offline models directory");
-                None
+                Vec::new()
             }
-        })
-        .unwrap_or_default();
+        };
+        let models_with_cache: Vec<(DetectedModel, Option<&'static str>)> = models
+            .into_iter()
+            .map(|m| {
+                let cached = lookup_cached_gguf_verify(&models_dir_path, &m);
+                (m, cached)
+            })
+            .collect();
+        let disk = read_disk_space_summary(&packs_dir_path);
+        (models_with_cache, disk)
+    })
+    .await
+    .unwrap_or_else(|_| (Vec::new(), "n/a".to_owned()));
 
     let models = detected_models
         .into_iter()
-        .map(|m| {
-            AdminModelView::from_detected(m, verified_file.as_deref(), verified_state.as_deref())
+        .map(|(m, cached)| {
+            AdminModelView::from_detected(
+                m,
+                verified_file.as_deref(),
+                verified_state.as_deref(),
+                cached,
+            )
         })
         .collect();
 
@@ -919,11 +1417,17 @@ async fn admin_handler(
         theme,
         active_profile,
         keeper_available,
-        pack_count: mounted.len(),
+        admin_locked: false,
+        admin_auth_enabled,
+        admin_error: None,
+        pack_count: catalog.len(),
+        open_handles,
+        max_open_packs,
         total_documents,
         profile: state.config.profile.to_string(),
         rss_mb: read_process_rss_mb(),
-        packs_dir: state.registry.packs_dir().display().to_string(),
+        disk_space,
+        packs_dir,
         packs,
         models_dir,
         models,
@@ -932,10 +1436,46 @@ async fn admin_handler(
     })
 }
 
+async fn admin_login_handler(
+    security: Option<Extension<Arc<SecurityState>>>,
+    Form(form): Form<AdminLoginForm>,
+) -> Response {
+    let Some(Extension(sec)) = security else {
+        return Redirect::to("/admin").into_response();
+    };
+    if !sec.has_admin_token() {
+        return Redirect::to("/admin").into_response();
+    }
+    if sec.verify_admin_token_value(&form.admin_token) {
+        let mut resp = Redirect::to("/admin").into_response();
+        if let Some(cookie) = sec.build_admin_set_cookie() {
+            resp.headers_mut().append(header::SET_COOKIE, cookie);
+        }
+        resp
+    } else {
+        Redirect::to("/admin?error=invalid_token").into_response()
+    }
+}
+
+async fn admin_logout_handler() -> Response {
+    let mut resp = Redirect::to("/admin").into_response();
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        SecurityState::build_admin_clear_cookie(),
+    );
+    resp
+}
+
 async fn admin_models_verify_handler(
     State(state): State<Arc<AppState>>,
+    gate: Option<Extension<HeavyIoGate>>,
     Form(form): Form<VerifyModelForm>,
 ) -> Response {
+    let _permit = match gate {
+        Some(Extension(g)) => g.acquire().await,
+        None => None,
+    };
+
     let filename = form.filename.trim().to_owned();
     let models_dir = state.config.storage.models_dir.clone();
 
@@ -956,35 +1496,38 @@ async fn admin_models_verify_handler(
             );
         };
 
-        match verify_model_blake3(&model) {
-            Ok((digest, Some(true))) => (
-                "ok".to_owned(),
-                format!(
-                    "Verified {}: BLAKE3 matches manifest ({}).",
-                    model.filename,
-                    shorten_hash(&digest)
-                ),
-            ),
-            Ok((digest, Some(false))) => (
-                "mismatch".to_owned(),
-                format!(
-                    "FAILED verification for {}: BLAKE3 mismatch (computed {}).",
-                    model.filename,
-                    shorten_hash(&digest)
-                ),
-            ),
-            Ok((digest, None)) => (
-                "computed".to_owned(),
-                format!(
-                    "Computed BLAKE3 for {}: {} (no expected_blake3 in sidecar .toml manifest).",
-                    model.filename, digest
-                ),
-            ),
-            Err(err) => (
-                String::new(),
-                format!("Failed to verify {}: {err}", model.filename),
-            ),
+        let cache_key = gguf_cache_key(&models_dir, &model);
+        if let Some(key) = cache_key.as_ref()
+            && let Some(cached_digest) = gguf_verify_cache()
+                .lock()
+                .ok()
+                .and_then(|map| map.get(key).cloned())
+        {
+            let (state, msg) = classify_model_digest(&model, &cached_digest);
+            return (state.to_owned(), msg);
         }
+
+        let digest = match verify_model_blake3(&model) {
+            Ok((digest, _)) => digest,
+            Err(err) => {
+                return (
+                    String::new(),
+                    format!("Failed to verify {}: {err}", model.filename),
+                );
+            }
+        };
+
+        if let Some(key) = cache_key
+            && let Ok(mut map) = gguf_verify_cache().lock()
+        {
+            if map.len() >= MAX_GGUF_VERIFY_CACHE_ENTRIES && !map.contains_key(&key) {
+                map.clear();
+            }
+            map.insert(key, digest.clone());
+        }
+
+        let (state, msg) = classify_model_digest(&model, &digest);
+        (state.to_owned(), msg)
     })
     .await;
 
@@ -1009,6 +1552,60 @@ async fn admin_models_verify_handler(
     Redirect::to(&target).into_response()
 }
 
+fn classify_model_digest(model: &DetectedModel, digest: &str) -> (&'static str, String) {
+    match model
+        .expected_blake3
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(expected) if digest.eq_ignore_ascii_case(expected) => (
+            "ok",
+            format!(
+                "Verified {}: BLAKE3 matches manifest ({}).",
+                model.filename,
+                shorten_hash(digest)
+            ),
+        ),
+        Some(_) => (
+            "mismatch",
+            format!(
+                "FAILED verification for {}: BLAKE3 mismatch (computed {}).",
+                model.filename,
+                shorten_hash(digest)
+            ),
+        ),
+        None => (
+            "computed",
+            format!(
+                "Computed BLAKE3 for {}: {} (no expected_blake3 in sidecar .toml manifest).",
+                model.filename, digest
+            ),
+        ),
+    }
+}
+
+fn gguf_cache_key(models_dir: &FsPath, model: &DetectedModel) -> Option<GgufVerifyCacheKey> {
+    let meta = std::fs::metadata(&model.path).ok()?;
+    let modified = meta.modified().ok();
+    Some((
+        models_dir.to_path_buf(),
+        model.filename.clone(),
+        model.size_bytes,
+        modified,
+    ))
+}
+
+fn lookup_cached_gguf_verify(models_dir: &FsPath, model: &DetectedModel) -> Option<&'static str> {
+    let key = gguf_cache_key(models_dir, model)?;
+    let digest = gguf_verify_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&key).cloned())?;
+    let (state, _) = classify_model_digest(model, &digest);
+    Some(state)
+}
+
 fn sanitize_admin_msg(raw: Option<String>) -> Option<String> {
     raw.and_then(|value| {
         let cleaned: String = value
@@ -1026,15 +1623,25 @@ fn sanitize_admin_msg(raw: Option<String>) -> Option<String> {
     })
 }
 
-async fn admin_rescan_handler(State(state): State<Arc<AppState>>) -> Response {
-    if let Err(err) = state.registry.rescan() {
-        tracing::error!(error = %err, "manual pack rescan failed");
+async fn admin_rescan_handler(
+    State(state): State<Arc<AppState>>,
+    gate: Option<Extension<HeavyIoGate>>,
+) -> Response {
+    let _permit = match gate {
+        Some(Extension(g)) => g.acquire().await,
+        None => None,
+    };
+    let registry = state.registry.clone();
+    match tokio::task::spawn_blocking(move || registry.rescan()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => tracing::error!(error = %err, "manual pack rescan failed"),
+        Err(err) => tracing::error!(error = %err, "blocking pack rescan task panicked"),
     }
     Redirect::to("/admin").into_response()
 }
 
 async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let packs = state.registry.list_packs().len();
+    let packs = state.registry.pack_count();
     let documents = state.registry.total_documents();
     Json(json!({
         "status": "ok",
@@ -1134,7 +1741,8 @@ fn load_chapter_navigation(
             .and_then(|i| siblings.get(i))
             .map(ChapterLinkView::from_record);
         let next = pos
-            .and_then(|i| siblings.get(i + 1))
+            .and_then(|i| i.checked_add(1))
+            .and_then(|i| siblings.get(i))
             .map(ChapterLinkView::from_record);
         let chapters = siblings.iter().map(ChapterLinkView::from_record).collect();
         (chapters, prev, next)
@@ -1147,6 +1755,390 @@ fn load_chapter_navigation(
         let chapters = children.iter().map(ChapterLinkView::from_record).collect();
         (chapters, None, next)
     }
+}
+
+/// Rewrites `/asset/{pack_id}/{asset_path}` and relative pack asset URLs inside `<img src>`
+/// and `<image href|xlink:href>` tags into `data:<mime>;base64,...` URIs for 100% offline
+/// standalone field sheets, bounded by `max_total_bytes` (8 MiB of encoded `data:` URI bytes).
+fn inline_field_sheet_assets(
+    body_html: &str,
+    pack_id: &str,
+    reader: &PackReader,
+    max_total_bytes: usize,
+) -> String {
+    let mut inlined_bytes = 0usize;
+    let mut out = String::with_capacity(body_html.len() + 256);
+    let mut cursor = 0usize;
+    let bytes = body_html.as_bytes();
+    let len = body_html.len();
+
+    while cursor < len {
+        let Some(rel_lt) = body_html[cursor..].find('<') else {
+            out.push_str(&body_html[cursor..]);
+            break;
+        };
+        let tag_start = cursor + rel_lt;
+        out.push_str(&body_html[cursor..tag_start]);
+
+        // Skip HTML comments verbatim.
+        if body_html[tag_start..].starts_with("<!--") {
+            if let Some(rel_end) = body_html[tag_start + 4..].find("-->") {
+                let end = tag_start + 4 + rel_end + 3;
+                out.push_str(&body_html[tag_start..end]);
+                cursor = end;
+                continue;
+            }
+            out.push_str(&body_html[tag_start..]);
+            break;
+        }
+
+        // Only treat `<` as a tag opener when followed by an ASCII letter, `/`, `!`, or `?`.
+        let valid_tag_start = bytes
+            .get(tag_start + 1)
+            .is_some_and(|b| b.is_ascii_alphabetic() || matches!(*b, b'/' | b'!' | b'?'));
+        if !valid_tag_start {
+            out.push('<');
+            cursor = tag_start + 1;
+            continue;
+        }
+
+        let Some(tag_end) = find_html_tag_end(body_html, tag_start) else {
+            out.push_str(&body_html[tag_start..]);
+            break;
+        };
+
+        let tag = &body_html[tag_start..=tag_end];
+        if is_tag_named(tag, "script") {
+            let end = skip_raw_text_block(body_html, tag_end + 1, "</script");
+            out.push_str(&body_html[tag_start..end]);
+            cursor = end;
+            continue;
+        }
+        if is_tag_named(tag, "style") {
+            let end = skip_raw_text_block(body_html, tag_end + 1, "</style");
+            out.push_str(&body_html[tag_start..end]);
+            cursor = end;
+            continue;
+        }
+
+        if is_tag_named(tag, "img") {
+            let rewritten = rewrite_tag_asset_attr(
+                tag,
+                true,
+                pack_id,
+                reader,
+                &mut inlined_bytes,
+                max_total_bytes,
+            );
+            out.push_str(&rewritten);
+        } else if is_tag_named(tag, "image") {
+            let rewritten = rewrite_tag_asset_attr(
+                tag,
+                false,
+                pack_id,
+                reader,
+                &mut inlined_bytes,
+                max_total_bytes,
+            );
+            out.push_str(&rewritten);
+        } else {
+            out.push_str(tag);
+        }
+        cursor = tag_end + 1;
+    }
+
+    out
+}
+
+fn skip_raw_text_block(html: &str, after_open: usize, close_prefix: &str) -> usize {
+    let bytes = html.as_bytes();
+    let needle = close_prefix.as_bytes();
+    let mut i = after_open;
+    while i + needle.len() <= bytes.len() {
+        if bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+            let next = bytes.get(i + needle.len()).copied();
+            if next.is_some_and(|b| b == b'>' || b.is_ascii_whitespace() || b == b'/')
+                && let Some(rel_gt) = html[i + needle.len()..].find('>')
+            {
+                return i + needle.len() + rel_gt + 1;
+            }
+        }
+        i += 1;
+    }
+    html.len()
+}
+
+fn is_tag_named(tag: &str, expected: &str) -> bool {
+    let bytes = tag.as_bytes();
+    let end = 1 + expected.len();
+    tag.get(1..end)
+        .is_some_and(|s| s.eq_ignore_ascii_case(expected))
+        && bytes
+            .get(end)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+}
+
+fn find_html_tag_end(html: &str, start: usize) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let mut i = start + 1;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rewrite_tag_asset_attr(
+    tag: &str,
+    is_img_tag: bool,
+    pack_id: &str,
+    reader: &PackReader,
+    inlined_bytes: &mut usize,
+    max_total_bytes: usize,
+) -> String {
+    let bytes = tag.as_bytes();
+    let len = bytes.len();
+    let mut i = 1usize;
+    while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/' {
+        i += 1;
+    }
+
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    while i < len {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= len || bytes[i] == b'>' {
+            break;
+        }
+        let name_start = i;
+        while i < len
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let attr_name = &tag[name_start..i];
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < len && bytes[i] == b'=' {
+            i += 1;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let (val_start, val_end) = if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let s = i;
+                while i < len && bytes[i] != q {
+                    i += 1;
+                }
+                let e = i;
+                if i < len {
+                    i += 1;
+                }
+                (s, e)
+            } else {
+                let s = i;
+                while i < len
+                    && !bytes[i].is_ascii_whitespace()
+                    && bytes[i] != b'>'
+                    && !(bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'>'))
+                {
+                    i += 1;
+                }
+                (s, i)
+            };
+
+            let target_attr = if is_img_tag {
+                attr_name.eq_ignore_ascii_case("src")
+            } else {
+                attr_name.eq_ignore_ascii_case("href")
+                    || attr_name.eq_ignore_ascii_case("xlink:href")
+            };
+
+            if target_attr {
+                let raw_url = tag[val_start..val_end].trim();
+                if let Some(asset_path) = resolve_pack_asset_path(raw_url, pack_id)
+                    && let Ok((mime, asset_bytes)) = reader.get_asset_by_path(&asset_path)
+                    && let Some(safe_img_mime) =
+                        inlineable_field_sheet_image_mime(&mime, is_img_tag)
+                    && (safe_img_mime != "image/svg+xml" || is_safe_field_sheet_svg(&asset_bytes))
+                {
+                    let data_uri_len = "data:".len()
+                        + safe_img_mime.len()
+                        + ";base64,".len()
+                        + asset_bytes.len().div_ceil(3).saturating_mul(4);
+                    if inlined_bytes.saturating_add(data_uri_len) <= max_total_bytes {
+                        *inlined_bytes = inlined_bytes.saturating_add(data_uri_len);
+                        let b64 = encode_base64(&asset_bytes);
+                        let data_uri = format!("data:{safe_img_mime};base64,{b64}");
+                        replacements.push((val_start, val_end, data_uri));
+                    }
+                }
+            }
+        }
+    }
+
+    if replacements.is_empty() {
+        return tag.to_owned();
+    }
+
+    let mut out = String::with_capacity(tag.len() + 256);
+    let mut last = 0usize;
+    for (s, e, rep) in replacements {
+        out.push_str(&tag[last..s]);
+        out.push_str(&rep);
+        last = e;
+    }
+    out.push_str(&tag[last..]);
+    out
+}
+
+fn resolve_pack_asset_path(raw_url: &str, pack_id: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clean = trimmed.split(['?', '#']).next().unwrap_or("").trim();
+    if clean.is_empty() || clean.contains('\\') {
+        return None;
+    }
+
+    let prefix = format!("/asset/{pack_id}/");
+    let candidate = if let Some(rest) = clean.strip_prefix(&prefix) {
+        rest
+    } else {
+        // Skip external schemes, data URIs, anchors, or other root-relative app paths.
+        if clean.starts_with('/') || clean.starts_with('#') || clean.contains(':') {
+            return None;
+        }
+        clean.strip_prefix("./").unwrap_or(clean)
+    };
+
+    if candidate.is_empty()
+        || candidate
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+
+    Some(candidate.to_owned())
+}
+
+fn inlineable_field_sheet_image_mime(mime: &str, allow_svg: bool) -> Option<&'static str> {
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "image/png" => Some("image/png"),
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/gif" => Some("image/gif"),
+        "image/webp" => Some("image/webp"),
+        "image/svg+xml" if allow_svg => Some("image/svg+xml"),
+        _ => None,
+    }
+}
+
+/// Rejects SVG payloads containing active scripting, embedded HTML/objects, event handlers,
+/// or executable URI schemes before base64 inlining into a standalone field sheet.
+fn is_safe_field_sheet_svg(bytes: &[u8]) -> bool {
+    let Ok(raw) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+
+    for forbidden in [
+        "<script",
+        "<foreignobject",
+        "<iframe",
+        "<object",
+        "<embed",
+        "javascript:",
+        "vbscript:",
+        "data:text/html",
+    ] {
+        if lower.contains(forbidden) {
+            return false;
+        }
+    }
+
+    // Check ASCII-whitespace/control-stripped text for obfuscated URI schemes
+    // (e.g. `java\tscript:` or `java&#x0a;script:`).
+    let compact: String = lower
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
+        .collect();
+    if compact.contains("javascript:")
+        || compact.contains("vbscript:")
+        || compact.contains("data:text/html")
+    {
+        return false;
+    }
+
+    // Reject inline `on*=` event handler attributes inside tags (e.g. `onload=`, `onclick =`).
+    let b = lower.as_bytes();
+    let mut i = 0usize;
+    while i + 4 <= b.len() {
+        if (b[i].is_ascii_whitespace() || b[i] == b'/')
+            && b.get(i + 1) == Some(&b'o')
+            && b.get(i + 2) == Some(&b'n')
+            && b.get(i + 3).is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            let mut j = i + 3;
+            while j < b.len() && b[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if b.get(j) == Some(&b'=') {
+                return false;
+            }
+        }
+        i += 1;
+    }
+
+    true
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map(u32::from).unwrap_or(0);
+        let b2 = chunk.get(2).copied().map(u32::from).unwrap_or(0);
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 fn build_field_sheet_html(
@@ -1162,24 +2154,25 @@ fn build_field_sheet_html(
     let license = escape_html(&meta.license);
     let root_hash = escape_html(&meta.root_hash);
     let doc_type = escape_html(&doc.doc_type.to_string());
+    let theme_cls = theme.css_class();
 
     let mut out = String::with_capacity(ARCHIVAL_CSS.len() + body_html.len() + 1024);
     let _ = write!(
         out,
         "<!DOCTYPE html>\n\
-         <html lang=\"en\">\n\
+         <html lang=\"en\" class=\"{theme_cls}\">\n\
          <head>\n\
          <meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline';\">\n\
          <title>{title} · Pergamon Field Sheet</title>\n\
          <style>{ARCHIVAL_CSS}</style>\n\
          </head>\n\
-         <body class=\"{}\">\n\
+         <body class=\"{theme_cls}\">\n\
          <main class=\"site-main\">\n\
          <header>\n\
          <h1 class=\"reader-title\">{title}</h1>\n\
          <p class=\"reader-byline\">",
-        theme.css_class(),
     );
     if !author.is_empty() {
         let _ = write!(out, "{author} &middot; ");
@@ -1371,12 +2364,11 @@ fn read_process_rss_mb() -> String {
     {
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
             for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("VmRSS:") {
-                    if let Some(kb_str) = rest.split_whitespace().next() {
-                        if let Ok(kb) = kb_str.parse::<u64>() {
-                            return format!("{:.1}", kb as f64 / 1024.0);
-                        }
-                    }
+                if let Some(rest) = line.strip_prefix("VmRSS:")
+                    && let Some(kb_str) = rest.split_whitespace().next()
+                    && let Ok(kb) = kb_str.parse::<u64>()
+                {
+                    return format!("{:.1}", kb as f64 / 1024.0);
                 }
             }
         }
@@ -1384,9 +2376,63 @@ fn read_process_rss_mb() -> String {
     "n/a".to_owned()
 }
 
+/// Parses POSIX `df -Pk <dir>` output (zero `unsafe`) to report free/total disk space.
+fn read_disk_space_summary(dir: &FsPath) -> String {
+    let target = dir
+        .ancestors()
+        .find(|p| p.exists())
+        .unwrap_or_else(|| FsPath::new("."));
+    let Ok(output) = Command::new("df").arg("-Pk").arg("--").arg(target).output() else {
+        return "n/a".to_owned();
+    };
+    if !output.status.success() {
+        return "n/a".to_owned();
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_df_pk_output(&stdout).unwrap_or_else(|| "n/a".to_owned())
+}
+
+fn parse_df_pk_output(stdout: &str) -> Option<String> {
+    let tokens: Vec<&str> = stdout
+        .lines()
+        .skip(1)
+        .filter(|l| !l.trim().is_empty())
+        .flat_map(|l| l.split_whitespace())
+        .collect();
+    // POSIX `df -Pk` columns: Filesystem 1024-blocks Used Available Capacity Mounted_on
+    // Locate Capacity (`<digits>%` or `-`) preceded by 3 integer block counts so wrapped
+    // two-line output and spaces in filesystem source or mount point parse reliably.
+    for idx in 3..tokens.len() {
+        let cap = tokens[idx];
+        let is_capacity = cap == "-"
+            || cap
+                .strip_suffix('%')
+                .is_some_and(|num| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()));
+        if !is_capacity {
+            continue;
+        }
+        let (Ok(total_kb), Ok(_used_kb), Ok(avail_kb)) = (
+            tokens[idx - 3].parse::<u64>(),
+            tokens[idx - 2].parse::<u64>(),
+            tokens[idx - 1].parse::<u64>(),
+        ) else {
+            continue;
+        };
+        let total_bytes = total_kb.saturating_mul(1024);
+        let avail_bytes = avail_kb.saturating_mul(1024);
+        return Some(format!(
+            "{} free / {}",
+            format_bytes_human(avail_bytes),
+            format_bytes_human(total_bytes)
+        ));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::security::{DEFAULT_HTML_CSP, fetch_test_csrf};
     use pergamon_core::pack::types::{
         BlobEncoding, ContentFormat, DocType, DocumentInput, MediaTier, PackMetaInput,
     };
@@ -1430,6 +2476,14 @@ mod tests {
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case(name))
                 .map(|(_, v)| v.as_str())
+        }
+
+        fn headers_all(&self, name: &str) -> Vec<&str> {
+            self.headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+                .collect()
         }
 
         fn body_str(&self) -> &str {
@@ -1483,7 +2537,6 @@ mod tests {
     }
 
     fn build_two_test_packs(dir: &Path) {
-        // Pack A: Medicine manual + SVG asset
         let meta_a = PackMetaInput {
             pack_id: "med-pack".to_owned(),
             title: "Field Medicine Pack".to_owned(),
@@ -1502,7 +2555,7 @@ mod tests {
         };
         let mut writer_a = PackWriter::create(&dir.join("01-med.perg"), meta_a, cfg.clone())
             .expect("create pack A");
-        let body_a = "<h2 id=\"irrigation\">Wound Irrigation</h2><p>Use clean boiled water for wound irrigation.</p>";
+        let body_a = "<h2 id=\"irrigation\">Wound Irrigation</h2><p>Use clean boiled water for wound irrigation.</p><img src=\"/asset/med-pack/diagrams/splint.svg\" alt=\"Splint\">";
         let toc_a = serde_json::to_string(&vec![TocItemView {
             level: 2,
             id: "irrigation".to_owned(),
@@ -1537,9 +2590,18 @@ mod tests {
         writer_a
             .map_asset_path("diagrams/splint.svg", blob_id)
             .expect("map svg asset");
+        let html_blob = writer_a
+            .add_blob(
+                "text/html",
+                BlobEncoding::Zstd,
+                b"<html><script>alert(1)</script></html>",
+            )
+            .expect("add html blob");
+        writer_a
+            .map_asset_path("raw/untrusted.html", html_blob)
+            .expect("map html asset");
         writer_a.finish().expect("finish pack A");
 
-        // Pack B: Agriculture/Water article sharing keyword "water"
         let meta_b = PackMetaInput {
             pack_id: "agri-pack".to_owned(),
             title: "Water & Crops Pack".to_owned(),
@@ -1574,7 +2636,10 @@ mod tests {
         writer_b.finish().expect("finish pack B");
     }
 
-    async fn spawn_test_server(dir: &Path) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    async fn spawn_test_server_with_admin(
+        dir: &Path,
+        admin_token: Option<&str>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
         let mut cfg = Config::default();
         cfg.storage.packs_dir = dir.to_path_buf();
         cfg.storage.data_dir = dir.join("data");
@@ -1582,6 +2647,7 @@ mod tests {
         cfg.storage.sqlite_cache_kb = Some(512);
         cfg.storage.block_lru_mb = Some(1);
         cfg.storage.max_open_packs = Some(10);
+        cfg.server.admin_token = admin_token.map(str::to_owned);
 
         let registry = PackRegistry::new(&cfg).expect("create registry");
         let library = Arc::new(
@@ -1606,8 +2672,12 @@ mod tests {
         (addr, handle)
     }
 
+    async fn spawn_test_server(dir: &Path) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        spawn_test_server_with_admin(dir, None).await
+    }
+
     #[tokio::test]
-    async fn end_to_end_router_serves_all_routes() {
+    async fn end_to_end_router_serves_all_routes_with_security_headers_and_base64_export() {
         let guard = TempDirGuard::new("e2e");
         build_two_test_packs(&guard.path);
         let (addr, server_task) = spawn_test_server(&guard.path).await;
@@ -1615,9 +2685,16 @@ mod tests {
         // 1. GET /
         let home = send_http(addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
         assert_eq!(home.status, 200);
+        assert_eq!(home.header("x-content-type-options"), Some("nosniff"));
+        assert_eq!(home.header("referrer-policy"), Some("no-referrer"));
+        assert_eq!(
+            home.header("content-security-policy"),
+            Some(DEFAULT_HTML_CSP)
+        );
         let home_html = home.body_str();
         assert!(home_html.contains("Emergency:"));
         assert!(home_html.contains("Water Purification"));
+        assert!(home_html.contains("<meta name=\"csrf-token\" content=\""));
         for pillar in CIVILIZATION_PILLARS {
             assert!(
                 home_html.contains(&format!("/topic/{}", pillar.slug)),
@@ -1642,6 +2719,8 @@ mod tests {
         let search_html = search.body_str();
         assert!(search_html.contains("/read/med-pack/wound-irrigation"));
         assert!(search_html.contains("/read/agri-pack/sand-filtration"));
+        assert!(search_html.contains("id=\"facet-taxon\""));
+        assert!(search_html.contains("id=\"facet-lang\""));
 
         // 3. GET /topic/medicine
         let topic = send_http(
@@ -1666,7 +2745,7 @@ mod tests {
         assert!(read_html.contains("Related Across Library"));
         assert!(read_html.contains("/read/agri-pack/sand-filtration"));
 
-        // 5. GET /asset/<pack_a>/<svg_path>
+        // 5. GET /asset/<pack_a>/<svg_path> -> nosniff + sandbox CSP!
         let asset = send_http(
             addr,
             "GET /asset/med-pack/diagrams/splint.svg HTTP/1.1\r\nHost: localhost\r\n\r\n",
@@ -1674,9 +2753,35 @@ mod tests {
         .await;
         assert_eq!(asset.status, 200);
         assert_eq!(asset.header("content-type"), Some("image/svg+xml"));
+        assert_eq!(asset.header("x-content-type-options"), Some("nosniff"));
+        assert_eq!(
+            asset.header("content-security-policy"),
+            Some(SANDBOX_ASSET_CSP)
+        );
         assert!(asset.body_str().contains("<svg"));
 
-        // 6. GET /export/<pack_a>/<slug>
+        // 5b. Untrusted text/html asset forced to attachment + sandbox CSP!
+        let bad_asset = send_http(
+            addr,
+            "GET /asset/med-pack/raw/untrusted.html HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(bad_asset.status, 200);
+        assert_eq!(
+            bad_asset.header("content-type"),
+            Some("application/octet-stream")
+        );
+        assert!(
+            bad_asset
+                .header("content-disposition")
+                .is_some_and(|v| v.starts_with("attachment;"))
+        );
+        assert_eq!(
+            bad_asset.header("content-security-policy"),
+            Some(SANDBOX_ASSET_CSP)
+        );
+
+        // 6. GET /export/<pack_a>/<slug> -> base64-inlined diagram for 100% offline use!
         let export = send_http(
             addr,
             "GET /export/med-pack/wound-irrigation HTTP/1.1\r\nHost: localhost\r\n\r\n",
@@ -1692,6 +2797,13 @@ mod tests {
         assert!(export_html.contains("<style>"));
         assert!(export_html.contains("body.theme-light"));
         assert!(export_html.contains("CC-BY-SA-4.0"));
+        assert!(
+            export_html.contains("data:image/svg+xml;base64,"),
+            "field sheet must inline SVG asset as base64 data URI"
+        );
+        assert!(!export_html.contains("/asset/med-pack/diagrams/splint.svg"));
+        // Export attachment must not get ephemeral CSRF meta tag injected.
+        assert!(!export_html.contains("name=\"csrf-token\""));
 
         // 7. GET /theme?mode=eink (plus open-redirect protection check)
         let theme = send_http(
@@ -1717,7 +2829,7 @@ mod tests {
         assert_eq!(health_json["packs"], 2);
         assert_eq!(health_json["documents"], 2);
 
-        // 9. Static brand assets: logo SVG & self-hosted Manrope font
+        // 9. Static brand assets
         let logo = send_http(
             addr,
             "GET /static/logo.svg HTTP/1.1\r\nHost: localhost\r\n\r\n",
@@ -1738,6 +2850,30 @@ mod tests {
         assert_eq!(font.status, 200);
         assert_eq!(font.header("content-type"), Some("font/woff2"));
         assert!(font.body.starts_with(b"wOF2"));
+
+        // 10. Captive portal probe redirects external hosts to `/` and answers locally with 204/200.
+        let ext_probe = send_http(
+            addr,
+            "GET /generate_204 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\n\r\n",
+        )
+        .await;
+        assert_eq!(ext_probe.status, 302);
+        assert_eq!(ext_probe.header("location"), Some("/"));
+
+        let apple_probe = send_http(
+            addr,
+            "GET /hotspot-detect.html HTTP/1.1\r\nHost: captive.apple.com\r\n\r\n",
+        )
+        .await;
+        assert_eq!(apple_probe.status, 302);
+        assert_eq!(apple_probe.header("location"), Some("/"));
+
+        let local_probe = send_http(
+            addr,
+            "GET /generate_204 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(local_probe.status, 204);
 
         server_task.abort();
     }
@@ -1760,6 +2896,195 @@ mod tests {
         assert_eq!(strip_leading_matching_h1(no_h1, "Section"), no_h1);
     }
 
+    #[test]
+    fn base64_and_df_pk_parser_unit_checks() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"Pergamon"), "UGVyZ2Ftb24=");
+
+        let sample = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 10485760 2097152 8388608 20% /mnt/pergamon\n";
+        assert_eq!(
+            parse_df_pk_output(sample),
+            Some("8.0 GB free / 10.0 GB".to_owned())
+        );
+
+        // Wrapped two-line POSIX df -Pk output
+        let wrapped = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/mapper/very-long-volume-group-name\n    10485760 2097152 8388608 20% /mnt/pergamon\n";
+        assert_eq!(
+            parse_df_pk_output(wrapped),
+            Some("8.0 GB free / 10.0 GB".to_owned())
+        );
+
+        // Spaces in both filesystem source and mount point
+        let spaced = "Filesystem 1024-blocks Used Available Capacity Mounted on\n//fileserver/My Ark Share 10485760 2097152 8388608 20% /mnt/Pergamon Ark Drive\n";
+        assert_eq!(
+            parse_df_pk_output(spaced),
+            Some("8.0 GB free / 10.0 GB".to_owned())
+        );
+
+        // Trailing dot on local captive-portal Host header
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static("pergamon.local."));
+        assert!(!is_external_captive_host(&h));
+        h.insert(
+            header::HOST,
+            HeaderValue::from_static("pergamon.local.:8080"),
+        );
+        assert!(!is_external_captive_host(&h));
+    }
+
+    #[test]
+    fn field_sheet_export_security_csp_budget_paths_and_svg_filtering() {
+        // 1. Path traversal / backslash rejection
+        assert_eq!(
+            resolve_pack_asset_path("/asset/med-pack/diagrams/splint.svg", "med-pack").as_deref(),
+            Some("diagrams/splint.svg")
+        );
+        assert_eq!(
+            resolve_pack_asset_path("diagrams/splint.svg", "med-pack").as_deref(),
+            Some("diagrams/splint.svg")
+        );
+        assert_eq!(resolve_pack_asset_path("a/../b.png", "med-pack"), None);
+        assert_eq!(resolve_pack_asset_path("./../foo.png", "med-pack"), None);
+        assert_eq!(
+            resolve_pack_asset_path("/asset/med-pack/../foo.png", "med-pack"),
+            None
+        );
+        assert_eq!(
+            resolve_pack_asset_path("diagrams\\splint.svg", "med-pack"),
+            None
+        );
+        assert_eq!(
+            resolve_pack_asset_path("/asset/med-pack//double.png", "med-pack"),
+            None
+        );
+
+        // 2. Active SVG detection
+        assert!(is_safe_field_sheet_svg(
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.1\"><circle cx=\"5\" cy=\"5\" r=\"4\"/></svg>"
+        ));
+        assert!(!is_safe_field_sheet_svg(
+            b"<svg><script>alert(1)</script></svg>"
+        ));
+        assert!(!is_safe_field_sheet_svg(
+            b"<svg onload=\"alert(1)\"><rect width=\"10\" height=\"10\"/></svg>"
+        ));
+        assert!(!is_safe_field_sheet_svg(
+            b"<svg><foreignObject><body>hi</body></foreignObject></svg>"
+        ));
+        assert!(!is_safe_field_sheet_svg(
+            b"<svg><a href=\"javascript:alert(1)\"><text>x</text></a></svg>"
+        ));
+
+        // 3. Field sheet HTML embeds strict standalone CSP meta tag, skips unsafe SVGs,
+        // does not inline SVGs on `<image href>`, ignores comments/scripts, and enforces
+        // the budget on the base64-encoded `data:` URI length.
+        let guard = TempDirGuard::new("field_sheet_sec");
+        let pack_path = guard.path.join("fs.perg");
+        let meta = PackMetaInput {
+            pack_id: "fs-pack".to_owned(),
+            title: "Field Sheet Pack".to_owned(),
+            description: "Test".to_owned(),
+            source_url: "https://example.org".to_owned(),
+            license: "CC0-1.0".to_owned(),
+            language: "en".to_owned(),
+            media_tier: MediaTier::Standard,
+            created_at: "2026-12-13T00:00:00Z".to_owned(),
+        };
+        let mut writer = PackWriter::create(
+            &pack_path,
+            meta,
+            SolidBlockConfig {
+                target_block_bytes: 2048,
+                compression_level: 3,
+                train_dict: false,
+                dict_max_bytes: 0,
+            },
+        )
+        .expect("create pack");
+        let safe_blob = writer
+            .add_blob(
+                "image/svg+xml",
+                BlobEncoding::Raw,
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\"><circle r=\"4\"/></svg>",
+            )
+            .expect("add safe svg");
+        writer
+            .map_asset_path("safe.svg", safe_blob)
+            .expect("map safe svg");
+        let evil_blob = writer
+            .add_blob(
+                "image/svg+xml",
+                BlobEncoding::Raw,
+                b"<svg><script>alert(1)</script></svg>",
+            )
+            .expect("add evil svg");
+        writer
+            .map_asset_path("evil.svg", evil_blob)
+            .expect("map evil svg");
+        let png_blob = writer
+            .add_blob(
+                "image/png",
+                BlobEncoding::Raw,
+                &[0x89, b'P', b'N', b'G', 0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+            )
+            .expect("add tiny png");
+        writer
+            .map_asset_path("tiny.png", png_blob)
+            .expect("map tiny png");
+        writer.add_document(DocumentInput {
+            slug: "doc".to_owned(),
+            parent_slug: None,
+            doc_type: DocType::Article,
+            title: "Doc".to_owned(),
+            subtitle: None,
+            author: None,
+            published_year: None,
+            language: "en".to_owned(),
+            summary: None,
+            content_format: ContentFormat::Html,
+            body: b"<p>Hi</p>".to_vec(),
+            plain_text: "Hi".to_owned(),
+            toc_json: None,
+            metadata_json: None,
+            word_count: 1,
+            taxonomy: vec![],
+        });
+        writer.finish().expect("finish pack");
+
+        let reader = PackReader::open(&pack_path, 4096, 4).expect("open pack");
+        let html_in = "<!-- <img src=\"/asset/fs-pack/safe.svg\"> -->\
+            <img src=/asset/fs-pack/safe.svg/>\
+            <img src=\"/asset/fs-pack/evil.svg\">\
+            <svg><image href=\"/asset/fs-pack/safe.svg\"/></svg>\
+            <svg><image href=\"/asset/fs-pack/tiny.png\"/></svg>";
+        let inlined = inline_field_sheet_assets(html_in, "fs-pack", &reader, 1024);
+        assert!(inlined.contains("<!-- <img src=\"/asset/fs-pack/safe.svg\"> -->"));
+        assert!(inlined.contains("<img src=data:image/svg+xml;base64,"));
+        assert!(inlined.contains("<img src=\"/asset/fs-pack/evil.svg\">"));
+        assert!(inlined.contains("<image href=\"/asset/fs-pack/safe.svg\"/>"));
+        assert!(inlined.contains("<image href=\"data:image/png;base64,"));
+
+        // Budget check on encoded `data:` URI length: raw `tiny.png` is 14 bytes,
+        // but `data:image/png;base64,` (22) + 20 b64 chars = 42 bytes -> cap of 30 rejects it.
+        let capped = inline_field_sheet_assets(
+            "<img src=\"/asset/fs-pack/tiny.png\">",
+            "fs-pack",
+            &reader,
+            30,
+        );
+        assert!(capped.contains("/asset/fs-pack/tiny.png"));
+        assert!(!capped.contains("data:image/png;base64,"));
+
+        let doc = reader.get_document_by_slug("doc").expect("doc");
+        let sheet = build_field_sheet_html(Theme::Light, reader.meta(), &doc, &inlined);
+        assert!(sheet.contains(
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline';\">"
+        ));
+    }
+
     fn extract_cookie_pair(set_cookie: &str) -> String {
         set_cookie
             .split(';')
@@ -1769,25 +3094,191 @@ mod tests {
             .to_owned()
     }
 
-    async fn post_form(
+    fn find_set_cookie_starting<'a>(resp: &'a HttpResponse, prefix: &str) -> Option<&'a str> {
+        resp.headers_all("set-cookie")
+            .into_iter()
+            .find(|v| v.starts_with(prefix))
+    }
+
+    async fn post_form_csrf(
         addr: std::net::SocketAddr,
         path: &str,
         body: &str,
-        cookie: Option<&str>,
+        csrf_cookie: &str,
+        csrf_token: &str,
+        extra_cookie: Option<&str>,
     ) -> HttpResponse {
-        let mut req = format!(
-            "POST {path} HTTP/1.1\r\n\
+        let cookie = match extra_cookie {
+            Some(c) => format!("{csrf_cookie}; {c}"),
+            None => csrf_cookie.to_owned(),
+        };
+        let sep = if path.contains('?') { '&' } else { '?' };
+        let req = format!(
+            "POST {path}{sep}_csrf={csrf_token} HTTP/1.1\r\n\
              Host: localhost\r\n\
+             Cookie: {cookie}\r\n\
              Content-Type: application/x-www-form-urlencoded\r\n\
-             Content-Length: {}\r\n",
+             Content-Length: {}\r\n\
+             \r\n\
+             {body}",
             body.len()
         );
-        if let Some(c) = cookie {
-            req.push_str(&format!("Cookie: {c}\r\n"));
-        }
-        req.push_str("\r\n");
-        req.push_str(body);
         send_http(addr, &req).await
+    }
+
+    #[tokio::test]
+    async fn csrf_rejects_cross_site_mismatched_origin_and_missing_tokens() {
+        let guard = TempDirGuard::new("csrf_adversarial");
+        build_two_test_packs(&guard.path);
+        let (addr, server_task) = spawn_test_server(&guard.path).await;
+        let (csrf_cookie, csrf_token) = fetch_test_csrf(addr).await;
+
+        // 1. Missing CSRF token & cookie -> 403 Forbidden
+        let no_csrf = send_http(
+            addr,
+            "POST /admin/rescan HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+        assert_eq!(no_csrf.status, 403);
+
+        // 2. Bad CSRF token -> 403 Forbidden
+        let bad_tok = send_http(
+            addr,
+            &format!(
+                "POST /admin/rescan?_csrf=deadbeef HTTP/1.1\r\nHost: localhost\r\nCookie: {csrf_cookie}\r\nContent-Length: 0\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(bad_tok.status, 403);
+
+        // 3. Cross-site Sec-Fetch-Site even with valid token -> 403 Forbidden
+        let cross_site = send_http(
+            addr,
+            &format!(
+                "POST /admin/rescan?_csrf={csrf_token} HTTP/1.1\r\nHost: localhost\r\nCookie: {csrf_cookie}\r\nSec-Fetch-Site: cross-site\r\nContent-Length: 0\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(cross_site.status, 403);
+
+        // 4. Mismatched Origin even with valid token -> 403 Forbidden
+        let bad_origin = send_http(
+            addr,
+            &format!(
+                "POST /admin/rescan?_csrf={csrf_token} HTTP/1.1\r\nHost: localhost\r\nOrigin: http://evil.example\r\nCookie: {csrf_cookie}\r\nContent-Length: 0\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(bad_origin.status, 403);
+
+        // 5. Valid same-origin POST with X-CSRF-Token header -> 303 See Other
+        let ok_hdr = send_http(
+            addr,
+            &format!(
+                "POST /admin/rescan HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nSec-Fetch-Site: same-origin\r\nCookie: {csrf_cookie}\r\nX-CSRF-Token: {csrf_token}\r\nContent-Length: 0\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(ok_hdr.status, 303);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn admin_token_gate_protects_admin_page_and_mutations() {
+        let guard = TempDirGuard::new("admin_gate");
+        build_two_test_packs(&guard.path);
+        let (addr, server_task) =
+            spawn_test_server_with_admin(&guard.path, Some("secret-ark-99")).await;
+        let (csrf_cookie, csrf_token) = fetch_test_csrf(addr).await;
+
+        // 1. Unauthenticated GET /admin shows unlock prompt and hides pack titles/paths/sync.
+        let locked = send_http(addr, "GET /admin HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert_eq!(locked.status, 200);
+        let locked_html = locked.body_str();
+        assert!(locked_html.contains("Admin Unlock"));
+        assert!(locked_html.contains("action=\"/admin/login?_csrf="));
+        assert!(!locked_html.contains("Field Medicine Pack"));
+        assert!(!locked_html.contains("/admin/sync/export"));
+
+        // 2. Unauthenticated POST /admin/rescan -> 401 Unauthorized.
+        let unauth_rescan =
+            post_form_csrf(addr, "/admin/rescan", "", &csrf_cookie, &csrf_token, None).await;
+        assert_eq!(unauth_rescan.status, 401);
+
+        // 3. Invalid admin token on POST /admin/login redirects with error.
+        let bad_login = post_form_csrf(
+            addr,
+            "/admin/login",
+            "admin_token=wrong",
+            &csrf_cookie,
+            &csrf_token,
+            None,
+        )
+        .await;
+        assert_eq!(bad_login.status, 303);
+        assert_eq!(
+            bad_login.header("location"),
+            Some("/admin?error=invalid_token")
+        );
+
+        // 4. Valid admin token sets HttpOnly SameSite=Strict pergamon_admin cookie.
+        let good_login = post_form_csrf(
+            addr,
+            "/admin/login",
+            "admin_token=secret-ark-99",
+            &csrf_cookie,
+            &csrf_token,
+            None,
+        )
+        .await;
+        assert_eq!(good_login.status, 303);
+        assert_eq!(good_login.header("location"), Some("/admin"));
+        let admin_set_cookie = find_set_cookie_starting(&good_login, "pergamon_admin=")
+            .expect("pergamon_admin set-cookie");
+        assert!(admin_set_cookie.contains("HttpOnly"));
+        assert!(admin_set_cookie.contains("SameSite=Strict"));
+        let admin_cookie_pair = extract_cookie_pair(admin_set_cookie);
+
+        // 5. Authenticated GET /admin reveals mounted packs and controls.
+        let unlocked = send_http(
+            addr,
+            &format!(
+                "GET /admin HTTP/1.1\r\nHost: localhost\r\nCookie: {admin_cookie_pair}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(unlocked.status, 200);
+        assert!(unlocked.body_str().contains("Field Medicine Pack"));
+        assert!(unlocked.body_str().contains("/admin/logout?_csrf="));
+
+        // 6. Authenticated POST /admin/rescan succeeds.
+        let ok_rescan = post_form_csrf(
+            addr,
+            "/admin/rescan",
+            "",
+            &csrf_cookie,
+            &csrf_token,
+            Some(&admin_cookie_pair),
+        )
+        .await;
+        assert_eq!(ok_rescan.status, 303);
+
+        // 7. POST /admin/logout clears cookie.
+        let logout = post_form_csrf(
+            addr,
+            "/admin/logout",
+            "",
+            &csrf_cookie,
+            &csrf_token,
+            Some(&admin_cookie_pair),
+        )
+        .await;
+        assert_eq!(logout.status, 303);
+        let clear = find_set_cookie_starting(&logout, "pergamon_admin=").expect("clear cookie");
+        assert!(clear.contains("Max-Age=0"));
+
+        server_task.abort();
     }
 
     #[tokio::test]
@@ -1795,8 +3286,8 @@ mod tests {
         let guard = TempDirGuard::new("profiles");
         build_two_test_packs(&guard.path);
         let (addr, server_task) = spawn_test_server(&guard.path).await;
+        let (csrf_cookie, csrf_token) = fetch_test_csrf(addr).await;
 
-        // 1. Open reading works completely when signed out.
         let read = send_http(
             addr,
             "GET /read/med-pack/wound-irrigation HTTP/1.1\r\nHost: localhost\r\n\r\n",
@@ -1819,25 +3310,25 @@ mod tests {
         );
         assert!(!profiles_anon.body_str().contains("<script"));
 
-        // 2. Create PIN-protected profile -> sets HttpOnly SameSite=Lax cookie and redirects.
-        let create = post_form(
+        let create = post_form_csrf(
             addr,
             "/profiles/create",
             "username=Ada&display_name=Ada+Lovelace&pin=secret42",
+            &csrf_cookie,
+            &csrf_token,
             None,
         )
         .await;
         assert_eq!(create.status, 303);
         assert_eq!(create.header("location"), Some("/profiles"));
-        let set_cookie = create.header("set-cookie").expect("session set-cookie");
-        assert!(set_cookie.starts_with("pergamon_session="));
+        let set_cookie =
+            find_set_cookie_starting(&create, "pergamon_session=").expect("session set-cookie");
         assert!(set_cookie.contains("Path=/"));
         assert!(set_cookie.contains("HttpOnly"));
         assert!(set_cookie.contains("SameSite=Lax"));
         assert!(set_cookie.contains("Max-Age=2592000"));
         let cookie_pair = extract_cookie_pair(set_cookie);
 
-        // 3. Follow redirect with cookie -> signed in as Ada Lovelace.
         let profiles_signed = send_http(
             addr,
             &format!("GET /profiles HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie_pair}\r\n\r\n"),
@@ -1848,7 +3339,6 @@ mod tests {
         assert!(profiles_signed.body_str().contains("@ada"));
         assert!(profiles_signed.body_str().contains("Signed in"));
 
-        // Home page also reflects active profile in Settings dropdown.
         let home_signed = send_http(
             addr,
             &format!("GET / HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie_pair}\r\n\r\n"),
@@ -1857,26 +3347,33 @@ mod tests {
         assert_eq!(home_signed.status, 200);
         assert!(home_signed.body_str().contains("Ada Lovelace"));
 
-        // 4. Duplicate username is rejected cleanly.
-        let dup = post_form(
+        let dup = post_form_csrf(
             addr,
             "/profiles/create",
             "username=ada&display_name=Other&pin=",
+            &csrf_cookie,
+            &csrf_token,
             None,
         )
         .await;
         assert_eq!(dup.status, 409);
         assert!(dup.body_str().contains("already taken"));
 
-        // 5. Logout revokes session in DB and clears cookie.
-        let logout = post_form(addr, "/profiles/logout", "", Some(&cookie_pair)).await;
+        let logout = post_form_csrf(
+            addr,
+            "/profiles/logout",
+            "",
+            &csrf_cookie,
+            &csrf_token,
+            Some(&cookie_pair),
+        )
+        .await;
         assert_eq!(logout.status, 303);
         assert_eq!(logout.header("location"), Some("/profiles"));
-        let clear_cookie = logout.header("set-cookie").expect("clear set-cookie");
-        assert!(clear_cookie.contains("pergamon_session="));
+        let clear_cookie =
+            find_set_cookie_starting(&logout, "pergamon_session=").expect("clear set-cookie");
         assert!(clear_cookie.contains("Max-Age=0"));
 
-        // Even replaying the old cookie now sees Anonymous / Open Reading.
         let after_logout = send_http(
             addr,
             &format!("GET /profiles HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie_pair}\r\n\r\n"),
@@ -1885,18 +3382,33 @@ mod tests {
         assert_eq!(after_logout.status, 200);
         assert!(after_logout.body_str().contains("Anonymous / Open Reading"));
 
-        // 6. Wrong PIN is rejected without setting a session cookie.
-        let bad_login = post_form(addr, "/profiles/login", "username=ada&pin=wrong", None).await;
+        let bad_login = post_form_csrf(
+            addr,
+            "/profiles/login",
+            "username=ada&pin=wrong",
+            &csrf_cookie,
+            &csrf_token,
+            None,
+        )
+        .await;
         assert_eq!(bad_login.status, 401);
-        assert!(bad_login.header("set-cookie").is_none());
+        assert!(find_set_cookie_starting(&bad_login, "pergamon_session=").is_none());
         assert!(bad_login.body_str().contains("Invalid username or PIN"));
 
-        // 7. Correct PIN logs in again.
-        let good_login =
-            post_form(addr, "/profiles/login", "username=ada&pin=secret42", None).await;
+        let good_login = post_form_csrf(
+            addr,
+            "/profiles/login",
+            "username=ada&pin=secret42",
+            &csrf_cookie,
+            &csrf_token,
+            None,
+        )
+        .await;
         assert_eq!(good_login.status, 303);
         assert_eq!(good_login.header("location"), Some("/profiles"));
-        let new_cookie = extract_cookie_pair(good_login.header("set-cookie").expect("new cookie"));
+        let new_cookie = extract_cookie_pair(
+            find_set_cookie_starting(&good_login, "pergamon_session=").expect("new cookie"),
+        );
         assert_ne!(new_cookie, cookie_pair);
 
         let signed_again = send_http(
@@ -1908,22 +3420,21 @@ mod tests {
         assert!(signed_again.body_str().contains("Signed in"));
         assert!(signed_again.body_str().contains("Ada Lovelace"));
 
-        // 8. PIN-less profile creation while signed in revokes the previous session.
-        let create_open = post_form(
+        let create_open = post_form_csrf(
             addr,
             "/profiles/create",
             "username=guest_reader&display_name=Guest+Reader&pin=",
+            &csrf_cookie,
+            &csrf_token,
             Some(&new_cookie),
         )
         .await;
         assert_eq!(create_open.status, 303);
         let created_guest_cookie = extract_cookie_pair(
-            create_open
-                .header("set-cookie")
+            find_set_cookie_starting(&create_open, "pergamon_session=")
                 .expect("created guest cookie"),
         );
 
-        // Previous session (`new_cookie`) must now be revoked in DB.
         let old_session_check = send_http(
             addr,
             &format!("GET /profiles HTTP/1.1\r\nHost: localhost\r\nCookie: {new_cookie}\r\n\r\n"),
@@ -1936,17 +3447,19 @@ mod tests {
                 .contains("Anonymous / Open Reading")
         );
 
-        // Switching via one-click login also revokes the prior session (`created_guest_cookie`).
-        let switch_open = post_form(
+        let switch_open = post_form_csrf(
             addr,
             "/profiles/login",
             "username=guest_reader",
+            &csrf_cookie,
+            &csrf_token,
             Some(&created_guest_cookie),
         )
         .await;
         assert_eq!(switch_open.status, 303);
-        let guest_cookie =
-            extract_cookie_pair(switch_open.header("set-cookie").expect("guest cookie"));
+        let guest_cookie = extract_cookie_pair(
+            find_set_cookie_starting(&switch_open, "pergamon_session=").expect("guest cookie"),
+        );
 
         let revoked_guest_check = send_http(
             addr,
@@ -1962,7 +3475,6 @@ mod tests {
                 .contains("Anonymous / Open Reading")
         );
 
-        // Multiple pergamon_session cookies: stale token first, active token second still resolves.
         let guest_page = send_http(
             addr,
             &format!(
@@ -2020,8 +3532,8 @@ mod tests {
         let guard = TempDirGuard::new("jump_back");
         build_two_test_packs(&guard.path);
         let (addr, server_task) = spawn_test_server(&guard.path).await;
+        let (csrf_cookie, csrf_token) = fetch_test_csrf(addr).await;
 
-        // 1. Anonymous home has no Jump Back In strip, and exposes Wave 2 nav links.
         let anon_home = send_http(addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
         assert_eq!(anon_home.status, 200);
         let anon_html = anon_home.body_str();
@@ -2033,16 +3545,19 @@ mod tests {
         assert!(anon_html.contains("href=\"/notes\""));
         assert!(!anon_html.contains("<script"));
 
-        // 2. Freshly signed-in profile with no bookmarks or progress still has no Jump Back In tiles.
-        let create = post_form(
+        let create = post_form_csrf(
             addr,
             "/profiles/create",
             "username=linus&display_name=Linus&pin=",
+            &csrf_cookie,
+            &csrf_token,
             None,
         )
         .await;
         assert_eq!(create.status, 303);
-        let cookie = extract_cookie_pair(create.header("set-cookie").expect("session cookie"));
+        let cookie = extract_cookie_pair(
+            find_set_cookie_starting(&create, "pergamon_session=").expect("session cookie"),
+        );
 
         let empty_home = send_http(
             addr,
@@ -2053,11 +3568,12 @@ mod tests {
         assert!(!empty_home.body_str().contains("Jump Back In"));
         assert!(!empty_home.body_str().contains("jump-back-grid"));
 
-        // 3. Adding a real bookmark makes Jump Back In appear on home.
-        let add_bm = post_form(
+        let add_bm = post_form_csrf(
             addr,
             "/bookmarks/add",
             "pack_id=agri-pack&slug=sand-filtration&title=Biosand+Water+Filtration&list_name=Water&redirect_to=%2Fread%2Fagri-pack%2Fsand-filtration",
+            &csrf_cookie,
+            &csrf_token,
             Some(&cookie),
         )
         .await;
@@ -2079,11 +3595,12 @@ mod tests {
         assert!(html_bm.contains("Biosand Water Filtration"));
         assert!(html_bm.contains("/read/agri-pack/sand-filtration"));
 
-        // 4. Opening a reader page while signed in records reading progress and preserves existing scroll%.
-        let set_prog = post_form(
+        let set_prog = post_form_csrf(
             addr,
             "/progress/update",
             "pack_id=med-pack&slug=wound-irrigation&title=Emergency+Wound+Water+Care&scroll_percent=65&video_secs=0&redirect_to=%2F",
+            &csrf_cookie,
+            &csrf_token,
             Some(&cookie),
         )
         .await;
@@ -2097,8 +3614,16 @@ mod tests {
         )
         .await;
         assert_eq!(read_signed.status, 200);
-        assert!(read_signed.body_str().contains("action=\"/bookmarks/add\""));
-        assert!(read_signed.body_str().contains("action=\"/notes/add\""));
+        assert!(
+            read_signed
+                .body_str()
+                .contains("action=\"/bookmarks/add?_csrf=")
+        );
+        assert!(
+            read_signed
+                .body_str()
+                .contains("action=\"/notes/add?_csrf=")
+        );
 
         let home_after_read = send_http(
             addr,
@@ -2118,22 +3643,28 @@ mod tests {
         let guard = TempDirGuard::new("highlights");
         build_two_test_packs(&guard.path);
         let (addr, server_task) = spawn_test_server(&guard.path).await;
+        let (csrf_cookie, csrf_token) = fetch_test_csrf(addr).await;
 
-        let create = post_form(
+        let create = post_form_csrf(
             addr,
             "/profiles/create",
             "username=curie&display_name=Marie+Curie&pin=",
+            &csrf_cookie,
+            &csrf_token,
             None,
         )
         .await;
         assert_eq!(create.status, 303);
-        let cookie = extract_cookie_pair(create.header("set-cookie").expect("session cookie"));
+        let cookie = extract_cookie_pair(
+            find_set_cookie_starting(&create, "pergamon_session=").expect("session cookie"),
+        );
 
-        // 1. Add a private green highlight.
-        let add_private = post_form(
+        let add_private = post_form_csrf(
             addr,
             "/notes/add",
             "pack_id=med-pack&slug=wound-irrigation&doc_title=Emergency+Wound+Water+Care&text_quote=clean+boiled+water&note_body=Boil+before+use&color=green&redirect_to=%2Fread%2Fmed-pack%2Fwound-irrigation",
+            &csrf_cookie,
+            &csrf_token,
             Some(&cookie),
         )
         .await;
@@ -2143,7 +3674,6 @@ mod tests {
             Some("/read/med-pack/wound-irrigation")
         );
 
-        // Signed-in owner sees inline <mark class="hl hl-green"> and note.
         let owner_read = send_http(
             addr,
             &format!(
@@ -2157,7 +3687,6 @@ mod tests {
         assert!(owner_html.contains("Boil before use"));
         assert!(!owner_html.contains("<script"));
 
-        // Anonymous reader does NOT see private highlight or note.
         let anon_read1 = send_http(
             addr,
             "GET /read/med-pack/wound-irrigation HTTP/1.1\r\nHost: localhost\r\n\r\n",
@@ -2168,11 +3697,12 @@ mod tests {
         assert!(!anon_html1.contains("<mark class=\"hl hl-green\""));
         assert!(!anon_html1.contains("Boil before use"));
 
-        // 2. Add a public rose highlight -> anonymous reader sees it inline.
-        let add_public = post_form(
+        let add_public = post_form_csrf(
             addr,
             "/notes/add",
             "pack_id=med-pack&slug=wound-irrigation&doc_title=Emergency+Wound+Water+Care&text_quote=wound+irrigation&note_body=Community+field+tip&color=rose&is_public=1&redirect_to=%2Fread%2Fmed-pack%2Fwound-irrigation",
+            &csrf_cookie,
+            &csrf_token,
             Some(&cookie),
         )
         .await;
@@ -2193,16 +3723,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unified_search_returns_pack_local_wiki_and_upload_hits() {
+    async fn unified_search_and_topic_merge_pack_local_wiki_and_upload_hits() {
         let guard = TempDirGuard::new("unified_search");
         build_two_test_packs(&guard.path);
         let (addr, server_task) = spawn_test_server(&guard.path).await;
+        let (csrf_cookie, csrf_token) = fetch_test_csrf(addr).await;
 
-        // 1. Create a Local Wiki article via mounted POST /wiki/new.
-        let wiki_create = post_form(
+        let wiki_create = post_form_csrf(
             addr,
             "/wiki/new",
             "title=Cistern+Water+Checklist&taxonomy=agriculture&body_md=Inspect+the+cistern+water+valve+weekly.&change_note=Initial",
+            &csrf_cookie,
+            &csrf_token,
             None,
         )
         .await;
@@ -2213,7 +3745,6 @@ mod tests {
             .to_owned();
         assert_eq!(wiki_loc, "/wiki/cistern-water-checklist");
 
-        // 2. Upload a Markdown file via mounted POST /upload.
         let boundary = "----PergamonUnifiedSearchBoundary123";
         let mut mp_body = Vec::new();
         mp_body.extend_from_slice(
@@ -2233,8 +3764,9 @@ mod tests {
             .as_bytes(),
         );
         let mut mp_req = format!(
-            "POST /upload HTTP/1.1\r\n\
+            "POST /upload?_csrf={csrf_token} HTTP/1.1\r\n\
              Host: localhost\r\n\
+             Cookie: {csrf_cookie}\r\n\
              Content-Type: multipart/form-data; boundary={boundary}\r\n\
              Content-Length: {}\r\n\
              Connection: close\r\n\r\n",
@@ -2251,7 +3783,43 @@ mod tests {
             .to_owned();
         assert!(upload_loc.starts_with("/uploads/"));
 
-        // 3. Unified GET /search?q=water merges pack docs, wiki article, and uploaded file.
+        // Topic page for agriculture merges pack doc AND local wiki article (linking /wiki/...).
+        let agri_topic = send_http(
+            addr,
+            "GET /topic/agriculture HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(agri_topic.status, 200);
+        assert!(
+            agri_topic
+                .body_str()
+                .contains(&format!("href=\"{wiki_loc}\""))
+        );
+        assert!(agri_topic.body_str().contains("Biosand Water Filtration"));
+
+        // Topic page for engineering includes uploaded file linking /uploads/{id}.
+        let eng_topic = send_http(
+            addr,
+            "GET /topic/engineering HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(eng_topic.status, 200);
+        assert!(
+            eng_topic
+                .body_str()
+                .contains(&format!("href=\"{upload_loc}\""))
+        );
+
+        // Topic page cap clamps page=999999 safely to Page 200.
+        let capped_topic = send_http(
+            addr,
+            "GET /topic/agriculture?page=999999 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(capped_topic.status, 200);
+        assert!(capped_topic.body_str().contains("Page 200"));
+
+        // Unified GET /search?q=water merges pack docs, wiki article, and uploaded file.
         let search = send_http(
             addr,
             "GET /search?q=water HTTP/1.1\r\nHost: localhost\r\n\r\n",
@@ -2266,7 +3834,6 @@ mod tests {
         assert!(html.contains(&format!("href=\"{upload_loc}\"")));
         assert!(html.contains("Well Water Pump Diagram"));
 
-        // 4. Pack filter for local wiki returns only the wiki hit.
         let wiki_filter = send_http(
             addr,
             "GET /search?q=water&pack=wiki HTTP/1.1\r\nHost: localhost\r\n\r\n",
@@ -2278,7 +3845,6 @@ mod tests {
         assert!(!wiki_html.contains("href=\"/read/med-pack/wound-irrigation\""));
         assert!(!wiki_html.contains(&format!("href=\"{upload_loc}\"")));
 
-        // 5. Pack filter for uploads returns only the uploaded file hit.
         let upload_filter = send_http(
             addr,
             "GET /search?q=water&pack=uploads HTTP/1.1\r\nHost: localhost\r\n\r\n",
@@ -2379,6 +3945,7 @@ mod tests {
         .expect("write model sidecar manifest");
 
         let (addr, server_task) = spawn_test_server(&guard.path).await;
+        let (csrf_cookie, csrf_token) = fetch_test_csrf(addr).await;
 
         let admin = send_http(addr, "GET /admin HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
         assert_eq!(admin.status, 200);
@@ -2389,12 +3956,14 @@ mod tests {
         assert!(admin_html.contains("tier2"));
         assert!(admin_html.contains("~1536 MB RAM"));
         assert!(admin_html.contains("llama-server -m qwen2.5-1.5b-q4.gguf"));
-        assert!(admin_html.contains("action=\"/admin/models/verify\""));
+        assert!(admin_html.contains("action=\"/admin/models/verify?_csrf="));
 
-        let verify = post_form(
+        let verify = post_form_csrf(
             addr,
             "/admin/models/verify",
             "filename=qwen2.5-1.5b-q4.gguf",
+            &csrf_cookie,
+            &csrf_token,
             None,
         )
         .await;
@@ -2415,6 +3984,28 @@ mod tests {
         let after_html = after_verify.body_str();
         assert!(after_html.contains("BLAKE3 Verified"));
         assert!(after_html.contains("BLAKE3 matches manifest"));
+
+        // Updating expected_blake3 in sidecar .toml must reflect mismatch immediately on cached digest.
+        std::fs::write(
+            models_dir.join("qwen2.5-1.5b-q4.toml"),
+            "name = \"Qwen 2.5 1.5B Field\"\ntier = \"tier2\"\nram_mb = 1536\nexpected_blake3 = \"0000000000000000000000000000000000000000000000000000000000000000\"\n",
+        )
+        .expect("update model sidecar manifest");
+        let verify_mismatch = post_form_csrf(
+            addr,
+            "/admin/models/verify",
+            "filename=qwen2.5-1.5b-q4.gguf",
+            &csrf_cookie,
+            &csrf_token,
+            None,
+        )
+        .await;
+        assert_eq!(verify_mismatch.status, 303);
+        let mismatch_loc = verify_mismatch
+            .header("location")
+            .expect("mismatch redirect")
+            .to_owned();
+        assert!(mismatch_loc.contains("verified_state=mismatch"));
 
         server_task.abort();
     }

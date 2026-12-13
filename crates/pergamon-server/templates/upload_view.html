@@ -1,6 +1,8 @@
 {% extends "base.html" %}
 
 {% block title %}{{ upload.title }} · Local Upload · Pergamon{% endblock %}
+{% block nav_keeper %}{% if keeper_available %}<a class="nav-btn" href="/keeper">Keeper</a>{% endif %}{% endblock %}
+{% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 
 {% block content %}
 <div class="wrap">
@@ -18,6 +20,11 @@
       <div class="reader-top-actions">
         <a class="btn btn-sm" href="/upload">&larr; All Uploads</a>
         <a class="btn btn-sm btn-primary" href="/uploads/{{ upload.upload_id }}/raw">Download Original</a>
+        {% if can_delete %}
+        <form action="/uploads/{{ upload.upload_id }}/delete" method="post" style="display: inline;">
+          <button type="submit" class="btn btn-sm">Delete</button>
+        </form>
+        {% endif %}
       </div>
     </div>
 
@@ -27,6 +34,9 @@
         <span class="pill">{{ upload.mime_type }}</span>
         <span class="pill">{{ size_human }}</span>
         <span class="pill">Uploaded by {{ upload.uploaded_by }}</span>
+        {% if !upload.is_public %}
+        <span class="pill">Private</span>
+        {% endif %}
         <span class="pill mono">{{ upload.created_at }}</span>
         {% for tag in upload.taxonomy %}
         <span class="pill">{{ tag }}</span>

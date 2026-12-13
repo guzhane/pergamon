@@ -14,7 +14,6 @@
 
     <form action="/search" method="get">
       <input type="hidden" name="q" value="{{ query }}">
-      <input type="hidden" name="taxon" value="{{ selected_taxon }}">
 
       <div class="sb-section">
         <label class="sb-label" for="facet-pack">Source / Pack</label>
@@ -25,6 +24,16 @@
           <option value="uploads"{% if selected_pack == "uploads" %} selected{% endif %}>Local Uploads</option>
           {% for p in packs %}
           <option value="{{ p.pack_id }}"{% if p.pack_id == selected_pack %} selected{% endif %}>{{ p.title }}</option>
+          {% endfor %}
+        </select>
+      </div>
+
+      <div class="sb-section">
+        <label class="sb-label" for="facet-taxon">Topic / Pillar</label>
+        <select class="sb-select" id="facet-taxon" name="taxon">
+          <option value="">All topics</option>
+          {% for t in topics %}
+          <option value="{{ t.slug }}"{% if t.slug == selected_taxon %} selected{% endif %}>{{ t.title }}</option>
           {% endfor %}
         </select>
       </div>
@@ -43,9 +52,19 @@
         </select>
       </div>
 
+      <div class="sb-section">
+        <label class="sb-label" for="facet-lang">Language</label>
+        <select class="sb-select" id="facet-lang" name="lang">
+          <option value="">All languages</option>
+          {% for l in languages %}
+          <option value="{{ l }}"{% if l.as_str() == selected_lang.as_str() %} selected{% endif %}>{{ l }}</option>
+          {% endfor %}
+        </select>
+      </div>
+
       <div class="sb-filter-actions">
         <button type="submit" class="btn btn-primary btn-sm">Apply filters</button>
-        {% if !selected_pack.is_empty() || !selected_type.is_empty() || !selected_taxon.is_empty() %}
+        {% if !selected_pack.is_empty() || !selected_type.is_empty() || !selected_taxon.is_empty() || !selected_lang.is_empty() %}
         <a class="btn btn-sm" href="/search?q={{ query|urlencode }}">Clear filters</a>
         {% endif %}
       </div>

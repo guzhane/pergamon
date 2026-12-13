@@ -1,4 +1,4 @@
-//! HTTP routes for bookmarks, reading lists, and reading progress (PGM-402).
+//! HTTP routes for bookmarks, reading lists, and reading progress (PGM-402 / PGM-707).
 
 use std::fmt::Write as _;
 use std::io::ErrorKind;
@@ -15,8 +15,10 @@ use serde::Deserialize;
 use pergamon_core::error::PergamonError;
 use pergamon_core::library::Profile;
 use pergamon_core::library::bookmarks::{Bookmark, ReadingProgress};
+use pergamon_core::pack::types::DocType;
 
 use crate::profiles_routes;
+use crate::registry::PackRegistry;
 use crate::routes::{AppState, theme_from_headers};
 use crate::theme::Theme;
 
@@ -31,11 +33,32 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/progress/update", post(progress_update_handler))
 }
 
+/// Resolves the canonical URL for a saved document reference (`pack_id`, `slug`).
+pub(crate) fn resolve_doc_href(registry: &PackRegistry, pack_id: &str, slug: &str) -> String {
+    match pack_id {
+        "wiki" => format!("/wiki/{slug}"),
+        "uploads" => format!("/uploads/{slug}"),
+        "keeper" => "/keeper".to_owned(),
+        _ => {
+            let is_video = registry
+                .get_reader(pack_id)
+                .and_then(|r| r.get_document_by_slug(slug).ok())
+                .is_some_and(|d| d.doc_type == DocType::Video);
+            if is_video {
+                format!("/video/{pack_id}/{slug}")
+            } else {
+                format!("/read/{pack_id}/{slug}")
+            }
+        }
+    }
+}
+
 #[derive(Template)]
 #[template(path = "bookmarks.html")]
 struct BookmarksTemplate {
     theme: Theme,
     active_profile: Option<String>,
+    keeper_available: bool,
     current: Option<Profile>,
     active_list: Option<String>,
     current_url: String,
@@ -59,9 +82,9 @@ struct BookmarkRowView {
     href: String,
 }
 
-impl From<Bookmark> for BookmarkRowView {
-    fn from(bm: Bookmark) -> Self {
-        let href = format!("/read/{}/{}", bm.pack_id, bm.slug);
+impl BookmarkRowView {
+    fn from_bookmark(bm: Bookmark, registry: &PackRegistry) -> Self {
+        let href = resolve_doc_href(registry, &bm.pack_id, &bm.slug);
         Self {
             bookmark_id: bm.bookmark_id,
             pack_id: bm.pack_id,
@@ -83,10 +106,17 @@ struct ProgressRowView {
     href: String,
 }
 
-impl From<ReadingProgress> for ProgressRowView {
-    fn from(prog: ReadingProgress) -> Self {
+impl ProgressRowView {
+    fn from_progress(prog: ReadingProgress, registry: &PackRegistry) -> Self {
         let target_slug = prog.chapter_slug.as_deref().unwrap_or(&prog.slug);
-        let href = format!("/read/{}/{}", prog.pack_id, target_slug);
+        let href = if prog.video_secs > 0 {
+            format!(
+                "/video/{}/{}?t={}",
+                prog.pack_id, target_slug, prog.video_secs
+            )
+        } else {
+            resolve_doc_href(registry, &prog.pack_id, target_slug)
+        };
         let video_label = (prog.video_secs > 0).then(|| format_video_secs(prog.video_secs));
         Self {
             pack_id: prog.pack_id,
@@ -147,9 +177,7 @@ async fn bookmarks_page_handler(
     Query(query): Query<BookmarksQueryParams>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
-    let current = profiles_routes::current_profile(&state, &headers);
-    let active_profile = current.as_ref().map(|p| p.display_name.clone());
-
+    let keeper_available = state.keeper.is_available().await;
     let trimmed_list = query.list.trim();
     let active_list = (!trimmed_list.is_empty()).then(|| trimmed_list.to_owned());
     let current_url = match &active_list {
@@ -157,54 +185,81 @@ async fn bookmarks_page_handler(
         None => "/bookmarks".to_owned(),
     };
 
-    let (reading_lists, bookmarks, progress) = if let Some(ref profile) = current {
-        let list_names = match state.library.list_reading_list_names(&profile.profile_id) {
-            Ok(names) => names,
-            Err(err) => {
-                tracing::error!(error = %err, "failed to list reading list names");
-                Vec::new()
-            }
+    let state_bg = Arc::clone(&state);
+    let active_list_bg = active_list.clone();
+
+    let loaded = tokio::task::spawn_blocking(move || {
+        let current = profiles_routes::current_profile(&state_bg, &headers);
+        let (reading_lists, bookmarks, progress) = if let Some(ref profile) = current {
+            let list_names = match state_bg
+                .library
+                .list_reading_list_names(&profile.profile_id)
+            {
+                Ok(names) => names,
+                Err(err) => {
+                    tracing::error!(error = %err, "failed to list reading list names");
+                    Vec::new()
+                }
+            };
+
+            let pills = list_names
+                .into_iter()
+                .map(|name| {
+                    let active = active_list_bg.as_deref() == Some(name.as_str());
+                    let href = format!("/bookmarks?list={}", percent_encode_query(&name));
+                    ReadingListPillView { name, href, active }
+                })
+                .collect();
+
+            let bms = match state_bg
+                .library
+                .list_bookmarks(&profile.profile_id, active_list_bg.as_deref())
+            {
+                Ok(items) => items
+                    .into_iter()
+                    .map(|bm| BookmarkRowView::from_bookmark(bm, &state_bg.registry))
+                    .collect(),
+                Err(err) => {
+                    tracing::error!(error = %err, "failed to list bookmarks");
+                    Vec::new()
+                }
+            };
+
+            let progs = match state_bg
+                .library
+                .list_reading_progress(&profile.profile_id, CONTINUE_READING_LIMIT)
+            {
+                Ok(items) => items
+                    .into_iter()
+                    .map(|p| ProgressRowView::from_progress(p, &state_bg.registry))
+                    .collect(),
+                Err(err) => {
+                    tracing::error!(error = %err, "failed to list reading progress");
+                    Vec::new()
+                }
+            };
+
+            (pills, bms, progs)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
         };
+        (current, reading_lists, bookmarks, progress)
+    })
+    .await;
 
-        let pills = list_names
-            .into_iter()
-            .map(|name| {
-                let active = active_list.as_deref() == Some(name.as_str());
-                let href = format!("/bookmarks?list={}", percent_encode_query(&name));
-                ReadingListPillView { name, href, active }
-            })
-            .collect();
-
-        let bms = match state
-            .library
-            .list_bookmarks(&profile.profile_id, active_list.as_deref())
-        {
-            Ok(items) => items.into_iter().map(BookmarkRowView::from).collect(),
-            Err(err) => {
-                tracing::error!(error = %err, "failed to list bookmarks");
-                Vec::new()
-            }
-        };
-
-        let progs = match state
-            .library
-            .list_reading_progress(&profile.profile_id, CONTINUE_READING_LIMIT)
-        {
-            Ok(items) => items.into_iter().map(ProgressRowView::from).collect(),
-            Err(err) => {
-                tracing::error!(error = %err, "failed to list reading progress");
-                Vec::new()
-            }
-        };
-
-        (pills, bms, progs)
-    } else {
-        (Vec::new(), Vec::new(), Vec::new())
+    let (current, reading_lists, bookmarks, progress) = match loaded {
+        Ok(quad) => quad,
+        Err(err) => {
+            tracing::error!(error = %err, "blocking bookmarks_page task failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response();
+        }
     };
+    let active_profile = current.as_ref().map(|p| p.display_name.clone());
 
     let tmpl = BookmarksTemplate {
         theme,
         active_profile,
+        keeper_available,
         current,
         active_list,
         current_url,
@@ -227,20 +282,34 @@ async fn bookmarks_add_handler(
     headers: HeaderMap,
     Form(form): Form<AddBookmarkForm>,
 ) -> Response {
-    let Some(profile) = profiles_routes::current_profile(&state, &headers) else {
-        return Redirect::to("/profiles").into_response();
-    };
-
     let target = sanitize_redirect_target(Some(&form.redirect_to), "/bookmarks");
-    match state.library.add_bookmark(
-        &profile.profile_id,
-        &form.pack_id,
-        &form.slug,
-        &form.title,
-        &form.list_name,
-    ) {
-        Ok(_) => Redirect::to(&target).into_response(),
-        Err(err) => error_response("add bookmark", err),
+    let state_bg = Arc::clone(&state);
+
+    let res = tokio::task::spawn_blocking(move || {
+        let Some(profile) = profiles_routes::current_profile(&state_bg, &headers) else {
+            return Ok(None);
+        };
+        state_bg
+            .library
+            .add_bookmark(
+                &profile.profile_id,
+                &form.pack_id,
+                &form.slug,
+                &form.title,
+                &form.list_name,
+            )
+            .map(Some)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(Some(_))) => Redirect::to(&target).into_response(),
+        Ok(Ok(None)) => Redirect::to("/profiles").into_response(),
+        Ok(Err(err)) => error_response("add bookmark", err),
+        Err(err) => {
+            tracing::error!(error = %err, "blocking add_bookmark task failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
+        }
     }
 }
 
@@ -249,17 +318,28 @@ async fn bookmarks_remove_handler(
     headers: HeaderMap,
     Form(form): Form<RemoveBookmarkForm>,
 ) -> Response {
-    let Some(profile) = profiles_routes::current_profile(&state, &headers) else {
-        return Redirect::to("/profiles").into_response();
-    };
-
     let target = sanitize_redirect_target(Some(&form.redirect_to), "/bookmarks");
-    match state
-        .library
-        .remove_bookmark(&profile.profile_id, &form.bookmark_id)
-    {
-        Ok(_) => Redirect::to(&target).into_response(),
-        Err(err) => error_response("remove bookmark", err),
+    let state_bg = Arc::clone(&state);
+
+    let res = tokio::task::spawn_blocking(move || {
+        let Some(profile) = profiles_routes::current_profile(&state_bg, &headers) else {
+            return Ok(None);
+        };
+        state_bg
+            .library
+            .remove_bookmark(&profile.profile_id, &form.bookmark_id)
+            .map(Some)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(Some(_))) => Redirect::to(&target).into_response(),
+        Ok(Ok(None)) => Redirect::to("/profiles").into_response(),
+        Ok(Err(err)) => error_response("remove bookmark", err),
+        Err(err) => {
+            tracing::error!(error = %err, "blocking remove_bookmark task failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
+        }
     }
 }
 
@@ -268,15 +348,7 @@ async fn progress_update_handler(
     headers: HeaderMap,
     Form(form): Form<UpdateProgressForm>,
 ) -> Response {
-    let Some(profile) = profiles_routes::current_profile(&state, &headers) else {
-        return Redirect::to("/profiles").into_response();
-    };
-
     let target = sanitize_redirect_target(Some(&form.redirect_to), "/bookmarks");
-    let chapter_slug = {
-        let trimmed = form.chapter_slug.trim();
-        (!trimmed.is_empty()).then_some(trimmed)
-    };
     let scroll_percent = form
         .scroll_percent
         .trim()
@@ -284,18 +356,39 @@ async fn progress_update_handler(
         .unwrap_or(0)
         .min(100) as u8;
     let video_secs = form.video_secs.trim().parse::<u64>().unwrap_or(0);
+    let state_bg = Arc::clone(&state);
 
-    match state.library.upsert_reading_progress(
-        &profile.profile_id,
-        &form.pack_id,
-        &form.slug,
-        &form.title,
-        chapter_slug,
-        scroll_percent,
-        video_secs,
-    ) {
-        Ok(_) => Redirect::to(&target).into_response(),
-        Err(err) => error_response("update reading progress", err),
+    let res = tokio::task::spawn_blocking(move || {
+        let Some(profile) = profiles_routes::current_profile(&state_bg, &headers) else {
+            return Ok(None);
+        };
+        let chapter_slug = {
+            let trimmed = form.chapter_slug.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        };
+        state_bg
+            .library
+            .upsert_reading_progress(
+                &profile.profile_id,
+                &form.pack_id,
+                &form.slug,
+                &form.title,
+                chapter_slug,
+                scroll_percent,
+                video_secs,
+            )
+            .map(Some)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(Some(_))) => Redirect::to(&target).into_response(),
+        Ok(Ok(None)) => Redirect::to("/profiles").into_response(),
+        Ok(Err(err)) => error_response("update reading progress", err),
+        Err(err) => {
+            tracing::error!(error = %err, "blocking progress_update task failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
+        }
     }
 }
 
@@ -366,6 +459,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use crate::registry::PackRegistry;
+    use crate::security::fetch_test_csrf;
 
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -453,20 +547,24 @@ mod tests {
         addr: std::net::SocketAddr,
         path: &str,
         body: &str,
-        cookie: Option<&str>,
+        csrf_cookie: &str,
+        csrf_token: &str,
+        extra_cookie: Option<&str>,
     ) -> HttpResponse {
-        let mut req = format!(
-            "POST {path} HTTP/1.1\r\n\
+        let cookie = match extra_cookie {
+            Some(c) => format!("{csrf_cookie}; {c}"),
+            None => csrf_cookie.to_owned(),
+        };
+        let req = format!(
+            "POST {path}?_csrf={csrf_token} HTTP/1.1\r\n\
              Host: localhost\r\n\
+             Cookie: {cookie}\r\n\
              Content-Type: application/x-www-form-urlencoded\r\n\
-             Content-Length: {}\r\n",
+             Content-Length: {}\r\n\
+             \r\n\
+             {body}",
             body.len()
         );
-        if let Some(c) = cookie {
-            req.push_str(&format!("Cookie: {c}\r\n"));
-        }
-        req.push_str("\r\n");
-        req.push_str(body);
         send_http(addr, &req).await
     }
 
@@ -491,7 +589,7 @@ mod tests {
             registry,
             library,
         });
-        let app = router().with_state(Arc::clone(&state));
+        let app = crate::routes::build_router(Arc::clone(&state));
 
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -545,8 +643,8 @@ mod tests {
     async fn bookmarks_routes_end_to_end_flow_and_security() {
         let guard = TempDirGuard::new("e2e");
         let (addr, state, server_task) = spawn_bookmarks_server(&guard.path).await;
+        let (csrf_cookie, csrf_token) = fetch_test_csrf(addr).await;
 
-        // 1. Anonymous GET /bookmarks shows signed-out prompt linking to /profiles.
         let anon_page = send_http(addr, "GET /bookmarks HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
         assert_eq!(anon_page.status, 200);
         assert!(anon_page.body_str().contains("href=\"/profiles\""));
@@ -557,18 +655,27 @@ mod tests {
         );
         assert!(!anon_page.body_str().contains("<script"));
 
-        // Anonymous POSTs redirect to /profiles.
         let anon_add = post_form(
             addr,
             "/bookmarks/add",
             "pack_id=med-pack&slug=triage&title=Triage",
+            &csrf_cookie,
+            &csrf_token,
             None,
         )
         .await;
         assert_eq!(anon_add.status, 303);
         assert_eq!(anon_add.header("location"), Some("/profiles"));
 
-        let anon_remove = post_form(addr, "/bookmarks/remove", "bookmark_id=123", None).await;
+        let anon_remove = post_form(
+            addr,
+            "/bookmarks/remove",
+            "bookmark_id=123",
+            &csrf_cookie,
+            &csrf_token,
+            None,
+        )
+        .await;
         assert_eq!(anon_remove.status, 303);
         assert_eq!(anon_remove.header("location"), Some("/profiles"));
 
@@ -576,13 +683,14 @@ mod tests {
             addr,
             "/progress/update",
             "pack_id=med-pack&slug=triage&title=Triage&scroll_percent=50",
+            &csrf_cookie,
+            &csrf_token,
             None,
         )
         .await;
         assert_eq!(anon_progress.status, 303);
         assert_eq!(anon_progress.header("location"), Some("/profiles"));
 
-        // 2. Create a local profile and session cookie.
         let profile = state
             .library
             .create_profile("ada", "Ada Lovelace", None)
@@ -593,51 +701,54 @@ mod tests {
             .expect("create session");
         let cookie = format!("pergamon_session={token}");
 
-        // 3. Signed-in POST /bookmarks/add with safe redirect_to.
         let add1 = post_form(
             addr,
             "/bookmarks/add",
             "pack_id=med-pack&slug=wound-care&title=Wound+Care&list_name=Emergency&redirect_to=%2Fread%2Fmed-pack%2Fwound-care",
+            &csrf_cookie,
+            &csrf_token,
             Some(&cookie),
         )
         .await;
         assert_eq!(add1.status, 303);
         assert_eq!(add1.header("location"), Some("/read/med-pack/wound-care"));
 
-        // Open-redirect attempt on redirect_to falls back to /bookmarks.
         let add2 = post_form(
             addr,
             "/bookmarks/add",
             "pack_id=agri-pack&slug=sand-filter&title=Sand+Filter&list_name=Water&redirect_to=https%3A%2F%2Fevil.example%2Fphish",
+            &csrf_cookie,
+            &csrf_token,
             Some(&cookie),
         )
         .await;
         assert_eq!(add2.status, 303);
         assert_eq!(add2.header("location"), Some("/bookmarks"));
 
-        // Protocol-relative open-redirect attempt also falls back to /bookmarks.
         let add3 = post_form(
             addr,
             "/bookmarks/add",
             "pack_id=eng-pack&slug=solar&title=Solar+Power&redirect_to=%2F%2Fevil.example",
+            &csrf_cookie,
+            &csrf_token,
             Some(&cookie),
         )
         .await;
         assert_eq!(add3.status, 303);
         assert_eq!(add3.header("location"), Some("/bookmarks"));
 
-        // 4. Signed-in POST /progress/update.
         let prog = post_form(
             addr,
             "/progress/update",
             "pack_id=med-pack&slug=wound-care&title=Wound+Care&chapter_slug=ch-2&scroll_percent=120&video_secs=125&redirect_to=%2Fbookmarks",
+            &csrf_cookie,
+            &csrf_token,
             Some(&cookie),
         )
         .await;
         assert_eq!(prog.status, 303);
         assert_eq!(prog.header("location"), Some("/bookmarks"));
 
-        // 5. GET /bookmarks shows Continue Reading, reading list pills, and all bookmarks.
         let page = send_http(
             addr,
             &format!("GET /bookmarks HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\n\r\n"),
@@ -648,7 +759,7 @@ mod tests {
         assert!(html.contains("Continue Reading"));
         assert!(html.contains("100% read"));
         assert!(html.contains("2:05"));
-        assert!(html.contains("/read/med-pack/ch-2"));
+        assert!(html.contains("/video/med-pack/ch-2?t=125"));
         assert!(html.contains("Wound Care"));
         assert!(html.contains("Sand Filter"));
         assert!(html.contains("Solar Power"));
@@ -656,7 +767,6 @@ mod tests {
         assert!(html.contains("Water"));
         assert!(html.contains("Saved"));
 
-        // 6. Filter by reading list (?list=Water).
         let filtered = send_http(
             addr,
             &format!(
@@ -670,7 +780,6 @@ mod tests {
         assert!(filtered_html.contains("Sand Filter"));
         assert!(!filtered_html.contains("Solar Power"));
 
-        // 7. Remove a bookmark via POST /bookmarks/remove.
         let water_bms = state
             .library
             .list_bookmarks(&profile.profile_id, Some("Water"))
@@ -682,6 +791,8 @@ mod tests {
             addr,
             "/bookmarks/remove",
             &format!("bookmark_id={bm_id}&redirect_to=%2Fbookmarks"),
+            &csrf_cookie,
+            &csrf_token,
             Some(&cookie),
         )
         .await;
