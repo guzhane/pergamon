@@ -317,7 +317,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 - **Acceptance Criteria**:
   - Published catalog manifest verifies cleanly against a public signing key; `.torrent` includes both tracker/DHT and WebSeed URLs.
 
-### `[ ]` PGM-605 — `pergamon-get` Resumable HTTP + BitTorrent Downloader
+### `[x]` PGM-605 — `pergamon-get` Resumable HTTP + BitTorrent Downloader
 - **Priority**: `P1` · **Size**: `L` · **Depends on**: `PGM-604`
 - **Scope**: Build `pergamon-get --manifest ark-manifest.toml --dest <drive>` CLI supporting resumable downloads via BitTorrent + HTTP WebSeed fallback, automatic BLAKE3 verification of every `.perg` / `.perg-map` / `.gguf` file, and automatic `pergamon.toml` generation on the destination drive.
 - **Acceptance Criteria**:

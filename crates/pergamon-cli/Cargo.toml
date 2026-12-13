@@ -9,6 +9,10 @@ rust-version.workspace = true
 name = "pergamon"
 path = "src/main.rs"
 
+[[bin]]
+name = "pergamon-get"
+path = "src/bin/pergamon-get.rs"
+
 [dependencies]
 pergamon-core.workspace = true
 pergamon-build.workspace = true

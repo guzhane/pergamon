@@ -1,10 +1,12 @@
 //! Core domain types, errors, and configuration for Pergamon.
 
 pub mod config;
+pub mod downloader;
 pub mod error;
 pub mod library;
 pub mod models;
 pub mod pack;
+pub mod publish;
 pub mod taxonomy;
 pub mod vec_sidecar;
 
