@@ -15,6 +15,13 @@
     </form>
   </div>
 
+  {% if let Some(msg) = sync_msg %}
+  <div class="card" role="status" style="margin-bottom: 1.25rem; border-left: 3px solid var(--accent);">
+    <div class="section-label" style="margin-bottom: 0.25rem;">Sneakernet Sync</div>
+    <p style="margin: 0;">{{ msg }}</p>
+  </div>
+  {% endif %}
+
   <div class="metrics-grid" aria-label="Library statistics">
     <div class="metric-card">
       <div class="section-label" style="margin-bottom: 0;">Memory (RSS)</div>
@@ -50,5 +57,25 @@
     {% endfor %}
     {% endif %}
   </div>
+
+  <section class="card" style="margin-top: 1.5rem;" aria-labelledby="sneakernet-sync-heading">
+    <div class="section-label" id="sneakernet-sync-heading">Sneakernet Sync (<code class="mono">.perg-delta</code>)</div>
+    <p class="page-sub" style="margin-bottom: 1rem;">
+      Exchange local wiki articles, public annotations, and public uploads between offline Pergamon boxes via USB drive. Private profiles, PINs, and private notes are never exported.
+    </p>
+    <div style="margin-bottom: 1.25rem;">
+      <a class="btn btn-primary" href="/admin/sync/export">Download <code class="mono">.perg-delta</code> Bundle</a>
+    </div>
+    <form action="/admin/sync/import" method="post" enctype="multipart/form-data" class="profile-form">
+      <div class="form-field">
+        <label class="form-label" for="sync-bundle-file">Import <code class="mono">.perg-delta</code> Bundle</label>
+        <input id="sync-bundle-file" name="file" type="file" accept=".perg-delta,application/octet-stream" class="text-input" required>
+        <span class="form-hint">Verified with BLAKE3 before modifying <code class="mono">library.db</code>. Concurrent wiki edits are preserved side-by-side without losing either author&rsquo;s work.</span>
+      </div>
+      <div>
+        <button type="submit" class="btn">Import Bundle</button>
+      </div>
+    </form>
+  </section>
 </div>
 {% endblock %}

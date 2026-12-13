@@ -7,11 +7,16 @@ use pergamon_core::error::Result;
 use pergamon_core::library::LibraryDb;
 use tokio::net::TcpListener;
 
+pub mod bookmarks_routes;
+pub mod notes_routes;
 pub mod profiles_routes;
 pub mod registry;
 pub mod routes;
 pub mod search;
+pub mod sync_routes;
 pub mod theme;
+pub mod upload_routes;
+pub mod wiki_routes;
 
 /// Starts the Pergamon HTTP server with the given configuration and runs until `Ctrl+C`.
 pub async fn serve(cfg: Config) -> Result<()> {

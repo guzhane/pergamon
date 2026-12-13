@@ -1,8 +1,13 @@
 //! Writable SQLite WAL state database (`library.db`) for local profiles, bookmarks,
 //! reading progress, annotations, local wiki articles, and user uploads.
 
+pub mod annotations;
+pub mod bookmarks;
 pub mod profiles;
 pub mod schema;
+pub mod sync;
+pub mod uploads;
+pub mod wiki;
 
 use std::fmt::Write as _;
 use std::path::Path;

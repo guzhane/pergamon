@@ -10,6 +10,8 @@ use pergamon_build::folder::build_folder_pack;
 use pergamon_build::gutenberg::build_gutenberg_pack;
 use pergamon_build::wikipedia::build_wikipedia_pack;
 use pergamon_core::config::{Config, HardwareProfile};
+use pergamon_core::library::LibraryDb;
+use pergamon_core::library::sync::{ExportOptions, default_source_node, peek_delta_blake3_hex};
 use pergamon_core::pack::types::{MediaTier, PackMetaInput};
 use pergamon_core::pack::verify::verify_pack;
 use pergamon_core::pack::writer::SolidBlockConfig;
@@ -45,6 +47,49 @@ enum Commands {
         #[command(subcommand)]
         source: BuildSource,
     },
+    /// Export or import offline sneakernet .perg-delta sync bundles.
+    Sync {
+        #[command(subcommand)]
+        action: SyncAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SyncAction {
+    /// Export local wiki articles, public annotations, and public uploads to a .perg-delta file.
+    Export(SyncExportArgs),
+    /// Verify and merge a .perg-delta bundle into the local library database.
+    Import(SyncImportArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+struct SyncExportArgs {
+    /// Directory containing library.db and uploads/.
+    #[arg(long, value_name = "DIR")]
+    data: PathBuf,
+
+    /// Output .perg-delta bundle file path.
+    #[arg(long, value_name = "FILE")]
+    output: PathBuf,
+
+    /// Optional ISO-8601 UTC timestamp lower bound (export only records updated since this time).
+    #[arg(long, value_name = "ISO8601")]
+    since: Option<String>,
+
+    /// Exclude public uploaded files from the exported bundle.
+    #[arg(long)]
+    no_uploads: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+struct SyncImportArgs {
+    /// Directory containing library.db and uploads/.
+    #[arg(long, value_name = "DIR")]
+    data: PathBuf,
+
+    /// Input .perg-delta bundle file path.
+    #[arg(long, value_name = "FILE")]
+    input: PathBuf,
 }
 
 #[derive(Subcommand, Debug)]
@@ -371,6 +416,58 @@ fn build_pack(source: BuildSource) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn run_sync(action: SyncAction) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        SyncAction::Export(args) => {
+            let db_path = args.data.join("library.db");
+            let uploads_dir = args.data.join("uploads");
+            let db = LibraryDb::open(&db_path)?;
+            let opts = ExportOptions {
+                since: args.since,
+                include_uploads: !args.no_uploads,
+                source_node: default_source_node(),
+            };
+            let report = db.export_delta(&uploads_dir, &args.output, &opts)?;
+            println!(
+                "Exported {} (bundle_id={}, articles={}, revisions={}, annotations={}, uploads={}, bytes={})",
+                args.output.display(),
+                report.bundle_id,
+                report.articles_exported,
+                report.revisions_exported,
+                report.annotations_exported,
+                report.uploads_exported,
+                report.bytes_written,
+            );
+            println!("BLAKE3: {}", report.blake3_hex);
+        }
+        SyncAction::Import(args) => {
+            let db_path = args.data.join("library.db");
+            let uploads_dir = args.data.join("uploads");
+            let db = LibraryDb::open(&db_path)?;
+            let report = db.import_delta(&uploads_dir, &args.input)?;
+            let mut header = [0u8; pergamon_core::library::sync::PERG_DELTA_HEADER_LEN];
+            let digest = std::fs::File::open(&args.input)
+                .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header))
+                .ok()
+                .and_then(|()| peek_delta_blake3_hex(&header).ok())
+                .unwrap_or_else(|| "unknown".to_owned());
+            println!(
+                "Imported {} (bundle_id={}, articles_added={}, articles_updated={}, conflicts={}, revisions_added={}, annotations_added={}, uploads_added={})",
+                args.input.display(),
+                report.bundle_id,
+                report.articles_added,
+                report.articles_updated,
+                report.conflicts_created,
+                report.revisions_added,
+                report.annotations_added,
+                report.uploads_added,
+            );
+            println!("BLAKE3: {digest}");
+        }
+    }
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Commands::Serve(args) => {
@@ -407,6 +504,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         },
         Commands::Verify { path } => verify_path(&path)?,
         Commands::Build { source } => build_pack(source)?,
+        Commands::Sync { action } => run_sync(action)?,
     }
 
     Ok(())
@@ -647,6 +745,80 @@ mod tests {
     fn rejects_unknown_profile() {
         let res = Cli::try_parse_from(["pergamon", "config", "show", "--profile", "pi99"]);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn parses_sync_export_defaults_and_flags() {
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "sync",
+            "export",
+            "--data",
+            "/var/lib/pergamon",
+            "--output",
+            "/mnt/usb/delta.perg-delta",
+        ])
+        .expect("parse sync export defaults");
+
+        match cli.command {
+            Commands::Sync {
+                action: SyncAction::Export(args),
+            } => {
+                assert_eq!(args.data, PathBuf::from("/var/lib/pergamon"));
+                assert_eq!(args.output, PathBuf::from("/mnt/usb/delta.perg-delta"));
+                assert_eq!(args.since, None);
+                assert!(!args.no_uploads);
+            }
+            other => panic!("expected Sync::Export, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "sync",
+            "export",
+            "--data",
+            "/var/lib/pergamon",
+            "--output",
+            "/mnt/usb/delta.perg-delta",
+            "--since",
+            "2026-12-01T00:00:00Z",
+            "--no-uploads",
+        ])
+        .expect("parse sync export with optional flags");
+
+        match cli.command {
+            Commands::Sync {
+                action: SyncAction::Export(args),
+            } => {
+                assert_eq!(args.since.as_deref(), Some("2026-12-01T00:00:00Z"));
+                assert!(args.no_uploads);
+            }
+            other => panic!("expected Sync::Export, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_sync_import() {
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "sync",
+            "import",
+            "--data",
+            "/var/lib/pergamon",
+            "--input",
+            "/mnt/usb/delta.perg-delta",
+        ])
+        .expect("parse sync import");
+
+        match cli.command {
+            Commands::Sync {
+                action: SyncAction::Import(args),
+            } => {
+                assert_eq!(args.data, PathBuf::from("/var/lib/pergamon"));
+                assert_eq!(args.input, PathBuf::from("/mnt/usb/delta.perg-delta"));
+            }
+            other => panic!("expected Sync::Import, got {other:?}"),
+        }
     }
 
     mod verify_path_tests {

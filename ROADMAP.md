@@ -247,7 +247,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 - **Acceptance Criteria**:
   - Uploading a PDF or EPUB on a Pi 3 indexes it without exceeding RAM limits and makes it readable/searchable immediately.
 
-### `[ ]` PGM-406 — Sneakernet Sync (`.perg-delta` USB Export & Conflict-Safe Import)
+### `[x]` PGM-406 — Sneakernet Sync (`.perg-delta` USB Export & Conflict-Safe Import)
 - **Priority**: `P1` · **Size**: `L` · **Depends on**: `PGM-404`, `PGM-405`
 - **Scope**: Implement `pergamon sync export` and `pergamon sync import` (plus Admin UI upload/download) packaging local wiki articles, revisions, and opted-in public annotations/uploads into a BLAKE3-verified `.perg-delta` bundle with UUIDv7 IDs.
 - **Acceptance Criteria**:

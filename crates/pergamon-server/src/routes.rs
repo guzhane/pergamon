@@ -16,16 +16,19 @@ use serde_json::json;
 use pergamon_core::config::Config;
 use pergamon_core::error::PergamonError;
 use pergamon_core::library::LibraryDb;
+use pergamon_core::library::annotations::{Annotation, apply_inline_highlights};
+use pergamon_core::library::bookmarks::JumpBackInItem;
 use pergamon_core::pack::types::DocumentRecord;
 use pergamon_core::taxonomy::{CIVILIZATION_PILLARS, find_pillar};
 
-use crate::profiles_routes;
 use crate::registry::{MountedPack, PackRegistry};
 use crate::search::{self, FederatedHit, SearchParams};
 use crate::theme::{ARCHIVAL_CSS, LOGO_SVG, MANROPE_700_WOFF2, Theme};
+use crate::{bookmarks_routes, notes_routes, profiles_routes, upload_routes, wiki_routes};
 
 const TOPIC_PAGE_SIZE: usize = 25;
 const RELATED_LIMIT: usize = 6;
+const JUMP_BACK_IN_LIMIT: usize = 6;
 
 /// Shared application state injected into every Axum handler.
 pub struct AppState {
@@ -54,6 +57,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/admin/rescan", post(admin_rescan_handler))
         .route("/health", get(health_handler))
         .merge(profiles_routes::router())
+        .merge(bookmarks_routes::router())
+        .merge(notes_routes::router())
+        .merge(wiki_routes::router())
+        .merge(upload_routes::router())
+        .merge(crate::sync_routes::router())
         .with_state(state)
 }
 
@@ -65,7 +73,36 @@ struct HomeTemplate {
     total_documents: u64,
     pack_count: usize,
     emergency_links: Vec<EmergencyLinkView>,
+    jump_back_in: Vec<JumpBackInView>,
     pillars: Vec<PillarView>,
+}
+
+struct JumpBackInView {
+    pack_id: String,
+    title: String,
+    href: String,
+    status_label: String,
+    list_name: Option<String>,
+}
+
+impl From<JumpBackInItem> for JumpBackInView {
+    fn from(item: JumpBackInItem) -> Self {
+        let target_slug = item.chapter_slug.as_deref().unwrap_or(&item.slug);
+        let href = format!("/read/{}/{}", item.pack_id, target_slug);
+        let status_label = match (item.scroll_percent, item.video_secs) {
+            (Some(pct), _) if pct > 0 => format!("{pct}% read"),
+            (_, Some(secs)) if secs > 0 => format!("Resume {}", format_duration_secs(secs)),
+            (Some(_), _) => "Recently read".to_owned(),
+            (None, _) => String::new(),
+        };
+        Self {
+            pack_id: item.pack_id,
+            title: item.title,
+            href,
+            status_label,
+            list_name: item.list_name,
+        }
+    }
 }
 
 struct EmergencyLinkView {
@@ -102,6 +139,7 @@ struct DocCardView {
     pack_id: String,
     pack_title: String,
     slug: String,
+    href: String,
     title: String,
     author: String,
     doc_type: String,
@@ -114,6 +152,7 @@ impl From<FederatedHit> for DocCardView {
             pack_id: hit.pack_id,
             pack_title: hit.pack_title,
             slug: hit.slug,
+            href: hit.href,
             title: hit.title,
             author: hit.author.unwrap_or_default(),
             doc_type: hit.doc_type.to_string(),
@@ -124,10 +163,12 @@ impl From<FederatedHit> for DocCardView {
 
 impl DocCardView {
     fn from_record(pack: &MountedPack, doc: DocumentRecord) -> Self {
+        let href = format!("/read/{}/{}", pack.pack_id, doc.slug);
         Self {
             pack_id: pack.pack_id.clone(),
             pack_title: pack.reader.meta().title.clone(),
             slug: doc.slug,
+            href,
             title: doc.title,
             author: doc.author.unwrap_or_default(),
             doc_type: doc.doc_type.to_string(),
@@ -162,6 +203,9 @@ struct SubtopicView {
 struct ReadTemplate {
     theme: Theme,
     active_profile: Option<String>,
+    is_signed_in: bool,
+    is_bookmarked: bool,
+    reading_lists: Vec<String>,
     pack_id: String,
     pack_title: String,
     pack_license: String,
@@ -176,7 +220,33 @@ struct ReadTemplate {
     prev_chapter: Option<ChapterLinkView>,
     next_chapter: Option<ChapterLinkView>,
     body_html: String,
+    annotations: Vec<ReaderAnnotationView>,
     related: Vec<DocCardView>,
+}
+
+struct ReaderAnnotationView {
+    annotation_id: String,
+    text_quote: String,
+    note_body: String,
+    color: String,
+    is_public: bool,
+    updated_at: String,
+    is_owner: bool,
+}
+
+impl ReaderAnnotationView {
+    fn from_annotation(ann: Annotation, current_profile_id: Option<&str>) -> Self {
+        let is_owner = current_profile_id == Some(ann.profile_id.as_str());
+        Self {
+            annotation_id: ann.annotation_id,
+            text_quote: ann.text_quote,
+            note_body: ann.note_body,
+            color: ann.color,
+            is_public: ann.is_public,
+            updated_at: ann.updated_at,
+            is_owner,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -212,6 +282,7 @@ struct AdminTemplate {
     rss_mb: String,
     packs_dir: String,
     packs: Vec<AdminPackView>,
+    sync_msg: Option<String>,
 }
 
 struct AdminPackView {
@@ -247,11 +318,32 @@ struct ThemeQueryParams {
     mode: String,
 }
 
+#[derive(Deserialize)]
+struct AdminQueryParams {
+    #[serde(default)]
+    sync_msg: Option<String>,
+}
+
 async fn home_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let theme = theme_from_headers(&headers);
-    let active_profile = profiles_routes::active_profile_name(&state, &headers);
+    let current = profiles_routes::current_profile(&state, &headers);
+    let active_profile = current.as_ref().map(|p| p.display_name.clone());
     let packs = state.registry.list_packs();
     let total_documents = state.registry.total_documents();
+
+    let jump_back_in = match current {
+        Some(ref profile) => match state
+            .library
+            .jump_back_in(&profile.profile_id, JUMP_BACK_IN_LIMIT)
+        {
+            Ok(items) => items.into_iter().map(JumpBackInView::from).collect(),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to load jump back in items");
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
 
     let emergency_links = state
         .config
@@ -286,6 +378,7 @@ async fn home_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
         total_documents,
         pack_count: packs.len(),
         emergency_links,
+        jump_back_in,
         pillars,
     })
 }
@@ -302,8 +395,9 @@ async fn search_handler(
     let doc_type_opt = non_empty(&params.doc_type)
         .and_then(|s| pergamon_core::pack::types::DocType::from_str(&s).ok());
 
-    let hits = search::federated_search(
+    let hits = search::federated_search_with_local(
         &state.registry,
+        &state.library,
         &SearchParams {
             q: params.q.clone(),
             pack: pack_opt,
@@ -415,7 +509,9 @@ async fn read_handler(
     Path((pack_id, slug)): Path<(String, String)>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
-    let active_profile = profiles_routes::active_profile_name(&state, &headers);
+    let current = profiles_routes::current_profile(&state, &headers);
+    let is_signed_in = current.is_some();
+    let active_profile = current.as_ref().map(|p| p.display_name.clone());
     let Some(pack) = state.registry.get(&pack_id) else {
         return not_found_response("Pack not found");
     };
@@ -431,7 +527,64 @@ async fn read_handler(
         Err(err) => return internal_error_response(&err),
     };
     let raw_body_html = String::from_utf8_lossy(&body_bytes);
-    let body_html = strip_leading_matching_h1(&raw_body_html, &doc.title);
+    let stripped_body_html = strip_leading_matching_h1(&raw_body_html, &doc.title);
+
+    let (is_bookmarked, reading_lists) = if let Some(ref profile) = current {
+        let existing_progress = state
+            .library
+            .list_reading_progress(&profile.profile_id, 500)
+            .ok()
+            .and_then(|items| {
+                items
+                    .into_iter()
+                    .find(|p| p.pack_id == pack.pack_id && p.slug == doc.slug)
+            });
+        let (scroll_percent, video_secs) = existing_progress
+            .map(|p| (p.scroll_percent, p.video_secs))
+            .unwrap_or((0, 0));
+        let chapter_slug = doc.parent_doc_id.map(|_| doc.slug.as_str());
+        if let Err(err) = state.library.upsert_reading_progress(
+            &profile.profile_id,
+            &pack.pack_id,
+            &doc.slug,
+            &doc.title,
+            chapter_slug,
+            scroll_percent,
+            video_secs,
+        ) {
+            tracing::warn!(error = %err, "failed to record reading progress");
+        }
+
+        let bookmarked = state
+            .library
+            .is_bookmarked(&profile.profile_id, &pack.pack_id, &doc.slug)
+            .unwrap_or(false);
+        let lists = state
+            .library
+            .list_reading_list_names(&profile.profile_id)
+            .unwrap_or_default();
+        (bookmarked, lists)
+    } else {
+        (false, Vec::new())
+    };
+
+    let current_profile_id = current.as_ref().map(|p| p.profile_id.as_str());
+    let raw_annotations = match state.library.list_annotations_for_doc(
+        current_profile_id.unwrap_or(""),
+        &pack.pack_id,
+        &doc.slug,
+    ) {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to load document annotations");
+            Vec::new()
+        }
+    };
+    let body_html = apply_inline_highlights(&stripped_body_html, &raw_annotations);
+    let annotations = raw_annotations
+        .into_iter()
+        .map(|ann| ReaderAnnotationView::from_annotation(ann, current_profile_id))
+        .collect();
 
     let toc: Vec<TocItemView> = doc
         .toc_json
@@ -457,6 +610,9 @@ async fn read_handler(
     render_template(&ReadTemplate {
         theme,
         active_profile,
+        is_signed_in,
+        is_bookmarked,
+        reading_lists,
         pack_id: pack.pack_id,
         pack_title: meta.title.clone(),
         pack_license: meta.license.clone(),
@@ -471,6 +627,7 @@ async fn read_handler(
         prev_chapter,
         next_chapter,
         body_html,
+        annotations,
         related,
     })
 }
@@ -615,11 +772,29 @@ async fn theme_handler(headers: HeaderMap, Query(params): Query<ThemeQueryParams
     response
 }
 
-async fn admin_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+async fn admin_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<AdminQueryParams>,
+) -> Response {
     let theme = theme_from_headers(&headers);
     let active_profile = profiles_routes::active_profile_name(&state, &headers);
     let mounted = state.registry.list_packs();
     let total_documents = state.registry.total_documents();
+    let sync_msg = query.sync_msg.and_then(|raw| {
+        let cleaned: String = raw
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(300)
+            .collect();
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    });
 
     let packs = mounted
         .iter()
@@ -646,6 +821,7 @@ async fn admin_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -
         rss_mb: read_process_rss_mb(),
         packs_dir: state.registry.packs_dir().display().to_string(),
         packs,
+        sync_msg,
     })
 }
 
@@ -956,6 +1132,17 @@ fn safe_same_origin_redirect(headers: &HeaderMap) -> String {
     }
 
     "/".to_owned()
+}
+
+fn format_duration_secs(secs: u64) -> String {
+    let hours = secs / 3600;
+    let mins = (secs % 3600) / 60;
+    let rem = secs % 60;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{rem:02}")
+    } else {
+        format!("{mins}:{rem:02}")
+    }
 }
 
 fn format_bytes_human(bytes: u64) -> String {
@@ -1583,6 +1770,321 @@ mod tests {
         assert!(guest_page.body_str().contains("Guest Reader"));
         assert!(guest_page.body_str().contains("Quick switch"));
         assert!(guest_page.body_str().contains("theme-dark"));
+
+        server_task.abort();
+    }
+
+    async fn send_raw_http(addr: std::net::SocketAddr, request: &[u8]) -> HttpResponse {
+        let mut stream = TcpStream::connect(addr).await.expect("connect to server");
+        stream.write_all(request).await.expect("write raw request");
+
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.expect("read response");
+
+        let split_pos = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP header terminator");
+        let head = std::str::from_utf8(&buf[..split_pos]).expect("utf-8 headers");
+        let body = buf[split_pos + 4..].to_vec();
+
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next().expect("status line");
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .expect("status code")
+            .parse()
+            .expect("numeric status code");
+
+        let headers = lines
+            .filter_map(|line| {
+                line.split_once(':')
+                    .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+            })
+            .collect();
+
+        HttpResponse {
+            status,
+            headers,
+            body,
+        }
+    }
+
+    #[tokio::test]
+    async fn home_jump_back_in_shows_only_after_real_bookmark_or_progress() {
+        let guard = TempDirGuard::new("jump_back");
+        build_two_test_packs(&guard.path);
+        let (addr, server_task) = spawn_test_server(&guard.path).await;
+
+        // 1. Anonymous home has no Jump Back In strip, and exposes Wave 2 nav links.
+        let anon_home = send_http(addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert_eq!(anon_home.status, 200);
+        let anon_html = anon_home.body_str();
+        assert!(!anon_html.contains("Jump Back In"));
+        assert!(!anon_html.contains("jump-back-grid"));
+        assert!(anon_html.contains("href=\"/wiki\""));
+        assert!(anon_html.contains("href=\"/upload\""));
+        assert!(anon_html.contains("href=\"/bookmarks\""));
+        assert!(anon_html.contains("href=\"/notes\""));
+        assert!(!anon_html.contains("<script"));
+
+        // 2. Freshly signed-in profile with no bookmarks or progress still has no Jump Back In tiles.
+        let create = post_form(
+            addr,
+            "/profiles/create",
+            "username=linus&display_name=Linus&pin=",
+            None,
+        )
+        .await;
+        assert_eq!(create.status, 303);
+        let cookie = extract_cookie_pair(create.header("set-cookie").expect("session cookie"));
+
+        let empty_home = send_http(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(empty_home.status, 200);
+        assert!(!empty_home.body_str().contains("Jump Back In"));
+        assert!(!empty_home.body_str().contains("jump-back-grid"));
+
+        // 3. Adding a real bookmark makes Jump Back In appear on home.
+        let add_bm = post_form(
+            addr,
+            "/bookmarks/add",
+            "pack_id=agri-pack&slug=sand-filtration&title=Biosand+Water+Filtration&list_name=Water&redirect_to=%2Fread%2Fagri-pack%2Fsand-filtration",
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(add_bm.status, 303);
+        assert_eq!(
+            add_bm.header("location"),
+            Some("/read/agri-pack/sand-filtration")
+        );
+
+        let home_after_bm = send_http(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(home_after_bm.status, 200);
+        let html_bm = home_after_bm.body_str();
+        assert!(html_bm.contains("Jump Back In"));
+        assert!(html_bm.contains("jump-back-grid"));
+        assert!(html_bm.contains("Biosand Water Filtration"));
+        assert!(html_bm.contains("/read/agri-pack/sand-filtration"));
+
+        // 4. Opening a reader page while signed in records reading progress and preserves existing scroll%.
+        let set_prog = post_form(
+            addr,
+            "/progress/update",
+            "pack_id=med-pack&slug=wound-irrigation&title=Emergency+Wound+Water+Care&scroll_percent=65&video_secs=0&redirect_to=%2F",
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(set_prog.status, 303);
+
+        let read_signed = send_http(
+            addr,
+            &format!(
+                "GET /read/med-pack/wound-irrigation HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(read_signed.status, 200);
+        assert!(read_signed.body_str().contains("action=\"/bookmarks/add\""));
+        assert!(read_signed.body_str().contains("action=\"/notes/add\""));
+
+        let home_after_read = send_http(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(home_after_read.status, 200);
+        let html_prog = home_after_read.body_str();
+        assert!(html_prog.contains("Emergency Wound Water Care"));
+        assert!(html_prog.contains("65% read"));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn reader_renders_inline_highlights_and_respects_privacy() {
+        let guard = TempDirGuard::new("highlights");
+        build_two_test_packs(&guard.path);
+        let (addr, server_task) = spawn_test_server(&guard.path).await;
+
+        let create = post_form(
+            addr,
+            "/profiles/create",
+            "username=curie&display_name=Marie+Curie&pin=",
+            None,
+        )
+        .await;
+        assert_eq!(create.status, 303);
+        let cookie = extract_cookie_pair(create.header("set-cookie").expect("session cookie"));
+
+        // 1. Add a private green highlight.
+        let add_private = post_form(
+            addr,
+            "/notes/add",
+            "pack_id=med-pack&slug=wound-irrigation&doc_title=Emergency+Wound+Water+Care&text_quote=clean+boiled+water&note_body=Boil+before+use&color=green&redirect_to=%2Fread%2Fmed-pack%2Fwound-irrigation",
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(add_private.status, 303);
+        assert_eq!(
+            add_private.header("location"),
+            Some("/read/med-pack/wound-irrigation")
+        );
+
+        // Signed-in owner sees inline <mark class="hl hl-green"> and note.
+        let owner_read = send_http(
+            addr,
+            &format!(
+                "GET /read/med-pack/wound-irrigation HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(owner_read.status, 200);
+        let owner_html = owner_read.body_str();
+        assert!(owner_html.contains("<mark class=\"hl hl-green\""));
+        assert!(owner_html.contains("Boil before use"));
+        assert!(!owner_html.contains("<script"));
+
+        // Anonymous reader does NOT see private highlight or note.
+        let anon_read1 = send_http(
+            addr,
+            "GET /read/med-pack/wound-irrigation HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(anon_read1.status, 200);
+        let anon_html1 = anon_read1.body_str();
+        assert!(!anon_html1.contains("<mark class=\"hl hl-green\""));
+        assert!(!anon_html1.contains("Boil before use"));
+
+        // 2. Add a public rose highlight -> anonymous reader sees it inline.
+        let add_public = post_form(
+            addr,
+            "/notes/add",
+            "pack_id=med-pack&slug=wound-irrigation&doc_title=Emergency+Wound+Water+Care&text_quote=wound+irrigation&note_body=Community+field+tip&color=rose&is_public=1&redirect_to=%2Fread%2Fmed-pack%2Fwound-irrigation",
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(add_public.status, 303);
+
+        let anon_read2 = send_http(
+            addr,
+            "GET /read/med-pack/wound-irrigation HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(anon_read2.status, 200);
+        let anon_html2 = anon_read2.body_str();
+        assert!(anon_html2.contains("<mark class=\"hl hl-rose\""));
+        assert!(anon_html2.contains("Community field tip"));
+        assert!(!anon_html2.contains("Boil before use"));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn unified_search_returns_pack_local_wiki_and_upload_hits() {
+        let guard = TempDirGuard::new("unified_search");
+        build_two_test_packs(&guard.path);
+        let (addr, server_task) = spawn_test_server(&guard.path).await;
+
+        // 1. Create a Local Wiki article via mounted POST /wiki/new.
+        let wiki_create = post_form(
+            addr,
+            "/wiki/new",
+            "title=Cistern+Water+Checklist&taxonomy=agriculture&body_md=Inspect+the+cistern+water+valve+weekly.&change_note=Initial",
+            None,
+        )
+        .await;
+        assert_eq!(wiki_create.status, 303);
+        let wiki_loc = wiki_create
+            .header("location")
+            .expect("wiki redirect")
+            .to_owned();
+        assert_eq!(wiki_loc, "/wiki/cistern-water-checklist");
+
+        // 2. Upload a Markdown file via mounted POST /upload.
+        let boundary = "----PergamonUnifiedSearchBoundary123";
+        let mut mp_body = Vec::new();
+        mp_body.extend_from_slice(
+            format!(
+                "--{boundary}\r\n\
+                 Content-Disposition: form-data; name=\"title\"\r\n\r\n\
+                 Well Water Pump Diagram\r\n\
+                 --{boundary}\r\n\
+                 Content-Disposition: form-data; name=\"taxonomy\"\r\n\r\n\
+                 engineering\r\n\
+                 --{boundary}\r\n\
+                 Content-Disposition: form-data; name=\"file\"; filename=\"well_water_pump.md\"\r\n\
+                 Content-Type: text/markdown\r\n\r\n\
+                 # Well Water Pump\n\nPrime the hand pump with clean water before pumping.\r\n\
+                 --{boundary}--\r\n"
+            )
+            .as_bytes(),
+        );
+        let mut mp_req = format!(
+            "POST /upload HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Content-Type: multipart/form-data; boundary={boundary}\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            mp_body.len()
+        )
+        .into_bytes();
+        mp_req.extend_from_slice(&mp_body);
+
+        let upload_resp = send_raw_http(addr, &mp_req).await;
+        assert_eq!(upload_resp.status, 303);
+        let upload_loc = upload_resp
+            .header("location")
+            .expect("upload redirect")
+            .to_owned();
+        assert!(upload_loc.starts_with("/uploads/"));
+
+        // 3. Unified GET /search?q=water merges pack docs, wiki article, and uploaded file.
+        let search = send_http(
+            addr,
+            "GET /search?q=water HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(search.status, 200);
+        let html = search.body_str();
+        assert!(html.contains("href=\"/read/med-pack/wound-irrigation\""));
+        assert!(html.contains("href=\"/read/agri-pack/sand-filtration\""));
+        assert!(html.contains(&format!("href=\"{wiki_loc}\"")));
+        assert!(html.contains("Cistern Water Checklist"));
+        assert!(html.contains(&format!("href=\"{upload_loc}\"")));
+        assert!(html.contains("Well Water Pump Diagram"));
+
+        // 4. Pack filter for local wiki returns only the wiki hit.
+        let wiki_filter = send_http(
+            addr,
+            "GET /search?q=water&pack=wiki HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(wiki_filter.status, 200);
+        let wiki_html = wiki_filter.body_str();
+        assert!(wiki_html.contains(&format!("href=\"{wiki_loc}\"")));
+        assert!(!wiki_html.contains("href=\"/read/med-pack/wound-irrigation\""));
+        assert!(!wiki_html.contains(&format!("href=\"{upload_loc}\"")));
+
+        // 5. Pack filter for uploads returns only the uploaded file hit.
+        let upload_filter = send_http(
+            addr,
+            "GET /search?q=water&pack=uploads HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(upload_filter.status, 200);
+        let upload_html = upload_filter.body_str();
+        assert!(upload_html.contains(&format!("href=\"{upload_loc}\"")));
+        assert!(!upload_html.contains(&format!("href=\"{wiki_loc}\"")));
+        assert!(!upload_html.contains("href=\"/read/med-pack/wound-irrigation\""));
 
         server_task.abort();
     }
