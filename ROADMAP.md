@@ -234,7 +234,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 - **Acceptance Criteria**:
   - Users can add, edit, delete, and search their own margin notes and highlights.
 
-### `[ ]` PGM-404 — Post-Collapse Local Wiki & Field Notes (With Revision History)
+### `[x]` PGM-404 — Post-Collapse Local Wiki & Field Notes (With Revision History)
 - **Priority**: `P1` · **Size**: `L` · **Depends on**: `PGM-401`, `PGM-302`
 - **Scope**: Build `/wiki` Markdown authoring UI with append-only revision history (`wiki_revisions`), taxonomy tagging, diff/history view, and live indexing into `library.db`'s FTS5 table so local community knowledge appears in unified search.
 - **Acceptance Criteria**:

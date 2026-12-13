@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+
+{% block title %}History: {{ article.title }} · Field Notes · Pergamon{% endblock %}
+
+{% block content %}
+<div class="wrap">
+  <nav class="breadcrumb" aria-label="Breadcrumb">
+    <a href="/">Library</a>
+    <span>/</span>
+    <a href="/wiki">Field Notes</a>
+    <span>/</span>
+    <a href="/wiki/{{ article.slug }}">{{ article.title }}</a>
+    <span>/</span>
+    <span>History</span>
+  </nav>
+
+  <div class="page-head">
+    <div>
+      <h1 class="page-title">Revision History</h1>
+      <p class="page-sub">{{ article.title }} &middot; <span class="num">{{ total_revisions }}</span> immutable revision{% if total_revisions != 1 %}s{% endif %}{% if truncated_history %} (showing latest <span class="num">{{ revisions.len() }}</span>){% endif %}.</p>
+    </div>
+    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+      <a class="btn btn-sm" href="/wiki/{{ article.slug }}">&larr; View Article</a>
+      <a class="btn btn-sm btn-primary" href="/wiki/{{ article.slug }}/edit">Edit</a>
+    </div>
+  </div>
+
+  {% if article.has_conflict %}
+  <div class="form-alert" role="alert">
+    <strong>Sync conflict active:</strong> Restoring a revision or saving a new edit resolves the conflict while preserving all revisions in append-only history.
+  </div>
+  {% endif %}
+
+  <section class="card" style="margin-bottom: 22px;" aria-labelledby="diff-heading">
+    <div class="section-label" id="diff-heading">{{ compare_label }}</div>
+    {% if compare_diff.is_empty() %}
+    <p class="muted" style="font-size: 0.875rem;">No line differences between these revisions.</p>
+    {% else %}
+    <div class="mono" style="border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-x: auto; font-size: 0.8125rem; line-height: 1.5; background: var(--bg);">
+      {% for line in compare_diff %}
+      {% if line.kind == "hunk" %}
+      <div style="padding: 3px 10px; background: var(--surface-subtle); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); color: var(--ink-muted); font-style: italic;">{{ line.prefix }} {{ line.text }}</div>
+      {% else %}
+      <div style="padding: 2px 10px; white-space: pre-wrap; word-break: break-word;{% if line.kind == "added" %} background: var(--ok-soft); border-left: 3px solid var(--ok); color: var(--ink);{% else if line.kind == "removed" %} background: var(--emergency-soft); border-left: 3px solid var(--emergency); color: var(--ink);{% else %} border-left: 3px solid transparent; color: var(--ink-secondary);{% endif %}">{{ line.prefix }} {{ line.text }}</div>
+      {% endif %}
+      {% endfor %}
+    </div>
+    {% endif %}
+  </section>
+
+  <section class="card" aria-labelledby="timeline-heading">
+    <div class="section-label" id="timeline-heading">Revision Timeline (Newest First)</div>
+    {% for rev in revisions %}
+    <div style="padding: 14px 0; border-bottom: 1px solid var(--border);">
+      <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap;">
+        <div>
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+            <span class="mono" style="font-weight: 600;">{{ rev.short_id }}</span>
+            {% if rev.is_current %}
+            <span class="pill pill-ok">Current</span>
+            {% endif %}
+            {% if rev.is_conflict %}
+            <span class="pill" style="background: var(--emergency-soft); border-color: var(--emergency-border); color: var(--emergency);">Conflict Branch</span>
+            {% endif %}
+            {% if rev.is_compared %}
+            <span class="pill">Comparing</span>
+            {% endif %}
+            <span style="font-size: 0.875rem; font-weight: 500;">{{ rev.change_note }}</span>
+          </div>
+          <div style="font-size: 0.8125rem; color: var(--ink-muted); margin-top: 4px;">
+            <span>By {{ rev.author_name }}</span>
+            &middot;
+            <span class="mono">{{ rev.created_at }}</span>
+          </div>
+        </div>
+
+        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+          {% if !rev.is_current %}
+          <a class="btn btn-sm" href="/wiki/{{ article.slug }}/history?compare={{ rev.rev_id }}">Compare vs Current</a>
+          <form action="/wiki/{{ article.slug }}/restore/{{ rev.rev_id }}" method="post">
+            <button type="submit" class="btn btn-sm">Restore</button>
+          </form>
+          {% endif %}
+        </div>
+      </div>
+    </div>
+    {% endfor %}
+  </section>
+</div>
+{% endblock %}

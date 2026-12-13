@@ -15,9 +15,12 @@
       <input type="hidden" name="taxon" value="{{ selected_taxon }}">
 
       <div class="sb-section">
-        <label class="sb-label" for="facet-pack">Mounted Pack</label>
+        <label class="sb-label" for="facet-pack">Source / Pack</label>
         <select class="sb-select" id="facet-pack" name="pack">
-          <option value="">All mounted packs</option>
+          <option value="">All sources</option>
+          <option value="local"{% if selected_pack == "local" %} selected{% endif %}>Local (Field Notes &amp; Uploads)</option>
+          <option value="wiki"{% if selected_pack == "wiki" %} selected{% endif %}>Field Notes (Local Wiki)</option>
+          <option value="uploads"{% if selected_pack == "uploads" %} selected{% endif %}>Local Uploads</option>
           {% for p in packs %}
           <option value="{{ p.pack_id }}"{% if p.pack_id == selected_pack %} selected{% endif %}>{{ p.title }}</option>
           {% endfor %}
@@ -72,7 +75,7 @@
           <span>{{ hit.author }}</span>
           {% endif %}
         </div>
-        <h2 class="catalog-title"><a href="/read/{{ hit.pack_id }}/{{ hit.slug }}">{{ hit.title }}</a></h2>
+        <h2 class="catalog-title"><a href="{{ hit.href }}">{{ hit.title }}</a></h2>
         {% if !hit.summary.is_empty() %}
         <p class="catalog-excerpt">{{ hit.summary }}</p>
         {% endif %}

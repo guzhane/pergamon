@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+
+{% block title %}{{ article.title }} · Field Notes · Pergamon{% endblock %}
+
+{% block content %}
+<div class="wrap">
+  <nav class="breadcrumb" aria-label="Breadcrumb">
+    <a href="/">Library</a>
+    <span>/</span>
+    <a href="/wiki">Field Notes</a>
+    <span>/</span>
+    <span>{{ article.title }}</span>
+  </nav>
+
+  {% if article.has_conflict %}
+  <div class="form-alert" role="alert">
+    <strong>Sync conflict detected:</strong> Conflicting edits were merged from another node. Review the <a href="/wiki/{{ article.slug }}/history">revision history</a> or <a href="/wiki/{{ article.slug }}/edit">edit this article</a> to resolve and clear this notice.
+  </div>
+  {% endif %}
+
+  <article class="reader-sheet">
+    <div class="reader-top">
+      <span class="mono" style="font-size: 0.75rem; color: var(--ink-muted);">/wiki/{{ article.slug }} &middot; rev {{ rev_short_id }}</span>
+      <div class="reader-top-actions">
+        <a class="btn btn-sm" href="/wiki">&larr; All Notes</a>
+        <a class="btn btn-sm" href="/wiki/{{ article.slug }}/history">History ({{ revision_count }})</a>
+        <a class="btn btn-sm btn-primary" href="/wiki/{{ article.slug }}/edit">Edit</a>
+      </div>
+    </div>
+
+    <header class="reader-header">
+      <h1 class="reader-title">{{ article.title }}</h1>
+      <div class="reader-meta">
+        <span class="pill pill-ok">Local Field Note</span>
+        <span class="pill">By {{ revision.author_name }}</span>
+        <span class="pill mono">Updated {{ article.updated_at }}</span>
+        {% for t in article.taxonomy %}
+        <a class="pill" href="/topic/{{ t }}">{{ t }}</a>
+        {% endfor %}
+      </div>
+    </header>
+
+    <div class="prose">{{ body_html|safe }}</div>
+
+    <footer style="margin-top: 32px; padding-top: 16px; border-top: 1px solid var(--border); font-size: 0.8125rem; color: var(--ink-muted); display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
+      <span>Latest note: {{ revision.change_note }}</span>
+      <span class="mono">Created {{ article.created_at }}</span>
+    </footer>
+  </article>
+</div>
+{% endblock %}
+
+{% block print_footer %}Pergamon Local Field Note · /wiki/{{ article.slug }} · Author: {{ revision.author_name }} · Rev: {{ rev_short_id }} · Updated: {{ article.updated_at }}{% endblock %}

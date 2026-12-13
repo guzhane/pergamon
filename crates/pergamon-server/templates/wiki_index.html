@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+
+{% block title %}Field Notes &amp; Local Wiki · Pergamon{% endblock %}
+
+{% block content %}
+<div class="wrap">
+  <div class="page-head">
+    <div>
+      <h1 class="page-title">Field Notes &amp; Local Wiki</h1>
+      <p class="page-sub">Locally authored, revisioned community knowledge stored in this node&rsquo;s library database and indexed for offline search.</p>
+    </div>
+    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+      <a class="btn btn-sm" href="/">&larr; Library</a>
+      <a class="btn btn-primary" href="/wiki/new">+ New Field Note</a>
+    </div>
+  </div>
+
+  {% if articles.is_empty() %}
+  <div class="card">
+    <div class="section-label">No Field Notes Yet</div>
+    <p class="empty-state" style="padding: 8px 0 16px;">Record local procedures, water sources, repair logs, or community updates. Anyone on this node can author notes even without signing in.</p>
+    <a class="btn btn-primary" href="/wiki/new">Create First Field Note</a>
+  </div>
+  {% else %}
+  <div class="section-label"><span class="num">{{ articles.len() }}</span> Local Article{% if articles.len() != 1 %}s{% endif %}</div>
+  <div class="catalog-list">
+    {% for a in articles %}
+    <article class="catalog-item">
+      <div class="catalog-meta">
+        <span>/wiki/{{ a.slug }}</span>
+        <span>&middot;</span>
+        <span>Updated {{ a.updated_at }}</span>
+        {% if a.has_conflict %}
+        <span class="pill" style="background: var(--emergency-soft); border-color: var(--emergency-border); color: var(--emergency);">Sync Conflict</span>
+        {% endif %}
+      </div>
+      <h2 class="catalog-title">
+        <a href="/wiki/{{ a.slug }}">{{ a.title }}</a>
+      </h2>
+      {% if !a.summary.is_empty() %}
+      <p class="catalog-excerpt">{{ a.summary }}</p>
+      {% endif %}
+      {% if !a.taxonomy.is_empty() %}
+      <div class="reader-meta" style="margin-top: 10px;">
+        {% for t in a.taxonomy %}
+        <a class="pill" href="/topic/{{ t }}">{{ t }}</a>
+        {% endfor %}
+      </div>
+      {% endif %}
+    </article>
+    {% endfor %}
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

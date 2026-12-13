@@ -1,0 +1,93 @@
+{% extends "base.html" %}
+
+{% block title %}{% if is_edit %}Edit: {{ title }}{% else %}New Field Note{% endif %} · Pergamon{% endblock %}
+
+{% block content %}
+<div class="wrap">
+  <nav class="breadcrumb" aria-label="Breadcrumb">
+    <a href="/">Library</a>
+    <span>/</span>
+    <a href="/wiki">Field Notes</a>
+    {% if is_edit %}
+    <span>/</span>
+    <a href="/wiki/{{ slug }}">{{ title }}</a>
+    <span>/</span>
+    <span>Edit</span>
+    {% else %}
+    <span>/</span>
+    <span>New</span>
+    {% endif %}
+  </nav>
+
+  <div class="page-head">
+    <div>
+      <h1 class="page-title">{% if is_edit %}Edit Field Note{% else %}New Field Note{% endif %}</h1>
+      <p class="page-sub">{% if is_edit %}Saving appends a new immutable revision while preserving all prior history.{% else %}Write in Markdown. Tables, strikethrough, and task lists are supported; raw HTML is escaped for safety.{% endif %}</p>
+    </div>
+    {% if is_edit %}
+    <a class="btn btn-sm" href="/wiki/{{ slug }}">&larr; Cancel</a>
+    {% else %}
+    <a class="btn btn-sm" href="/wiki">&larr; Back to Field Notes</a>
+    {% endif %}
+  </div>
+
+  {% if let Some(err) = error %}
+  <div class="form-alert" role="alert">{{ err }}</div>
+  {% endif %}
+
+  <section class="card">
+    <form action="{% if is_edit %}/wiki/{{ slug }}/edit{% else %}/wiki/new{% endif %}" method="post" class="profile-form">
+      <div class="form-field">
+        <label class="form-label" for="wiki-title">Title</label>
+        <input id="wiki-title" name="title" type="text" class="text-input" required maxlength="200" value="{{ title }}" placeholder="e.g. Community Cistern Chlorination Schedule">
+      </div>
+
+      {% if !is_edit %}
+      <div class="form-field">
+        <label class="form-label" for="wiki-slug">URL Slug (optional)</label>
+        <input id="wiki-slug" name="slug" type="text" class="text-input mono" maxlength="80" value="{{ slug }}" placeholder="auto-generated-from-title">
+        <span class="form-hint">Leave blank to auto-generate lowercase ASCII kebab-case from the title.</span>
+      </div>
+      {% else %}
+      <div class="form-field">
+        <span class="form-label">URL Slug</span>
+        <div class="mono" style="font-size: 0.875rem; color: var(--ink-secondary);">/wiki/{{ slug }}</div>
+      </div>
+      {% endif %}
+
+      <div class="form-field">
+        <label class="form-label" for="wiki-taxonomy">Taxonomy Tags (comma-separated, optional)</label>
+        <input id="wiki-taxonomy" name="taxonomy" type="text" class="text-input" maxlength="400" value="{{ taxonomy_csv }}" placeholder="e.g. agriculture/water, medicine/sanitation, local">
+        <span class="form-hint">Canonical pillars: {% for p_slug in pillar_hints %}<span class="mono">{{ p_slug }}</span>{% if !loop.last %}, {% endif %}{% endfor %}.</span>
+      </div>
+
+      <div class="form-field">
+        <label class="form-label" for="wiki-body">Content (Markdown)</label>
+        <textarea id="wiki-body" name="body_md" class="text-input mono" rows="16" maxlength="262144" style="line-height: 1.55; resize: vertical;" placeholder="# Overview&#10;&#10;Document steps, measurements, or checklists here...">{{ body_md }}</textarea>
+      </div>
+
+      <div class="profile-grid">
+        <div class="form-field">
+          <label class="form-label" for="wiki-change-note">Change Note</label>
+          <input id="wiki-change-note" name="change_note" type="text" class="text-input" maxlength="200" value="{{ change_note }}" placeholder="{% if is_edit %}Describe what changed in this revision{% else %}Initial field note{% endif %}">
+        </div>
+
+        <div class="form-field">
+          <label class="form-label" for="wiki-author">Author Attribution (optional)</label>
+          <input id="wiki-author" name="author_name" type="text" class="text-input" maxlength="80" value="{{ author_name }}" placeholder="{{ author_placeholder }}">
+          <span class="form-hint">Defaults to {{ author_placeholder }} if left blank.</span>
+        </div>
+      </div>
+
+      <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+        <button type="submit" class="btn btn-primary">{% if is_edit %}Save Revision{% else %}Publish Field Note{% endif %}</button>
+        {% if is_edit %}
+        <a class="btn" href="/wiki/{{ slug }}">Cancel</a>
+        {% else %}
+        <a class="btn" href="/wiki">Cancel</a>
+        {% endif %}
+      </div>
+    </form>
+  </section>
+</div>
+{% endblock %}

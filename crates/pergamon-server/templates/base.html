@@ -29,6 +29,8 @@
       <div class="topbar-right">
         <nav class="nav-desktop" aria-label="Primary navigation">
           <a class="nav-btn" href="/" {% block nav_library_current %}{% endblock %}>Library</a>
+          <a class="nav-btn" href="/wiki" {% block nav_wiki_current %}{% endblock %}>Field Notes</a>
+          <a class="nav-btn" href="/upload" {% block nav_upload_current %}{% endblock %}>Upload</a>
           <a class="nav-btn" href="/admin" {% block nav_admin_current %}{% endblock %}>Admin</a>
         </nav>
 
@@ -47,6 +49,19 @@
               <a class="theme-opt{% if theme.as_str() == "dark" %} is-active{% endif %}" href="/theme?mode=dark"{% if theme.as_str() == "dark" %} aria-current="true"{% endif %}>Night</a>
               <a class="theme-opt{% if theme.as_str() == "eink" %} is-active{% endif %}" href="/theme?mode=eink"{% if theme.as_str() == "eink" %} aria-current="true"{% endif %}>E-Ink</a>
             </div>
+            <hr class="dropdown-divider">
+            <a class="dropdown-item" href="/bookmarks">
+              <span>Bookmarks</span>
+            </a>
+            <a class="dropdown-item" href="/notes">
+              <span>My Notes</span>
+            </a>
+            <a class="dropdown-item" href="/wiki">
+              <span>Field Notes</span>
+            </a>
+            <a class="dropdown-item" href="/upload">
+              <span>Upload File</span>
+            </a>
             <hr class="dropdown-divider">
             <a class="dropdown-item" href="/profiles">
               <span>Profiles</span>

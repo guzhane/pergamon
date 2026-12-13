@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 
+use pergamon_core::library::LibraryDb;
+use pergamon_core::library::wiki::LocalSearchHit;
 use pergamon_core::pack::types::{DocType, DocumentRecord, SearchHit};
 
 use crate::registry::{MountedPack, PackRegistry};
@@ -42,10 +44,12 @@ pub struct FederatedHit {
     pub doc_type: DocType,
     pub summary: Option<String>,
     pub score: f64,
+    pub href: String,
 }
 
 impl FederatedHit {
     fn from_search_hit(pack: &MountedPack, hit: SearchHit) -> Self {
+        let href = format!("/read/{}/{}", pack.pack_id, hit.slug);
         Self {
             pack_id: pack.pack_id.clone(),
             pack_title: pack.reader.meta().title.clone(),
@@ -56,10 +60,12 @@ impl FederatedHit {
             doc_type: hit.doc_type,
             summary: hit.summary,
             score: hit.score,
+            href,
         }
     }
 
     fn from_document(pack: &MountedPack, doc: DocumentRecord, score: f64) -> Self {
+        let href = format!("/read/{}/{}", pack.pack_id, doc.slug);
         Self {
             pack_id: pack.pack_id.clone(),
             pack_title: pack.reader.meta().title.clone(),
@@ -70,6 +76,41 @@ impl FederatedHit {
             doc_type: doc.doc_type,
             summary: doc.summary,
             score,
+            href,
+        }
+    }
+
+    fn from_local_hit(hit: LocalSearchHit) -> Self {
+        let (pack_id, pack_title, href) = match hit.kind.as_str() {
+            "wiki" => (
+                "wiki".to_owned(),
+                "Field Notes (Local Wiki)".to_owned(),
+                format!("/wiki/{}", hit.slug),
+            ),
+            "upload" => (
+                "uploads".to_owned(),
+                "Local Uploads".to_owned(),
+                format!("/uploads/{}", hit.item_id),
+            ),
+            other => (
+                other.to_owned(),
+                "Local Archive".to_owned(),
+                format!("/uploads/{}", hit.item_id),
+            ),
+        };
+        let author = (!hit.author.trim().is_empty()).then_some(hit.author);
+        let summary = (!hit.summary.trim().is_empty()).then_some(hit.summary);
+        Self {
+            pack_id,
+            pack_title,
+            doc_id: 0,
+            slug: hit.slug,
+            title: hit.title,
+            author,
+            doc_type: DocType::Article,
+            summary,
+            score: hit.score,
+            href,
         }
     }
 }
@@ -103,13 +144,86 @@ pub fn federated_search(registry: &PackRegistry, params: &SearchParams) -> Vec<F
     }
 
     let effective_limit = params.effective_limit();
+    let per_pack_limit = compute_per_pack_limit(params, effective_limit);
+    let mut all_hits = search_mounted_packs(registry, &fts_query, params, per_pack_limit);
+
+    sort_hits_by_score(&mut all_hits);
+    all_hits.truncate(effective_limit);
+    all_hits
+}
+
+/// Runs a unified FTS5 search across mounted `.perg` packs in `registry` AND local
+/// user-authored content (`fts_local`: Field Notes / Local Wiki and Local Uploads) in `library`.
+///
+/// Local content is queried when `params.pack` is `None`, `"local"`, `"wiki"`, or `"uploads"`.
+/// Hits from all sources are merged by SQLite `bm25()` score (most negative = best match)
+/// with deterministic tie-breaking and truncated to the effective limit.
+#[must_use]
+pub fn federated_search_with_local(
+    registry: &PackRegistry,
+    library: &LibraryDb,
+    params: &SearchParams,
+) -> Vec<FederatedHit> {
+    let fts_query = sanitize_fts_query(&params.q);
+    if fts_query.is_empty() {
+        return Vec::new();
+    }
+
+    let effective_limit = params.effective_limit();
+    let per_pack_limit = compute_per_pack_limit(params, effective_limit);
+
+    let mut all_hits = search_mounted_packs(registry, &fts_query, params, per_pack_limit);
+
+    let local_kind_filter: Option<Option<&str>> = match params.pack.as_deref() {
+        None | Some("local") => Some(None),
+        Some("wiki") => Some(Some("wiki")),
+        Some("uploads") | Some("upload") => Some(Some("upload")),
+        Some(_) => None,
+    };
+
+    if let Some(kind_filter) = local_kind_filter
+        && params.doc_type.is_none_or(|dt| dt == DocType::Article)
+    {
+        match library.search_local_fts(&fts_query, kind_filter, per_pack_limit) {
+            Ok(local_hits) => {
+                for hit in local_hits {
+                    if let Some(ref taxon_filter) = params.taxon
+                        && !local_hit_matches_taxon(library, &hit, taxon_filter)
+                    {
+                        continue;
+                    }
+                    all_hits.push(FederatedHit::from_local_hit(hit));
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "local FTS5 search failed; returning mounted pack results only"
+                );
+            }
+        }
+    }
+
+    sort_hits_by_score(&mut all_hits);
+    all_hits.truncate(effective_limit);
+    all_hits
+}
+
+fn compute_per_pack_limit(params: &SearchParams, effective_limit: usize) -> usize {
     let has_post_filters = params.doc_type.is_some() || params.taxon.is_some();
-    let per_pack_limit = if has_post_filters {
+    if has_post_filters {
         effective_limit.saturating_mul(4).max(MAX_SEARCH_LIMIT)
     } else {
         effective_limit
-    };
+    }
+}
 
+fn search_mounted_packs(
+    registry: &PackRegistry,
+    fts_query: &str,
+    params: &SearchParams,
+    per_pack_limit: usize,
+) -> Vec<FederatedHit> {
     let mut all_hits = Vec::new();
     for pack in registry.list_packs() {
         if let Some(ref pack_filter) = params.pack
@@ -118,7 +232,7 @@ pub fn federated_search(registry: &PackRegistry, params: &SearchParams) -> Vec<F
             continue;
         }
 
-        let pack_hits = match pack.reader.search_fts(&fts_query, per_pack_limit) {
+        let pack_hits = match pack.reader.search_fts(fts_query, per_pack_limit) {
             Ok(hits) => hits,
             Err(err) => {
                 tracing::warn!(
@@ -159,10 +273,21 @@ pub fn federated_search(registry: &PackRegistry, params: &SearchParams) -> Vec<F
             all_hits.push(FederatedHit::from_search_hit(&pack, hit));
         }
     }
-
-    sort_hits_by_score(&mut all_hits);
-    all_hits.truncate(effective_limit);
     all_hits
+}
+
+fn local_hit_matches_taxon(library: &LibraryDb, hit: &LocalSearchHit, taxon_filter: &str) -> bool {
+    match hit.kind.as_str() {
+        "wiki" => match library.get_wiki_article(&hit.slug) {
+            Ok(Some(doc)) => taxon_matches(&doc.article.taxonomy, taxon_filter),
+            _ => false,
+        },
+        "upload" => match library.get_upload(&hit.item_id) {
+            Ok(Some(rec)) => taxon_matches(&rec.taxonomy, taxon_filter),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// Discovers related documents in *other* mounted packs for `doc` in `current_pack_id`.
@@ -599,5 +724,140 @@ mod tests {
             .map(|h| (h.pack_id.as_str(), h.slug.as_str()))
             .collect();
         assert_eq!(unique.len(), related.len());
+    }
+
+    #[test]
+    fn federated_search_with_local_merges_pack_wiki_and_upload_hits() {
+        let guard = TempDirGuard::new("local_merge");
+        let packs_dir = guard.path.join("packs");
+        let uploads_dir = guard.path.join("uploads");
+        std::fs::create_dir_all(&packs_dir).expect("create packs dir");
+
+        write_test_pack(
+            &packs_dir.join("01-water.perg"),
+            "water-pack",
+            "Water Reference Pack",
+            vec![TestDoc {
+                slug: "biosand-manual",
+                title: "Biosand Filter Construction",
+                doc_type: DocType::Article,
+                body_text: "A biosand filter purifies rainwater using fine sand layers.",
+                taxa: &["agriculture/water"],
+            }],
+        );
+
+        let registry = build_registry(&packs_dir);
+        let library = LibraryDb::open_in_memory().expect("open in-memory library");
+
+        let wiki = library
+            .create_wiki_article(
+                "Village Rainwater Cistern Log",
+                None,
+                "Cleaned the village rainwater cistern and replaced the biosand intake screen.",
+                "Ada",
+                &["agriculture/water".to_owned()],
+                "Initial log",
+            )
+            .expect("create wiki article");
+
+        let upload = library
+            .store_upload(
+                &uploads_dir,
+                "cistern_blueprint.md",
+                Some("Rainwater Biosand Blueprint"),
+                b"# Rainwater Biosand Blueprint\n\nGravity-fed biosand filter for rainwater storage.",
+                &["shelter".to_owned()],
+                "Ada",
+                true,
+            )
+            .expect("store upload");
+
+        // 1. Unfiltered unified search merges pack, local wiki, and uploaded file.
+        let all = federated_search_with_local(
+            &registry,
+            &library,
+            &SearchParams {
+                q: "biosand".to_owned(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(all.len(), 3);
+        let hrefs: HashSet<&str> = all.iter().map(|h| h.href.as_str()).collect();
+        assert!(hrefs.contains("/read/water-pack/biosand-manual"));
+        assert!(hrefs.contains(format!("/wiki/{}", wiki.article.slug).as_str()));
+        assert!(hrefs.contains(format!("/uploads/{}", upload.upload_id).as_str()));
+        for win in all.windows(2) {
+            assert!(win[0].score <= win[1].score);
+        }
+
+        // 2. Pack filter = "local" returns only wiki + upload.
+        let local_only = federated_search_with_local(
+            &registry,
+            &library,
+            &SearchParams {
+                q: "biosand".to_owned(),
+                pack: Some("local".to_owned()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(local_only.len(), 2);
+        assert!(local_only.iter().all(|h| h.pack_id != "water-pack"));
+
+        // 3. Pack filter = "wiki" returns only wiki.
+        let wiki_only = federated_search_with_local(
+            &registry,
+            &library,
+            &SearchParams {
+                q: "biosand".to_owned(),
+                pack: Some("wiki".to_owned()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(wiki_only.len(), 1);
+        assert_eq!(wiki_only[0].href, format!("/wiki/{}", wiki.article.slug));
+
+        // 4. Pack filter = "uploads" returns only uploads.
+        let uploads_only = federated_search_with_local(
+            &registry,
+            &library,
+            &SearchParams {
+                q: "biosand".to_owned(),
+                pack: Some("uploads".to_owned()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(uploads_only.len(), 1);
+        assert_eq!(
+            uploads_only[0].href,
+            format!("/uploads/{}", upload.upload_id)
+        );
+
+        // 5. Pack filter = specific .perg pack excludes local items.
+        let pack_only = federated_search_with_local(
+            &registry,
+            &library,
+            &SearchParams {
+                q: "biosand".to_owned(),
+                pack: Some("water-pack".to_owned()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(pack_only.len(), 1);
+        assert_eq!(pack_only[0].href, "/read/water-pack/biosand-manual");
+
+        // 6. Taxon filter applies to both mounted packs and local items.
+        let agri_only = federated_search_with_local(
+            &registry,
+            &library,
+            &SearchParams {
+                q: "biosand".to_owned(),
+                taxon: Some("agriculture".to_owned()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(agri_only.len(), 2);
+        let agri_hrefs: HashSet<&str> = agri_only.iter().map(|h| h.href.as_str()).collect();
+        assert!(agri_hrefs.contains("/read/water-pack/biosand-manual"));
+        assert!(agri_hrefs.contains(format!("/wiki/{}", wiki.article.slug).as_str()));
     }
 }
