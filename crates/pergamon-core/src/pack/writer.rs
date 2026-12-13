@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use rusqlite::{Connection, params};
 
@@ -41,6 +41,7 @@ pub struct PackWriter {
     config: SolidBlockConfig,
     docs: Vec<DocumentInput>,
     blob_hashes: HashMap<[u8; 32], i64>,
+    media_files: HashMap<String, [u8; 32]>,
     raw_bytes: u64,
     compressed_bytes: u64,
 }
@@ -64,6 +65,7 @@ impl PackWriter {
             config,
             docs: Vec::new(),
             blob_hashes: HashMap::new(),
+            media_files: HashMap::new(),
             raw_bytes: 0,
             compressed_bytes: 0,
         })
@@ -127,6 +129,37 @@ impl PackWriter {
             "INSERT OR REPLACE INTO asset_paths (path, blob_id) VALUES (?1, ?2)",
             params![path, blob_id],
         )?;
+        Ok(())
+    }
+
+    /// Registers a companion media file (located under `<pack_without_ext>.media/<rel_path>`)
+    /// in `integrity_chunks` so [`Self::finish`] folds it into `root_hash` and
+    /// `verify_pack` verifies its BLAKE3 digest.
+    ///
+    /// Repeated registrations of the same `rel_path` with an identical `blake3_hash` are
+    /// deduplicated; a conflicting hash for the same path returns an error.
+    pub fn register_media_file(&mut self, rel_path: &str, blake3_hash: [u8; 32]) -> Result<()> {
+        if !is_safe_relative_media_path(rel_path) {
+            return Err(PergamonError::InvalidPack(format!(
+                "unsafe media relative path '{rel_path}'"
+            )));
+        }
+
+        if let Some(&existing_hash) = self.media_files.get(rel_path) {
+            if existing_hash == blake3_hash {
+                return Ok(());
+            }
+            return Err(PergamonError::InvalidPack(format!(
+                "conflicting BLAKE3 hash for media file '{rel_path}'"
+            )));
+        }
+
+        let target = format!("media:{rel_path}");
+        self.conn.execute(
+            "INSERT INTO integrity_chunks (target, blake3_hash) VALUES (?1, ?2)",
+            params![target, &blake3_hash[..]],
+        )?;
+        self.media_files.insert(rel_path.to_owned(), blake3_hash);
         Ok(())
     }
 
@@ -361,6 +394,19 @@ impl PackWriter {
 
         Ok(hasher.finalize().to_hex().to_string())
     }
+}
+
+/// Validates that a companion media path is non-empty, canonical, and stays strictly inside `.media/`.
+fn is_safe_relative_media_path(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.contains('\\')
+        && !rel.contains('\0')
+        && rel
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+        && Path::new(rel)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -773,5 +819,60 @@ mod tests {
         }
         assert_eq!(chunk_count, 1 + decompressed_blocks.len());
         assert_eq!(hasher.finalize().to_hex().to_string(), meta.root_hash);
+    }
+
+    #[test]
+    fn register_media_file_validates_deduplicates_and_verifies() {
+        use crate::pack::verify::verify_pack;
+
+        let guard = TempFileGuard::new("media_register");
+        let mut media_root = guard.path.with_extension("").into_os_string();
+        media_root.push(".media");
+        let media_dir = PathBuf::from(media_root);
+        let _ = std::fs::remove_dir_all(&media_dir);
+        std::fs::create_dir_all(&media_dir).expect("create media dir");
+
+        let payload = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2";
+        let hash = *blake3::hash(payload).as_bytes();
+        let filename = format!("{}.mp4", blake3::Hash::from_bytes(hash).to_hex());
+        std::fs::write(media_dir.join(&filename), payload).expect("write companion media");
+
+        let mut writer = PackWriter::create(
+            &guard.path,
+            sample_meta_input(),
+            SolidBlockConfig::default(),
+        )
+        .expect("create writer");
+
+        // Unsafe or non-canonical paths must be rejected.
+        assert!(writer.register_media_file("", hash).is_err());
+        assert!(writer.register_media_file("../escape.mp4", hash).is_err());
+        assert!(writer.register_media_file("/abs/video.mp4", hash).is_err());
+        assert!(writer.register_media_file("./dot.mp4", hash).is_err());
+        assert!(writer.register_media_file("sub\\win.mp4", hash).is_err());
+        assert!(writer.register_media_file("dir/", hash).is_err());
+        assert!(writer.register_media_file("a//b.mp4", hash).is_err());
+        assert!(writer.register_media_file("bad\0name.mp4", hash).is_err());
+
+        // Deduplicated identical registration succeeds once.
+        writer
+            .register_media_file(&filename, hash)
+            .expect("register media 1");
+        writer
+            .register_media_file(&filename, hash)
+            .expect("register media 2 (dedup)");
+
+        // Conflicting hash for the same path must error.
+        let mut other_hash = hash;
+        other_hash[0] ^= 0xFF;
+        assert!(writer.register_media_file(&filename, other_hash).is_err());
+
+        writer.finish().expect("finish pack");
+
+        let report = verify_pack(&guard.path).expect("verify pack");
+        assert!(report.is_ok(), "unexpected errors: {:?}", report.errors);
+        assert_eq!(report.media_files_checked, 1);
+
+        let _ = std::fs::remove_dir_all(&media_dir);
     }
 }

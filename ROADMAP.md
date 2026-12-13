@@ -136,7 +136,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 - **Acceptance Criteria**:
   - Packages a full Stack Exchange site dump (e.g., Electronics or Gardening) into a searchable `.perg` pack with vote metadata and accepted-answer highlighting.
 
-### `[ ]` PGM-207 — `pergamon build video` (Curated Video + VTT Transcript Packager)
+### `[x]` PGM-207 — `pergamon build video` (Curated Video + VTT Transcript Packager)
 - **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-201`
 - **Scope**: Package instructional videos (Khan Academy, medical/repair guides) with optional FFmpeg transcode profile (360p–480p H.264/AV1 + Opus 24–32kbps), storing verified MP4s in `<pack>.media/<blake3>.mp4` and indexing full VTT transcripts into `fts_documents`.
 - **Acceptance Criteria**:
