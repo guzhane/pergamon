@@ -16,9 +16,14 @@ use pergamon_build::wikipedia::build_wikipedia_pack;
 use pergamon_core::config::{Config, HardwareProfile};
 use pergamon_core::library::LibraryDb;
 use pergamon_core::library::sync::{ExportOptions, default_source_node, peek_delta_blake3_hex};
+use pergamon_core::pack::cold::{ColdCodec, pack_cold, unpack_cold};
 use pergamon_core::pack::types::{MediaTier, PackMetaInput};
 use pergamon_core::pack::verify::verify_pack;
 use pergamon_core::pack::writer::SolidBlockConfig;
+use pergamon_core::publish::{
+    DEFAULT_PIECE_LENGTH, PublishOptions, generate_signing_keypair, publish_directory,
+    signing_key_from_hex,
+};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
@@ -56,6 +61,76 @@ enum Commands {
         #[command(subcommand)]
         action: SyncAction,
     },
+    /// Publish a signed catalog.toml, .torrent files, and LICENSE-ATTRIBUTION.txt for a pack directory.
+    Publish(PublishArgs),
+    /// Compress a .perg pack into an ultra-compressed .perg.cold transfer container.
+    PackCold(PackColdArgs),
+    /// Decompress and verify a .perg.cold transfer container back into a .perg pack.
+    UnpackCold(UnpackColdArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+#[group(required = true, multiple = false)]
+struct PublishKeyArgs {
+    /// 64-character hex-encoded Ed25519 signing key.
+    #[arg(long, value_name = "HEX")]
+    signing_key_hex: Option<String>,
+
+    /// Path to a file containing the 64-character hex-encoded Ed25519 signing key.
+    #[arg(long, value_name = "PATH")]
+    signing_key_file: Option<PathBuf>,
+
+    /// Generate a fresh Ed25519 signing keypair and print it.
+    #[arg(long)]
+    generate_key: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+struct PublishArgs {
+    /// Directory containing .perg, .perg-map, and .gguf artifacts to publish.
+    #[arg(long, value_name = "DIR")]
+    packs: PathBuf,
+
+    /// Output directory for catalog.toml, .torrent files, and LICENSE-ATTRIBUTION.txt.
+    #[arg(long, value_name = "DIR")]
+    output: PathBuf,
+
+    #[command(flatten)]
+    key: PublishKeyArgs,
+
+    /// Base HTTP/HTTPS WebSeed URL(s) where artifacts are hosted (repeatable).
+    #[arg(long = "webseed", value_name = "URL")]
+    webseeds: Vec<String>,
+
+    /// BitTorrent announce tracker URL(s) (repeatable).
+    #[arg(long = "tracker", value_name = "URL")]
+    trackers: Vec<String>,
+
+    /// BitTorrent piece length in bytes (16 KiB..=16 MiB, power of two).
+    #[arg(long, default_value_t = DEFAULT_PIECE_LENGTH, value_name = "BYTES")]
+    piece_length: u32,
+}
+
+#[derive(Args, Debug, Clone)]
+struct PackColdArgs {
+    /// Input .perg pack file path.
+    #[arg(long, value_name = "PACK.perg")]
+    input: PathBuf,
+
+    /// Output .perg.cold transfer file path.
+    #[arg(long, value_name = "OUT.perg.cold")]
+    output: PathBuf,
+}
+
+#[derive(Args, Debug, Clone)]
+struct UnpackColdArgs {
+    /// Input .perg.cold transfer file path.
+    #[arg(long, value_name = "IN.perg.cold")]
+    input: PathBuf,
+
+    /// Output .perg pack file path.
+    #[arg(long, value_name = "OUT.perg")]
+    output: PathBuf,
 }
 
 #[derive(Subcommand, Debug)]
@@ -494,6 +569,80 @@ fn run_sync(action: SyncAction) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn run_publish(args: PublishArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let (signing_key, generated_keypair) = if let Some(hex) = &args.key.signing_key_hex {
+        (signing_key_from_hex(hex.trim())?, None)
+    } else if let Some(path) = &args.key.signing_key_file {
+        let raw = std::fs::read_to_string(path)?;
+        (signing_key_from_hex(raw.trim())?, None)
+    } else if args.key.generate_key {
+        let kp = generate_signing_keypair();
+        let key = signing_key_from_hex(&kp.signing_key_hex)?;
+        (key, Some(kp))
+    } else {
+        return Err(
+            "one of --signing-key-hex, --signing-key-file, or --generate-key is required".into(),
+        );
+    };
+
+    let opts = PublishOptions {
+        webseed_bases: args.webseeds,
+        trackers: args.trackers,
+        piece_length: args.piece_length,
+    };
+
+    let report = publish_directory(&args.packs, &args.output, &signing_key, &opts)?;
+
+    println!(
+        "Published {} entry/entries and {} torrent(s)",
+        report.entries_published, report.torrents_written,
+    );
+    println!("Catalog:     {}", report.catalog_path.display());
+    println!("Attribution: {}", report.attribution_path.display());
+    println!("Public key:  {}", report.public_key_hex);
+    if let Some(generated) = generated_keypair {
+        println!("Generated verifying key: {}", generated.verifying_key_hex);
+        println!("Generated signing key:   {}", generated.signing_key_hex);
+        eprintln!(
+            "warning: store the generated signing key safely; it is required to sign future catalog updates"
+        );
+    }
+
+    Ok(())
+}
+
+fn run_pack_cold(args: PackColdArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let report = pack_cold(&args.input, &args.output, ColdCodec::ZstdMax)?;
+    let ratio = if report.cold_bytes == 0 {
+        0.0
+    } else {
+        report.raw_bytes as f64 / report.cold_bytes as f64
+    };
+    println!(
+        "Packed {} -> {} ({} B -> {} B, {:.2}x)",
+        args.input.display(),
+        args.output.display(),
+        report.raw_bytes,
+        report.cold_bytes,
+        ratio,
+    );
+    println!("BLAKE3: {}", report.blake3_hex);
+    Ok(())
+}
+
+fn run_unpack_cold(args: UnpackColdArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let report = unpack_cold(&args.input, &args.output)?;
+    println!(
+        "Unpacked {} -> {} ({} B verified from {} B cold)",
+        args.input.display(),
+        args.output.display(),
+        report.raw_bytes,
+        report.cold_bytes,
+    );
+    println!("BLAKE3: {}", report.blake3_hex);
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Commands::Serve(args) => {
@@ -531,6 +680,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::Verify { path } => verify_path(&path)?,
         Commands::Build { source } => build_pack(source)?,
         Commands::Sync { action } => run_sync(action)?,
+        Commands::Publish(args) => run_publish(args)?,
+        Commands::PackCold(args) => run_pack_cold(args)?,
+        Commands::UnpackCold(args) => run_unpack_cold(args)?,
     }
 
     Ok(())
@@ -973,6 +1125,171 @@ mod tests {
                 assert_eq!(args.input, PathBuf::from("/mnt/usb/delta.perg-delta"));
             }
             other => panic!("expected Sync::Import, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_publish_with_generate_key_and_all_flags() {
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "publish",
+            "--packs",
+            "/mnt/packs",
+            "--output",
+            "/mnt/publish",
+            "--generate-key",
+        ])
+        .expect("parse publish with defaults");
+
+        match cli.command {
+            Commands::Publish(args) => {
+                assert_eq!(args.packs, PathBuf::from("/mnt/packs"));
+                assert_eq!(args.output, PathBuf::from("/mnt/publish"));
+                assert!(args.key.generate_key);
+                assert_eq!(args.key.signing_key_hex, None);
+                assert_eq!(args.key.signing_key_file, None);
+                assert!(args.webseeds.is_empty());
+                assert!(args.trackers.is_empty());
+                assert_eq!(args.piece_length, DEFAULT_PIECE_LENGTH);
+            }
+            other => panic!("expected Publish, got {other:?}"),
+        }
+
+        let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "publish",
+            "--packs",
+            "/mnt/packs",
+            "--output",
+            "/mnt/publish",
+            "--signing-key-hex",
+            hex,
+            "--webseed",
+            "https://mirror1.example.org/packs/",
+            "--webseed",
+            "https://mirror2.example.org/packs/",
+            "--tracker",
+            "udp://tracker.example.org:6969/announce",
+            "--piece-length",
+            "524288",
+        ])
+        .expect("parse publish with hex key and optional flags");
+
+        match cli.command {
+            Commands::Publish(args) => {
+                assert_eq!(args.key.signing_key_hex.as_deref(), Some(hex));
+                assert_eq!(args.key.signing_key_file, None);
+                assert!(!args.key.generate_key);
+                assert_eq!(
+                    args.webseeds,
+                    vec![
+                        "https://mirror1.example.org/packs/",
+                        "https://mirror2.example.org/packs/",
+                    ]
+                );
+                assert_eq!(
+                    args.trackers,
+                    vec!["udp://tracker.example.org:6969/announce"]
+                );
+                assert_eq!(args.piece_length, 524_288);
+            }
+            other => panic!("expected Publish, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "publish",
+            "--packs",
+            "/mnt/packs",
+            "--output",
+            "/mnt/publish",
+            "--signing-key-file",
+            "/etc/pergamon/signing.key",
+        ])
+        .expect("parse publish with signing key file");
+
+        match cli.command {
+            Commands::Publish(args) => {
+                assert_eq!(
+                    args.key.signing_key_file,
+                    Some(PathBuf::from("/etc/pergamon/signing.key"))
+                );
+                assert_eq!(args.key.signing_key_hex, None);
+                assert!(!args.key.generate_key);
+            }
+            other => panic!("expected Publish, got {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "pergamon",
+                "publish",
+                "--packs",
+                "/mnt/packs",
+                "--output",
+                "/mnt/publish",
+            ])
+            .is_err(),
+            "publish without key option should be rejected"
+        );
+
+        assert!(
+            Cli::try_parse_from([
+                "pergamon",
+                "publish",
+                "--packs",
+                "/mnt/packs",
+                "--output",
+                "/mnt/publish",
+                "--generate-key",
+                "--signing-key-hex",
+                hex,
+            ])
+            .is_err(),
+            "publish with conflicting key options should be rejected"
+        );
+    }
+
+    #[test]
+    fn parses_pack_cold() {
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "pack-cold",
+            "--input",
+            "/mnt/packs/medical.perg",
+            "--output",
+            "/mnt/usb/medical.perg.cold",
+        ])
+        .expect("parse pack-cold");
+
+        match cli.command {
+            Commands::PackCold(args) => {
+                assert_eq!(args.input, PathBuf::from("/mnt/packs/medical.perg"));
+                assert_eq!(args.output, PathBuf::from("/mnt/usb/medical.perg.cold"));
+            }
+            other => panic!("expected PackCold, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_unpack_cold() {
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "unpack-cold",
+            "--input",
+            "/mnt/usb/medical.perg.cold",
+            "--output",
+            "/mnt/packs/medical.perg",
+        ])
+        .expect("parse unpack-cold");
+
+        match cli.command {
+            Commands::UnpackCold(args) => {
+                assert_eq!(args.input, PathBuf::from("/mnt/usb/medical.perg.cold"));
+                assert_eq!(args.output, PathBuf::from("/mnt/packs/medical.perg"));
+            }
+            other => panic!("expected UnpackCold, got {other:?}"),
         }
     }
 

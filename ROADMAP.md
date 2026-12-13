@@ -311,7 +311,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 - **Acceptance Criteria**:
   - Documents repeatable numbers for compression ratio, p95 search latency, p95 article read latency, and RSS memory (`< 64MB` idle).
 
-### `[ ]` PGM-604 — Signed Pack Manifest & BitTorrent / WebSeed Publisher
+### `[x]` PGM-604 — Signed Pack Manifest & BitTorrent / WebSeed Publisher
 - **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-104`
 - **Scope**: Build release tooling (`pergamon publish`) that generates signed BLAKE3 catalog manifests (`catalog.toml`), `.torrent` files with HTTP WebSeeds (Internet Archive + optional Cloudflare R2 / community mirrors), and license attribution notices.
 - **Acceptance Criteria**:
