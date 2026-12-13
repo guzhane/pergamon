@@ -222,7 +222,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
   - Anonymous users can read/search everything without logging in.
   - Creating/switching local profiles works 100% offline with zero external auth dependencies.
 
-### `[ ]` PGM-402 — Bookmarks, Reading Lists & Reading Progress
+### `[x]` PGM-402 — Bookmarks, Reading Lists & Reading Progress
 - **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-401`, `PGM-305`
 - **Scope**: Add one-click bookmarking, custom reading lists (e.g., "Emergency Medical"), and persistent reading progress (last chapter/scroll/video timestamp) per profile.
 - **Acceptance Criteria**:

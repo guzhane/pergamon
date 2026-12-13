@@ -38,6 +38,34 @@
 
   <hr class="home-divider">
 
+  {% if !jump_back_in.is_empty() %}
+  <section class="jump-back-section" aria-labelledby="jump-back-heading">
+    <div class="jump-back-head">
+      <div class="section-label" id="jump-back-heading">Jump Back In</div>
+      <a class="btn btn-sm" href="/bookmarks">All Bookmarks &rarr;</a>
+    </div>
+    <div class="jump-back-grid">
+      {% for item in jump_back_in %}
+      <a class="jump-back-tile" href="{{ item.href }}">
+        <span class="jump-back-title">{{ item.title }}</span>
+        <span class="jump-back-meta">
+          <span class="mono">{{ item.pack_id }}</span>
+          {% if !item.status_label.is_empty() %}
+          <span>&middot;</span>
+          <span>{{ item.status_label }}</span>
+          {% endif %}
+          {% if let Some(list) = item.list_name %}
+          <span class="pill">{{ list }}</span>
+          {% endif %}
+        </span>
+      </a>
+      {% endfor %}
+    </div>
+  </section>
+
+  <hr class="home-divider">
+  {% endif %}
+
   <div class="section-label">Explore by Pillar &mdash; 10 Civilization Pillars</div>
   <div class="catalog-grid">
     {% for p in pillars %}

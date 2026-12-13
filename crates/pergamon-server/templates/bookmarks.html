@@ -1,0 +1,104 @@
+{% extends "base.html" %}
+
+{% block title %}Bookmarks &amp; Reading Lists · Pergamon{% endblock %}
+
+{% block content %}
+<div class="wrap">
+  <div class="page-head">
+    <div>
+      <h1 class="page-title">Bookmarks &amp; Reading Lists</h1>
+      <p class="page-sub">Your saved documents, custom reading lists, and reading progress stored locally on this device.</p>
+    </div>
+    <a class="btn btn-sm" href="/">&larr; Back to Library</a>
+  </div>
+
+  {% if let Some(profile) = current %}
+    {% if !progress.is_empty() %}
+    <section class="card profile-status-card" aria-labelledby="continue-reading-heading">
+      <div class="section-label" id="continue-reading-heading">Continue Reading</div>
+      {% for item in progress %}
+      <div class="profile-row">
+        <div class="profile-row-info">
+          <div class="profile-row-title">
+            <a href="{{ item.href }}">{{ item.title }}</a>
+          </div>
+          <div class="profile-row-meta">
+            <span class="mono">{{ item.pack_id }}</span>
+            {% if let Some(ch) = item.chapter_slug %}
+            &middot; <span class="mono">{{ ch }}</span>
+            {% endif %}
+            &middot; {{ item.scroll_percent }}% read
+            {% if let Some(video_label) = item.video_label %}
+            &middot; {{ video_label }}
+            {% endif %}
+            &middot; <span class="mono">{{ item.updated_at }}</span>
+          </div>
+        </div>
+        <a class="btn btn-sm" href="{{ item.href }}">Resume &rarr;</a>
+      </div>
+      {% endfor %}
+    </section>
+    {% endif %}
+
+    <section class="card" aria-labelledby="saved-bookmarks-heading">
+      <div class="section-label" id="saved-bookmarks-heading">
+        {% if let Some(list_name) = active_list %}
+        Reading List: {{ list_name }}
+        {% else %}
+        Saved Bookmarks ({{ profile.display_name }})
+        {% endif %}
+      </div>
+
+      {% if !reading_lists.is_empty() %}
+      <nav class="subtopic-strip" aria-label="Filter by reading list">
+        <a class="pill{% if active_list.is_none() %} pill-ok{% endif %}" href="/bookmarks"{% if active_list.is_none() %} aria-current="page"{% endif %}>All</a>
+        {% for list in reading_lists %}
+        <a class="pill{% if list.active %} pill-ok{% endif %}" href="{{ list.href }}"{% if list.active %} aria-current="page"{% endif %}>{{ list.name }}</a>
+        {% endfor %}
+      </nav>
+      {% endif %}
+
+      {% if bookmarks.is_empty() %}
+      <p class="empty-state" style="padding: 8px 0;">
+        {% if active_list.is_some() %}
+        No bookmarks in this reading list yet.
+        {% else %}
+        No bookmarks saved yet. Open any document in the library to bookmark it into a reading list.
+        {% endif %}
+      </p>
+      {% else %}
+      {% for bm in bookmarks %}
+      <div class="profile-row">
+        <div class="profile-row-info">
+          <div class="profile-row-title">
+            <a href="{{ bm.href }}">{{ bm.title }}</a>
+          </div>
+          <div class="profile-row-meta">
+            <span class="mono">{{ bm.pack_id }}</span>
+            &middot; <span class="pill">{{ bm.list_name }}</span>
+            &middot; <span class="mono">{{ bm.created_at }}</span>
+          </div>
+        </div>
+        <form action="/bookmarks/remove" method="post">
+          <input type="hidden" name="bookmark_id" value="{{ bm.bookmark_id }}">
+          <input type="hidden" name="redirect_to" value="{{ current_url }}">
+          <button type="submit" class="btn btn-sm">Remove</button>
+        </form>
+      </div>
+      {% endfor %}
+      {% endif %}
+    </section>
+  {% else %}
+    <section class="card profile-status-card" aria-labelledby="sign-in-prompt-heading">
+      <div class="section-label" id="sign-in-prompt-heading">Local Profile Required</div>
+      <div class="profile-status-row">
+        <div>
+          <div class="profile-active-name">Sign in to view your bookmarks &amp; reading progress</div>
+          <p class="page-sub">Bookmarks, custom reading lists, and continue-reading history are stored privately per local profile on this device.</p>
+        </div>
+        <a class="btn btn-primary" href="/profiles">Sign In or Create Profile</a>
+      </div>
+    </section>
+  {% endif %}
+</div>
+{% endblock %}
