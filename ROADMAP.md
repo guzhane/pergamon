@@ -353,7 +353,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 - **Priority**: `P0` · **Size**: `L` · **Depends on**: `PGM-701`
 - **Scope**: Inject heading `id`s matching `toc_json`, rewrite relative `<img src>` to `/asset/{pack_id}/...` in `folder` and `gutenberg` builders (with EPUB cover/chapter figures), sanitize SVGs and harden `distill.rs` MathML/script states, decompress `/FlateDecode` PDF streams in `manuals.rs`, stream `stackexchange.rs` via on-disk SQLite and `maps.rs` line-by-line, and register `.perg-map` integrity hashes.
 
-### `[ ]` PGM-706 — Keeper AI Embedding/Safety/SSE Hardening & Offline 2D Canvas PMTiles v3 Map Viewer
+### `[x]` PGM-706 — Keeper AI Embedding/Safety/SSE Hardening & Offline 2D Canvas PMTiles v3 Map Viewer
 - **Priority**: `P1` · **Size**: `L` · **Depends on**: `PGM-701`, `PGM-703`
 - **Scope**: Wire separate `embedding_endpoint`/`embedding_model` and sidecar model verification, canonical safety banners + RAG `keeper`-tag exclusion, HTTP/SSE protocol & singleflight probe fixes, eliminate the `GET /maps` 2,750-query storm, and add a progressive 100% offline zero-dependency 2D Canvas PMTiles v3 MVT/raster map renderer.
 

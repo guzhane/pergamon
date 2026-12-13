@@ -40,6 +40,7 @@
   }
   .maps-svg-wrap {
     position: relative;
+    min-height: 260px;
     background: var(--bg);
     line-height: 0;
     overflow: hidden;
@@ -50,7 +51,24 @@
     height: auto;
     max-height: 520px;
     user-select: none;
+    touch-action: manipulation;
+  }
+  .maps-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    cursor: grab;
+    user-select: none;
     touch-action: none;
+    background: var(--bg);
+  }
+  .maps-canvas.is-dragging {
+    cursor: grabbing;
+  }
+  .maps-canvas[hidden] {
+    display: none;
   }
   .maps-svg .grat-line {
     stroke: var(--border);
@@ -316,7 +334,17 @@
       </p>
       {% else %}
       {% for m in maps %}
-      <div class="map-archive-card" data-map-id="{{ m.map_id }}" data-tile-url="{{ m.tile_url }}">
+      <div
+        class="map-archive-card"
+        data-map-id="{{ m.map_id }}"
+        data-tile-url="{{ m.tile_url }}"
+        data-min-lon="{{ m.min_lon }}"
+        data-min-lat="{{ m.min_lat }}"
+        data-max-lon="{{ m.max_lon }}"
+        data-max-lat="{{ m.max_lat }}"
+        data-min-zoom="{{ m.min_zoom }}"
+        data-max-zoom="{{ m.max_zoom }}"
+      >
         <div class="map-archive-head">
           <span class="map-archive-id">{{ m.map_id }}</span>
           <span class="pill pill-ok" data-range-status>Verified PMTiles v3</span>
@@ -363,11 +391,11 @@
         <div class="maps-controls" aria-label="Map navigation">
           <a class="btn btn-sm" href="{{ nav_zoom_in }}" title="Zoom in" id="btn-zoom-in">+</a>
           <a class="btn btn-sm" href="{{ nav_zoom_out }}" title="Zoom out" id="btn-zoom-out">&minus;</a>
-          <a class="btn btn-sm" href="{{ nav_pan_n }}" title="Pan North">N</a>
-          <a class="btn btn-sm" href="{{ nav_pan_s }}" title="Pan South">S</a>
-          <a class="btn btn-sm" href="{{ nav_pan_w }}" title="Pan West">W</a>
-          <a class="btn btn-sm" href="{{ nav_pan_e }}" title="Pan East">E</a>
-          <a class="btn btn-sm" href="/maps{% if !query.is_empty() %}?q={{ query|urlencode }}{% endif %}">Reset</a>
+          <a class="btn btn-sm" href="{{ nav_pan_n }}" title="Pan North" id="btn-pan-n">N</a>
+          <a class="btn btn-sm" href="{{ nav_pan_s }}" title="Pan South" id="btn-pan-s">S</a>
+          <a class="btn btn-sm" href="{{ nav_pan_w }}" title="Pan West" id="btn-pan-w">W</a>
+          <a class="btn btn-sm" href="{{ nav_pan_e }}" title="Pan East" id="btn-pan-e">E</a>
+          <a class="btn btn-sm" href="/maps{% if !query.is_empty() %}?q={{ query|urlencode }}{% endif %}" id="btn-reset">Reset</a>
         </div>
       </div>
 
@@ -425,7 +453,7 @@
 
           <g id="map-pins" aria-label="Gazetteer place pins">
             {% for pin in pins %}
-            <a class="pin-link" href="{{ pin.map_href }}" data-lat="{{ pin.lat }}" data-lon="{{ pin.lon }}" data-title="{{ pin.title }}">
+            <a class="pin-link" href="{{ pin.map_href }}" data-lat="{{ pin.lat }}" data-lon="{{ pin.lon }}" data-title="{{ pin.title }}" data-selected="{% if pin.is_selected %}1{% else %}0{% endif %}">
               <title>{{ pin.title }} ({{ pin.coords_label }}{% if let Some(elev) = pin.elevation_label %}, {{ elev }}{% endif %})</title>
               {% if pin.is_selected %}
               <circle class="pin-halo" cx="{{ pin.x }}" cy="{{ pin.y }}" r="11" />
@@ -459,6 +487,12 @@
             <text class="scale-bar-label" x="2" y="-1">{{ scale_label }}</text>
           </g>
         </svg>
+        <canvas
+          id="offline-map-canvas"
+          class="maps-canvas"
+          hidden
+          aria-label="Interactive offline PMTiles map canvas"
+        ></canvas>
       </div>
 
       <div class="maps-footer-bar">
@@ -530,30 +564,40 @@
 
 <script>
 (function () {
+  "use strict";
+
   var wrap = document.getElementById("maps-viewport");
   var svg = document.getElementById("offline-map-svg");
+  var canvas = document.getElementById("offline-map-canvas");
+  var centerOut = document.getElementById("map-center-readout");
   var cursorOut = document.getElementById("map-cursor-readout");
   var hintOut = document.getElementById("maps-js-hint");
+  var jumpLatEl = document.getElementById("jump-lat");
+  var jumpLonEl = document.getElementById("jump-lon");
+  var jumpZEl = document.getElementById("jump-z");
   if (!wrap || !svg) return;
 
   var PLOT_X = 52;
   var PLOT_Y = 24;
   var PLOT_W = 720;
   var PLOT_H = 396;
+  var TILE_SIZE = 256;
+  var MAX_LAT_MERC = 85.05112878;
+
   var minLon = parseFloat(wrap.getAttribute("data-min-lon") || "-180");
   var maxLon = parseFloat(wrap.getAttribute("data-max-lon") || "180");
   var minLat = parseFloat(wrap.getAttribute("data-min-lat") || "-85");
   var maxLat = parseFloat(wrap.getAttribute("data-max-lat") || "85");
-  var centerLat = parseFloat(wrap.getAttribute("data-center-lat") || "0");
-  var centerLon = parseFloat(wrap.getAttribute("data-center-lon") || "0");
-  var zoom = parseInt(wrap.getAttribute("data-zoom") || "2", 10);
+  var initCenterLat = parseFloat(wrap.getAttribute("data-center-lat") || "0");
+  var initCenterLon = parseFloat(wrap.getAttribute("data-center-lon") || "0");
+  var initZoom = parseInt(wrap.getAttribute("data-zoom") || "2", 10);
   var query = wrap.getAttribute("data-query") || "";
 
   function clamp(v, lo, hi) {
     return Math.max(lo, Math.min(hi, v));
   }
 
-  function clientToLatLon(clientX, clientY) {
+  function clientToSvgLatLon(clientX, clientY) {
     var rect = svg.getBoundingClientRect();
     if (!rect.width || !rect.height) return null;
     var sx = ((clientX - rect.left) / rect.width) * 800;
@@ -574,29 +618,30 @@
     if (query) params.set("q", query);
     params.set("lat", clamp(lat, -90, 90).toFixed(5));
     params.set("lon", clamp(lon, -180, 180).toFixed(5));
-    params.set("z", String(clamp(z, 0, 18)));
+    params.set("z", String(clamp(Math.round(z), 0, 18)));
     window.location.href = "/maps?" + params.toString();
   }
 
+  // Baseline SVG pointer pan/zoom (active whenever canvas overlay is inactive).
   if (hintOut) {
     hintOut.textContent = "Drag to pan, scroll to zoom, or hover for live WGS-84 coordinates (offline).";
   }
 
-  var dragging = false;
-  var moved = false;
-  var startX = 0;
-  var startY = 0;
+  var svgDragging = false;
+  var svgMoved = false;
+  var svgStartX = 0;
+  var svgStartY = 0;
 
   svg.addEventListener("pointermove", function (ev) {
-    var pt = clientToLatLon(ev.clientX, ev.clientY);
+    var pt = clientToSvgLatLon(ev.clientX, ev.clientY);
     if (pt && cursorOut) {
       cursorOut.textContent = "Cursor: " + pt.lat.toFixed(5) + ", " + pt.lon.toFixed(5);
     }
-    if (dragging) {
-      var dx = ev.clientX - startX;
-      var dy = ev.clientY - startY;
+    if (svgDragging) {
+      var dx = ev.clientX - svgStartX;
+      var dy = ev.clientY - svgStartY;
       if (Math.hypot(dx, dy) > 6) {
-        moved = true;
+        svgMoved = true;
         svg.style.cursor = "grabbing";
       }
     }
@@ -605,45 +650,1258 @@
   svg.addEventListener("pointerdown", function (ev) {
     if (ev.button !== 0) return;
     if (ev.target && ev.target.closest && ev.target.closest("a.pin-link")) return;
-    dragging = true;
-    moved = false;
-    startX = ev.clientX;
-    startY = ev.clientY;
+    svgDragging = true;
+    svgMoved = false;
+    svgStartX = ev.clientX;
+    svgStartY = ev.clientY;
   });
 
   window.addEventListener("pointerup", function (ev) {
-    if (!dragging) return;
-    dragging = false;
+    if (!svgDragging) return;
+    svgDragging = false;
     svg.style.cursor = "";
-    if (!moved) return;
+    if (!svgMoved) return;
     var rect = svg.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
-    var dxSvg = ((ev.clientX - startX) / rect.width) * 800;
-    var dySvg = ((ev.clientY - startY) / rect.height) * 460;
+    var dxSvg = ((ev.clientX - svgStartX) / rect.width) * 800;
+    var dySvg = ((ev.clientY - svgStartY) / rect.height) * 460;
     var dLon = -(dxSvg / PLOT_W) * (maxLon - minLon);
     var dLat = (dySvg / PLOT_H) * (maxLat - minLat);
-    navigateTo(centerLat + dLat, centerLon + dLon, zoom);
+    navigateTo(initCenterLat + dLat, initCenterLon + dLon, initZoom);
   });
 
   svg.addEventListener("wheel", function (ev) {
     ev.preventDefault();
-    var pt = clientToLatLon(ev.clientX, ev.clientY);
-    var nextZ = ev.deltaY < 0 ? Math.min(18, zoom + 1) : Math.max(0, zoom - 1);
-    if (nextZ === zoom) return;
+    var pt = clientToSvgLatLon(ev.clientX, ev.clientY);
+    var nextZ = ev.deltaY < 0 ? Math.min(18, initZoom + 1) : Math.max(0, initZoom - 1);
+    if (nextZ === initZoom) return;
     if (pt) {
       navigateTo(pt.lat, pt.lon, nextZ);
     } else {
-      navigateTo(centerLat, centerLon, nextZ);
+      navigateTo(initCenterLat, initCenterLon, nextZ);
     }
   }, { passive: false });
 
-  // Probe local PMTiles archives with HTTP Range bytes=0-126 (zero external requests).
-  var cards = document.querySelectorAll(".map-archive-card[data-tile-url]");
-  cards.forEach(function (card) {
+  // ==========================================================================
+  // Progressive Offline 2D Canvas PMTiles v3 + MVT/Raster Renderer
+  // Zero external dependencies, DOM-safe rendering, silent fallback on older engines
+  // ==========================================================================
+
+  var archiveCards = Array.prototype.slice.call(
+    document.querySelectorAll(".map-archive-card[data-tile-url]")
+  );
+  if (!archiveCards.length || typeof fetch !== "function") {
+    return;
+  }
+
+  var hasBigInt = typeof BigInt === "function" &&
+    typeof DataView !== "undefined" &&
+    typeof DataView.prototype.getBigUint64 === "function";
+  var hasDecompress = typeof DecompressionStream === "function" && typeof Response === "function";
+  var hasTextDecoder = typeof TextDecoder === "function";
+  var textDecoder = hasTextDecoder ? new TextDecoder("utf-8") : null;
+
+  // Read gazetteer pins from the zero-JS SVG baseline.
+  var gazetteerPins = Array.prototype.slice.call(
+    svg.querySelectorAll("a.pin-link[data-lat][data-lon]")
+  ).map(function (el) {
+    return {
+      lat: parseFloat(el.getAttribute("data-lat") || "0"),
+      lon: parseFloat(el.getAttribute("data-lon") || "0"),
+      title: el.getAttribute("data-title") || "",
+      href: el.getAttribute("href") || "",
+      selected: el.getAttribute("data-selected") === "1"
+    };
+  }).filter(function (p) {
+    return isFinite(p.lat) && isFinite(p.lon);
+  });
+
+  function isSafeRelativeHref(href) {
+    return typeof href === "string" &&
+      href.length > 1 &&
+      href.charAt(0) === "/" &&
+      href.charAt(1) !== "/";
+  }
+
+  function fetchByteRange(url, startBigInt, lengthNum) {
+    if (lengthNum <= 0) {
+      return Promise.resolve(new Uint8Array(0));
+    }
+    var endBigInt = startBigInt + BigInt(lengthNum) - BigInt(1);
+    var rangeVal = "bytes=" + startBigInt.toString() + "-" + endBigInt.toString();
+    return fetch(url, { headers: { Range: rangeVal } }).then(function (resp) {
+      if (resp.status !== 206 && resp.status !== 200) {
+        throw new Error("HTTP " + resp.status);
+      }
+      var status = resp.status;
+      return resp.arrayBuffer().then(function (ab) {
+        var arr = new Uint8Array(ab);
+        if (status === 200) {
+          var s = Number(startBigInt);
+          return arr.subarray(s, s + lengthNum);
+        }
+        return arr;
+      });
+    });
+  }
+
+  function maybeDecompress(bytes, compression) {
+    if (compression === 1) {
+      return Promise.resolve(bytes);
+    }
+    if (compression === 2) {
+      if (!hasDecompress) {
+        return Promise.reject(new Error("DecompressionStream unavailable"));
+      }
+      var stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+      return new Response(stream).arrayBuffer().then(function (ab) {
+        return new Uint8Array(ab);
+      });
+    }
+    return Promise.reject(new Error("Unsupported compression " + compression));
+  }
+
+  function parsePmtilesHeader(bytes) {
+    if (!bytes || bytes.length < 127) return null;
+    if (
+      bytes[0] !== 80 || bytes[1] !== 77 || bytes[2] !== 84 ||
+      bytes[3] !== 105 || bytes[4] !== 108 || bytes[5] !== 101 ||
+      bytes[6] !== 115 || bytes[7] !== 3
+    ) {
+      return null;
+    }
+    var dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    var internalCompression = bytes[97];
+    var tileCompression = bytes[98];
+    var tileType = bytes[99];
+    var minZoom = bytes[100];
+    var maxZoom = bytes[101];
+    if (minZoom > maxZoom) return null;
+
+    return {
+      rootDirOffset: dv.getBigUint64(8, true),
+      rootDirLength: Number(dv.getBigUint64(16, true)),
+      leafDirsOffset: dv.getBigUint64(40, true),
+      leafDirsLength: Number(dv.getBigUint64(48, true)),
+      tileDataOffset: dv.getBigUint64(56, true),
+      tileDataLength: Number(dv.getBigUint64(64, true)),
+      addressedTilesCount: Number(dv.getBigUint64(72, true)),
+      internalCompression: internalCompression,
+      tileCompression: tileCompression,
+      tileType: tileType,
+      minZoom: minZoom,
+      maxZoom: maxZoom,
+      minLon: dv.getInt32(102, true) / 1e7,
+      minLat: dv.getInt32(106, true) / 1e7,
+      maxLon: dv.getInt32(110, true) / 1e7,
+      maxLat: dv.getInt32(114, true) / 1e7,
+      centerZoom: bytes[118],
+      centerLon: dv.getInt32(119, true) / 1e7,
+      centerLat: dv.getInt32(123, true) / 1e7
+    };
+  }
+
+  function readVarintBigInt(bytes, state) {
+    var result = BigInt(0);
+    var shift = BigInt(0);
+    var count = 0;
+    while (state.pos < bytes.length && count < 10) {
+      var b = bytes[state.pos++];
+      result |= BigInt(b & 0x7f) << shift;
+      if ((b & 0x80) === 0) {
+        return result;
+      }
+      shift += BigInt(7);
+      count++;
+    }
+    return result;
+  }
+
+  function decodePmtilesDirectory(bytes) {
+    var state = { pos: 0 };
+    var n = Number(readVarintBigInt(bytes, state));
+    if (!isFinite(n) || n <= 0 || n > 200000) {
+      return [];
+    }
+    var entries = new Array(n);
+    var lastId = BigInt(0);
+    var i;
+    for (i = 0; i < n; i++) {
+      lastId += readVarintBigInt(bytes, state);
+      entries[i] = { tileId: lastId, offset: BigInt(0), length: 0, runLength: 0 };
+    }
+    for (i = 0; i < n; i++) {
+      entries[i].runLength = Number(readVarintBigInt(bytes, state));
+    }
+    for (i = 0; i < n; i++) {
+      entries[i].length = Number(readVarintBigInt(bytes, state));
+    }
+    for (i = 0; i < n; i++) {
+      var tmp = readVarintBigInt(bytes, state);
+      if (i > 0 && tmp === BigInt(0)) {
+        entries[i].offset = entries[i - 1].offset + BigInt(entries[i - 1].length);
+      } else {
+        entries[i].offset = tmp > BigInt(0) ? tmp - BigInt(1) : BigInt(0);
+      }
+    }
+    return entries;
+  }
+
+  function findDirectoryEntry(entries, tileId) {
+    var m = 0;
+    var n = entries.length - 1;
+    while (m <= n) {
+      var k = (n + m) >> 1;
+      var e = entries[k];
+      if (tileId < e.tileId) {
+        n = k - 1;
+      } else if (tileId > e.tileId) {
+        m = k + 1;
+      } else {
+        return e;
+      }
+    }
+    if (n >= 0) {
+      var cand = entries[n];
+      if (cand.runLength === 0) {
+        return cand;
+      }
+      if (tileId - cand.tileId < BigInt(cand.runLength)) {
+        return cand;
+      }
+    }
+    return null;
+  }
+
+  function rotateHilbert(n, xy, rx, ry) {
+    if (ry === BigInt(0)) {
+      if (rx === BigInt(1)) {
+        xy[0] = n - BigInt(1) - xy[0];
+        xy[1] = n - BigInt(1) - xy[1];
+      }
+      var t = xy[0];
+      xy[0] = xy[1];
+      xy[1] = t;
+    }
+  }
+
+  function zxyToTileId(z, x, y) {
+    if (z === 0) return BigInt(0);
+    var base = ((BigInt(1) << BigInt(2 * z)) - BigInt(1)) / BigInt(3);
+    var n = BigInt(1) << BigInt(z);
+    var xy = [BigInt(x), BigInt(y)];
+    var d = BigInt(0);
+    for (var s = n >> BigInt(1); s > BigInt(0); s >>= BigInt(1)) {
+      var rx = (xy[0] & s) > BigInt(0) ? BigInt(1) : BigInt(0);
+      var ry = (xy[1] & s) > BigInt(0) ? BigInt(1) : BigInt(0);
+      d += s * s * ((BigInt(3) * rx) ^ ry);
+      rotateHilbert(n, xy, rx, ry);
+    }
+    return base + d;
+  }
+
+  // Minimal Mapbox Vector Tile (MVT v2.1) protobuf wire decoder.
+  function readPbVarint32(bytes, st) {
+    var res = 0;
+    var shift = 0;
+    var count = 0;
+    var b = 0;
+    while (st.pos < st.end && count < 5) {
+      b = bytes[st.pos++];
+      res |= (b & 0x7f) << shift;
+      count++;
+      if ((b & 0x80) === 0) {
+        return res >>> 0;
+      }
+      shift += 7;
+    }
+    // Drain remaining continuation bytes of 64-bit varints (e.g. negative int64 like -1)
+    // so subsequent protobuf fields remain aligned.
+    while (st.pos < st.end && (b & 0x80) !== 0 && count < 10) {
+      b = bytes[st.pos++];
+      count++;
+    }
+    return res >>> 0;
+  }
+
+  function skipPbVarint(bytes, st) {
+    while (st.pos < st.end) {
+      if ((bytes[st.pos++] & 0x80) === 0) return;
+    }
+  }
+
+  function skipPbField(bytes, st, wireType) {
+    if (wireType === 0) {
+      skipPbVarint(bytes, st);
+    } else if (wireType === 1) {
+      st.pos = Math.min(st.end, st.pos + 8);
+    } else if (wireType === 2) {
+      var len = readPbVarint32(bytes, st);
+      st.pos = Math.min(st.end, st.pos + len);
+    } else if (wireType === 5) {
+      st.pos = Math.min(st.end, st.pos + 4);
+    } else {
+      st.pos = st.end;
+    }
+  }
+
+  function decodeUtf8Slice(bytes, start, end) {
+    if (textDecoder) {
+      return textDecoder.decode(bytes.subarray(start, end));
+    }
+    var out = "";
+    for (var i = start; i < end; i++) {
+      out += String.fromCharCode(bytes[i]);
+    }
+    return out;
+  }
+
+  function decodeMvtValue(bytes, start, end) {
+    var st = { pos: start, end: end };
+    var val = null;
+    while (st.pos < st.end) {
+      var tag = readPbVarint32(bytes, st);
+      var field = tag >>> 3;
+      var wire = tag & 7;
+      if (field === 1 && wire === 2) {
+        var slen = readPbVarint32(bytes, st);
+        var sEnd = Math.min(st.end, st.pos + slen);
+        val = decodeUtf8Slice(bytes, st.pos, sEnd);
+        st.pos = sEnd;
+      } else if (field === 4 && wire === 0) {
+        val = readPbVarint32(bytes, st);
+      } else if (field === 5 && wire === 0) {
+        val = readPbVarint32(bytes, st);
+      } else if (field === 6 && wire === 0) {
+        var z = readPbVarint32(bytes, st);
+        val = (z >>> 1) ^ -(z & 1);
+      } else if (field === 7 && wire === 0) {
+        val = readPbVarint32(bytes, st) !== 0;
+      } else {
+        skipPbField(bytes, st, wire);
+      }
+    }
+    return val;
+  }
+
+  function decodeMvtGeometry(geomInts, featureType) {
+    var rings = [];
+    var current = null;
+    var cx = 0;
+    var cy = 0;
+    var i = 0;
+    while (i < geomInts.length) {
+      var cmdInt = geomInts[i++];
+      var cmdId = cmdInt & 0x7;
+      var count = cmdInt >>> 3;
+      if (cmdId === 1) {
+        for (var m = 0; m < count && i + 1 < geomInts.length; m++) {
+          var dx = geomInts[i++];
+          var dy = geomInts[i++];
+          cx += (dx >>> 1) ^ -(dx & 1);
+          cy += (dy >>> 1) ^ -(dy & 1);
+          if (featureType === 1) {
+            rings.push([[cx, cy]]);
+          } else {
+            current = [[cx, cy]];
+            rings.push(current);
+          }
+        }
+      } else if (cmdId === 2) {
+        if (!current) {
+          current = [];
+          rings.push(current);
+        }
+        for (var l = 0; l < count && i + 1 < geomInts.length; l++) {
+          var ldx = geomInts[i++];
+          var ldy = geomInts[i++];
+          cx += (ldx >>> 1) ^ -(ldx & 1);
+          cy += (ldy >>> 1) ^ -(ldy & 1);
+          current.push([cx, cy]);
+        }
+      } else if (cmdId === 7) {
+        if (current && current.length > 0) {
+          current.closed = true;
+        }
+      } else {
+        break;
+      }
+    }
+    return rings;
+  }
+
+  function decodeMvtFeature(bytes, start, end, keys, values) {
+    var st = { pos: start, end: end };
+    var ftype = 0;
+    var tagInts = [];
+    var geomInts = [];
+    while (st.pos < st.end) {
+      var tag = readPbVarint32(bytes, st);
+      var field = tag >>> 3;
+      var wire = tag & 7;
+      if (field === 2 && wire === 2) {
+        var tlen = readPbVarint32(bytes, st);
+        var tEnd = Math.min(st.end, st.pos + tlen);
+        var tst = { pos: st.pos, end: tEnd };
+        while (tst.pos < tst.end) {
+          tagInts.push(readPbVarint32(bytes, tst));
+        }
+        st.pos = tEnd;
+      } else if (field === 3 && wire === 0) {
+        ftype = readPbVarint32(bytes, st);
+      } else if (field === 4 && wire === 2) {
+        var glen = readPbVarint32(bytes, st);
+        var gEnd = Math.min(st.end, st.pos + glen);
+        var gst = { pos: st.pos, end: gEnd };
+        while (gst.pos < gst.end) {
+          geomInts.push(readPbVarint32(bytes, gst));
+        }
+        st.pos = gEnd;
+      } else {
+        skipPbField(bytes, st, wire);
+      }
+    }
+    if (ftype < 1 || ftype > 3 || !geomInts.length) {
+      return null;
+    }
+    var name = "";
+    var cls = "";
+    for (var i = 0; i + 1 < tagInts.length; i += 2) {
+      var k = keys[tagInts[i]];
+      var v = values[tagInts[i + 1]];
+      if (typeof v === "string") {
+        if (k === "name:en" || (k === "name" && !name)) {
+          name = v;
+        } else if (k === "class" || k === "kind" || k === "highway") {
+          cls = v;
+        }
+      }
+    }
+    return {
+      type: ftype,
+      name: name,
+      cls: cls,
+      rings: decodeMvtGeometry(geomInts, ftype)
+    };
+  }
+
+  function decodeMvtLayer(bytes, start, end) {
+    var st = { pos: start, end: end };
+    var name = "";
+    var extent = 4096;
+    var keys = [];
+    var values = [];
+    var rawFeatures = [];
+    while (st.pos < st.end) {
+      var tag = readPbVarint32(bytes, st);
+      var field = tag >>> 3;
+      var wire = tag & 7;
+      if (field === 1 && wire === 2) {
+        var nlen = readPbVarint32(bytes, st);
+        var nEnd = Math.min(st.end, st.pos + nlen);
+        name = decodeUtf8Slice(bytes, st.pos, nEnd);
+        st.pos = nEnd;
+      } else if (field === 2 && wire === 2) {
+        var flen = readPbVarint32(bytes, st);
+        var fEnd = Math.min(st.end, st.pos + flen);
+        rawFeatures.push([st.pos, fEnd]);
+        st.pos = fEnd;
+      } else if (field === 3 && wire === 2) {
+        var klen = readPbVarint32(bytes, st);
+        var kEnd = Math.min(st.end, st.pos + klen);
+        keys.push(decodeUtf8Slice(bytes, st.pos, kEnd));
+        st.pos = kEnd;
+      } else if (field === 4 && wire === 2) {
+        var vlen = readPbVarint32(bytes, st);
+        var vEnd = Math.min(st.end, st.pos + vlen);
+        values.push(decodeMvtValue(bytes, st.pos, vEnd));
+        st.pos = vEnd;
+      } else if (field === 5 && wire === 0) {
+        extent = readPbVarint32(bytes, st) || 4096;
+      } else {
+        skipPbField(bytes, st, wire);
+      }
+    }
+    var features = [];
+    for (var i = 0; i < rawFeatures.length; i++) {
+      var feat = decodeMvtFeature(bytes, rawFeatures[i][0], rawFeatures[i][1], keys, values);
+      if (feat) features.push(feat);
+    }
+    return { name: name, extent: extent, features: features };
+  }
+
+  function decodeMvtTile(bytes) {
+    var st = { pos: 0, end: bytes.length };
+    var layers = [];
+    while (st.pos < st.end) {
+      var tag = readPbVarint32(bytes, st);
+      var field = tag >>> 3;
+      var wire = tag & 7;
+      if (field === 3 && wire === 2) {
+        var len = readPbVarint32(bytes, st);
+        var lEnd = Math.min(st.end, st.pos + len);
+        layers.push(decodeMvtLayer(bytes, st.pos, lEnd));
+        st.pos = lEnd;
+      } else {
+        skipPbField(bytes, st, wire);
+      }
+    }
+    return layers;
+  }
+
+  // Web Mercator projection helpers.
+  function lonToWorldX(lon, z) {
+    return ((lon + 180) / 360) * TILE_SIZE * Math.pow(2, z);
+  }
+
+  function latToWorldY(lat, z) {
+    var clamped = clamp(lat, -MAX_LAT_MERC, MAX_LAT_MERC);
+    var rad = (clamped * Math.PI) / 180;
+    var n = Math.log(Math.tan(Math.PI / 4 + rad / 2));
+    return ((1 - n / Math.PI) / 2) * TILE_SIZE * Math.pow(2, z);
+  }
+
+  function worldXToLon(wx, z) {
+    return (wx / (TILE_SIZE * Math.pow(2, z))) * 360 - 180;
+  }
+
+  function worldYToLat(wy, z) {
+    var n = Math.PI - (2 * Math.PI * wy) / (TILE_SIZE * Math.pow(2, z));
+    return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+  }
+
+  function tileMimeForType(tileType) {
+    if (tileType === 2) return "image/png";
+    if (tileType === 3) return "image/jpeg";
+    if (tileType === 4) return "image/webp";
+    if (tileType === 5) return "image/avif";
+    return null;
+  }
+
+  function createArchiveClient(mapId, tileUrl, header) {
+    var dirCache = new Map();
+    var tileCache = new Map();
+
+    function getDirectory(offsetBigInt, lengthNum) {
+      var key = offsetBigInt.toString() + ":" + String(lengthNum);
+      if (dirCache.has(key)) {
+        return dirCache.get(key);
+      }
+      if (dirCache.size >= 64) {
+        var firstKey = dirCache.keys().next().value;
+        dirCache.delete(firstKey);
+      }
+      var promise = fetchByteRange(tileUrl, offsetBigInt, lengthNum)
+        .then(function (raw) {
+          return maybeDecompress(raw, header.internalCompression);
+        })
+        .then(decodePmtilesDirectory)
+        .catch(function () {
+          dirCache.delete(key);
+          return [];
+        });
+      dirCache.set(key, promise);
+      return promise;
+    }
+
+    function lookupTile(tileId) {
+      var depth = 0;
+      var dirOff = header.rootDirOffset;
+      var dirLen = header.rootDirLength;
+      function step() {
+        if (depth >= 3 || dirLen <= 0) {
+          return Promise.resolve(null);
+        }
+        depth++;
+        return getDirectory(dirOff, dirLen).then(function (entries) {
+          if (!entries.length) return null;
+          var entry = findDirectoryEntry(entries, tileId);
+          if (!entry) return null;
+          if (entry.runLength === 0) {
+            dirOff = header.leafDirsOffset + entry.offset;
+            dirLen = entry.length;
+            return step();
+          }
+          return entry;
+        });
+      }
+      return step();
+    }
+
+    function getTile(z, x, y, onReady) {
+      var key = z + "/" + x + "/" + y;
+      if (tileCache.has(key)) {
+        var existing = tileCache.get(key);
+        tileCache.delete(key);
+        tileCache.set(key, existing);
+        return existing;
+      }
+      if (tileCache.size >= 96) {
+        var oldestKey = tileCache.keys().next().value;
+        var oldest = tileCache.get(oldestKey);
+        if (oldest && oldest.bitmap && typeof oldest.bitmap.close === "function") {
+          oldest.bitmap.close();
+        }
+        tileCache.delete(oldestKey);
+      }
+      var record = { status: "loading", kind: null, layers: null, bitmap: null };
+      tileCache.set(key, record);
+
+      var tileId = zxyToTileId(z, x, y);
+      lookupTile(tileId)
+        .then(function (entry) {
+          if (!entry || entry.length <= 0) {
+            record.status = "empty";
+            return;
+          }
+          var absOff = header.tileDataOffset + entry.offset;
+          return fetchByteRange(tileUrl, absOff, entry.length)
+            .then(function (raw) {
+              return maybeDecompress(raw, header.tileCompression);
+            })
+            .then(function (decodedBytes) {
+              if (header.tileType === 1) {
+                record.kind = "mvt";
+                record.layers = decodeMvtTile(decodedBytes);
+                record.status = "ready";
+                onReady();
+              } else {
+                var mime = tileMimeForType(header.tileType);
+                if (!mime || typeof createImageBitmap !== "function") {
+                  record.status = "empty";
+                  return;
+                }
+                return createImageBitmap(new Blob([decodedBytes], { type: mime })).then(function (bmp) {
+                  record.kind = "raster";
+                  record.bitmap = bmp;
+                  record.status = "ready";
+                  onReady();
+                });
+              }
+            });
+        })
+        .catch(function () {
+          record.status = "error";
+        });
+
+      return record;
+    }
+
+    return {
+      mapId: mapId,
+      tileUrl: tileUrl,
+      header: header,
+      getTile: getTile
+    };
+  }
+
+  function readThemeTokens() {
+    var cs = window.getComputedStyle(document.body);
+    function tok(name, fallback) {
+      var val = cs.getPropertyValue(name);
+      return val && val.trim() ? val.trim() : fallback;
+    }
+    var eink = document.body.classList.contains("theme-eink");
+    return {
+      eink: eink,
+      bg: tok("--bg", "#F6F3EC"),
+      surface: tok("--surface", "#FFFDFA"),
+      surfaceSubtle: tok("--surface-subtle", "#EFEAE0"),
+      border: tok("--border", "#DDD6C8"),
+      borderStrong: tok("--border-strong", "#B9AFA0"),
+      accent: tok("--accent", "#8B4513"),
+      accentSoft: tok("--accent-soft", "#EFE2D3"),
+      ink: tok("--ink", "#1E1B18"),
+      inkSecondary: tok("--ink-secondary", "#544D45"),
+      inkMuted: tok("--ink-muted", "#776E64"),
+      fontSans: tok("--font-sans", "sans-serif"),
+      fontMono: tok("--font-mono", "monospace")
+    };
+  }
+
+  function styleForMvtLayer(layerName, theme) {
+    var n = (layerName || "").toLowerCase();
+    if (n.indexOf("water") !== -1 || n.indexOf("ocean") !== -1 || n.indexOf("river") !== -1 || n.indexOf("lake") !== -1) {
+      return {
+        order: 2,
+        fill: theme.eink ? "#E2E2E2" : theme.accentSoft,
+        stroke: theme.eink ? "#000000" : theme.accent,
+        lineWidth: 1.1,
+        dash: null,
+        label: n.indexOf("name") !== -1
+      };
+    }
+    if (n.indexOf("earth") !== -1 || n.indexOf("land") !== -1 || n.indexOf("park") !== -1 || n.indexOf("natural") !== -1) {
+      return {
+        order: 1,
+        fill: theme.surfaceSubtle,
+        stroke: theme.border,
+        lineWidth: 0.75,
+        dash: null,
+        label: false
+      };
+    }
+    if (n.indexOf("building") !== -1) {
+      return {
+        order: 3,
+        fill: theme.eink ? "#D4D4D4" : theme.surfaceSubtle,
+        stroke: theme.borderStrong,
+        lineWidth: 0.8,
+        dash: null,
+        label: false
+      };
+    }
+    if (n.indexOf("boundary") !== -1 || n.indexOf("boundaries") !== -1 || n.indexOf("admin") !== -1) {
+      return {
+        order: 4,
+        fill: null,
+        stroke: theme.inkMuted,
+        lineWidth: 1.0,
+        dash: [4, 4],
+        label: false
+      };
+    }
+    if (n.indexOf("road") !== -1 || n.indexOf("transport") !== -1 || n.indexOf("highway") !== -1 || n.indexOf("rail") !== -1) {
+      return {
+        order: 5,
+        fill: null,
+        stroke: theme.eink ? "#000000" : theme.inkSecondary,
+        lineWidth: 1.4,
+        dash: n.indexOf("rail") !== -1 ? [3, 3] : null,
+        label: n.indexOf("name") !== -1
+      };
+    }
+    if (n.indexOf("place") !== -1 || n.indexOf("poi") !== -1 || n.indexOf("label") !== -1) {
+      return {
+        order: 6,
+        fill: theme.accent,
+        stroke: theme.surface,
+        lineWidth: 1.2,
+        dash: null,
+        label: true
+      };
+    }
+    return {
+      order: 3,
+      fill: theme.surfaceSubtle,
+      stroke: theme.borderStrong,
+      lineWidth: 1.0,
+      dash: null,
+      label: true
+    };
+  }
+
+  function startCanvasViewer(archives) {
+    if (!canvas || !archives.length) return;
+    var ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    canvas.hidden = false;
+    svg.setAttribute("aria-hidden", "true");
+    if (hintOut) {
+      hintOut.textContent = "Offline 2D Canvas PMTiles v3 viewer active · Drag to pan, scroll or +/- to zoom (zero external requests).";
+    }
+
+    var view = {
+      lat: clamp(initCenterLat, -MAX_LAT_MERC, MAX_LAT_MERC),
+      lon: clamp(initCenterLon, -180, 180),
+      zoom: clamp(initZoom, 0, 18)
+    };
+
+    var renderedPins = [];
+    var renderQueued = false;
+
+    function queueRender() {
+      if (renderQueued) return;
+      renderQueued = true;
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(function () {
+          renderQueued = false;
+          render();
+        });
+      } else {
+        renderQueued = false;
+        render();
+      }
+    }
+
+    function archiveBboxArea(h) {
+      return Math.max(0, h.maxLon - h.minLon) * Math.max(0, h.maxLat - h.minLat);
+    }
+
+    function pickActiveArchive(lat, lon, zoom) {
+      var bestExact = null;
+      var bestExactArea = Infinity;
+      var bestBbox = null;
+      var bestBboxArea = Infinity;
+      for (var i = 0; i < archives.length; i++) {
+        var arch = archives[i];
+        var h = arch.header;
+        if (lon >= h.minLon && lon <= h.maxLon && lat >= h.minLat && lat <= h.maxLat) {
+          var area = archiveBboxArea(h);
+          if (zoom >= h.minZoom && zoom <= h.maxZoom && area < bestExactArea) {
+            bestExact = arch;
+            bestExactArea = area;
+          }
+          if (area < bestBboxArea) {
+            bestBbox = arch;
+            bestBboxArea = area;
+          }
+        }
+      }
+      return bestExact || bestBbox || archives[0];
+    }
+
+    function updateReadouts() {
+      if (centerOut) {
+        centerOut.textContent =
+          "Center: " + view.lat.toFixed(5) + ", " + view.lon.toFixed(5) + " · z" + String(view.zoom);
+      }
+      if (jumpLatEl) jumpLatEl.value = view.lat.toFixed(5);
+      if (jumpLonEl) jumpLonEl.value = view.lon.toFixed(5);
+      if (jumpZEl) jumpZEl.value = String(view.zoom);
+    }
+
+    function drawMvtTile(layers, originX, originY, drawSize, theme, labels) {
+      var sorted = layers.slice().sort(function (a, b) {
+        return styleForMvtLayer(a.name, theme).order - styleForMvtLayer(b.name, theme).order;
+      });
+      for (var li = 0; li < sorted.length; li++) {
+        var layer = sorted[li];
+        var style = styleForMvtLayer(layer.name, theme);
+        var scale = drawSize / (layer.extent || 4096);
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(originX, originY, drawSize, drawSize);
+        ctx.clip();
+        if (style.dash) {
+          ctx.setLineDash(style.dash);
+        }
+
+        for (var fi = 0; fi < layer.features.length; fi++) {
+          var feat = layer.features[fi];
+          if (feat.type === 3) {
+            ctx.beginPath();
+            for (var r = 0; r < feat.rings.length; r++) {
+              var ring = feat.rings[r];
+              if (ring.length < 2) continue;
+              ctx.moveTo(originX + ring[0][0] * scale, originY + ring[0][1] * scale);
+              for (var p = 1; p < ring.length; p++) {
+                ctx.lineTo(originX + ring[p][0] * scale, originY + ring[p][1] * scale);
+              }
+              ctx.closePath();
+            }
+            if (style.fill) {
+              ctx.fillStyle = style.fill;
+              ctx.fill("evenodd");
+            }
+            if (style.stroke) {
+              ctx.strokeStyle = style.stroke;
+              ctx.lineWidth = style.lineWidth;
+              ctx.stroke();
+            }
+          } else if (feat.type === 2) {
+            ctx.beginPath();
+            for (var lr = 0; lr < feat.rings.length; lr++) {
+              var line = feat.rings[lr];
+              if (line.length < 2) continue;
+              ctx.moveTo(originX + line[0][0] * scale, originY + line[0][1] * scale);
+              for (var lp = 1; lp < line.length; lp++) {
+                ctx.lineTo(originX + line[lp][0] * scale, originY + line[lp][1] * scale);
+              }
+            }
+            ctx.strokeStyle = style.stroke || theme.inkSecondary;
+            ctx.lineWidth = style.lineWidth;
+            ctx.stroke();
+          } else if (feat.type === 1) {
+            for (var pr = 0; pr < feat.rings.length; pr++) {
+              var pt = feat.rings[pr][0];
+              if (!pt) continue;
+              var px = originX + pt[0] * scale;
+              var py = originY + pt[1] * scale;
+              ctx.beginPath();
+              ctx.arc(px, py, 2.5, 0, Math.PI * 2);
+              ctx.fillStyle = style.fill || theme.accent;
+              ctx.fill();
+              if (feat.name && style.label) {
+                labels.push({ x: px + 5, y: py + 3, text: feat.name });
+              }
+            }
+          }
+
+          if (feat.type !== 1 && feat.name && style.label && feat.rings.length && feat.rings[0].length) {
+            var anchor = feat.rings[0][Math.floor(feat.rings[0].length / 2)];
+            labels.push({
+              x: originX + anchor[0] * scale,
+              y: originY + anchor[1] * scale,
+              text: feat.name
+            });
+          }
+        }
+        ctx.restore();
+      }
+    }
+
+    function drawGraticuleOverlay(width, height, centerWx, centerWy, z, theme) {
+      var topLeftLon = worldXToLon(centerWx - width / 2, z);
+      var botRightLon = worldXToLon(centerWx + width / 2, z);
+      var topLeftLat = worldYToLat(centerWy - height / 2, z);
+      var botRightLat = worldYToLat(centerWy + height / 2, z);
+      var lonSpan = Math.abs(botRightLon - topLeftLon);
+      var rawStep = lonSpan / 6;
+      var steps = [0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60];
+      var step = 60;
+      for (var i = 0; i < steps.length; i++) {
+        if (steps[i] >= rawStep) {
+          step = steps[i];
+          break;
+        }
+      }
+
+      ctx.save();
+      ctx.strokeStyle = theme.border;
+      ctx.lineWidth = 0.75;
+      ctx.setLineDash([3, 5]);
+      ctx.font = "10px " + theme.fontMono;
+      ctx.fillStyle = theme.inkMuted;
+
+      var startLon = Math.ceil(clamp(topLeftLon, -180, 180) / step) * step;
+      var endLon = clamp(botRightLon, -180, 180);
+      for (var lon = startLon; lon <= endLon && lon <= 180; lon += step) {
+        var gx = lonToWorldX(lon, z) - centerWx + width / 2;
+        ctx.beginPath();
+        ctx.moveTo(gx, 0);
+        ctx.lineTo(gx, height);
+        ctx.stroke();
+        ctx.fillText(lon.toFixed(step < 1 ? 2 : 0) + "\u00B0", gx + 3, height - 6);
+      }
+
+      var startLat = Math.ceil(clamp(botRightLat, -85, 85) / step) * step;
+      var endLat = clamp(topLeftLat, -85, 85);
+      for (var lat = startLat; lat <= endLat && lat <= 85; lat += step) {
+        var gy = latToWorldY(lat, z) - centerWy + height / 2;
+        ctx.beginPath();
+        ctx.moveTo(0, gy);
+        ctx.lineTo(width, gy);
+        ctx.stroke();
+        ctx.fillText(lat.toFixed(step < 1 ? 2 : 0) + "\u00B0", 6, gy - 3);
+      }
+      ctx.restore();
+    }
+
+    var MAX_FRAME_TILES = 64;
+
+    function render() {
+      var rect = wrap.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      var width = Math.round(rect.width);
+      var height = Math.round(rect.height);
+      var dpr = Math.min(window.devicePixelRatio || 1, 2);
+      if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
+        canvas.width = Math.round(width * dpr);
+        canvas.height = Math.round(height * dpr);
+      }
+
+      ctx.save();
+      ctx.scale(dpr, dpr);
+
+      var theme = readThemeTokens();
+      ctx.fillStyle = theme.bg;
+      ctx.fillRect(0, 0, width, height);
+
+      var activeArchive = pickActiveArchive(view.lat, view.lon, view.zoom);
+      var centerWx = lonToWorldX(view.lon, view.zoom);
+      var centerWy = latToWorldY(view.lat, view.zoom);
+
+      // Draw subtle offline graticule underneath tiles.
+      drawGraticuleOverlay(width, height, centerWx, centerWy, view.zoom, theme);
+
+      var mvtLabels = [];
+      // Avoid unbounded tile fan-out when zoomed out below the archive's minZoom.
+      if (view.zoom >= activeArchive.header.minZoom) {
+        var tileZ = clamp(view.zoom, activeArchive.header.minZoom, activeArchive.header.maxZoom);
+        var zoomScale = Math.pow(2, view.zoom - tileZ);
+        var drawTileSize = TILE_SIZE * zoomScale;
+        var maxIdx = Math.pow(2, tileZ);
+
+        var ahBounds = activeArchive.header;
+        var archMinTx = clamp(
+          Math.floor(lonToWorldX(clamp(ahBounds.minLon, -180, 180), tileZ) / TILE_SIZE),
+          0,
+          maxIdx - 1
+        );
+        var archMaxTx = clamp(
+          Math.floor(lonToWorldX(clamp(ahBounds.maxLon, -180, 180), tileZ) / TILE_SIZE),
+          0,
+          maxIdx - 1
+        );
+        var archMinTy = clamp(
+          Math.floor(latToWorldY(clamp(ahBounds.maxLat, -MAX_LAT_MERC, MAX_LAT_MERC), tileZ) / TILE_SIZE),
+          0,
+          maxIdx - 1
+        );
+        var archMaxTy = clamp(
+          Math.floor(latToWorldY(clamp(ahBounds.minLat, -MAX_LAT_MERC, MAX_LAT_MERC), tileZ) / TILE_SIZE),
+          0,
+          maxIdx - 1
+        );
+
+        var minTileX = Math.floor((centerWx - width / 2) / drawTileSize);
+        var maxTileX = Math.floor((centerWx + width / 2) / drawTileSize);
+        var minTileY = Math.max(archMinTy, Math.floor((centerWy - height / 2) / drawTileSize));
+        var maxTileY = Math.min(archMaxTy, Math.floor((centerWy + height / 2) / drawTileSize));
+
+        var frameTiles = 0;
+        for (var ty = minTileY; ty <= maxTileY && frameTiles < MAX_FRAME_TILES; ty++) {
+          for (var tx = minTileX; tx <= maxTileX && frameTiles < MAX_FRAME_TILES; tx++) {
+            var wrappedX = ((tx % maxIdx) + maxIdx) % maxIdx;
+            if (wrappedX < archMinTx || wrappedX > archMaxTx) continue;
+            frameTiles++;
+            var originX = tx * drawTileSize - centerWx + width / 2;
+            var originY = ty * drawTileSize - centerWy + height / 2;
+            var tileRec = activeArchive.getTile(tileZ, wrappedX, ty, queueRender);
+            if (tileRec && tileRec.status === "ready") {
+              if (tileRec.kind === "raster" && tileRec.bitmap) {
+                ctx.drawImage(tileRec.bitmap, originX, originY, drawTileSize, drawTileSize);
+              } else if (tileRec.kind === "mvt" && tileRec.layers) {
+                drawMvtTile(tileRec.layers, originX, originY, drawTileSize, theme, mvtLabels);
+              }
+            }
+          }
+        }
+      }
+
+      // Draw MVT labels with simple collision avoidance.
+      if (mvtLabels.length) {
+        ctx.save();
+        ctx.font = "600 11px " + theme.fontSans;
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = theme.surface;
+        ctx.fillStyle = theme.ink;
+        var usedCells = {};
+        for (var li = 0; li < mvtLabels.length; li++) {
+          var lbl = mvtLabels[li];
+          if (lbl.x < 8 || lbl.x > width - 20 || lbl.y < 14 || lbl.y > height - 10) continue;
+          var cellKey = Math.floor(lbl.x / 72) + ":" + Math.floor(lbl.y / 22);
+          if (usedCells[cellKey]) continue;
+          usedCells[cellKey] = true;
+          var shortLbl = lbl.text.length > 26 ? lbl.text.slice(0, 25) + "\u2026" : lbl.text;
+          ctx.strokeText(shortLbl, lbl.x, lbl.y);
+          ctx.fillText(shortLbl, lbl.x, lbl.y);
+        }
+        ctx.restore();
+      }
+
+      // Draw archive coverage outlines.
+      ctx.save();
+      ctx.strokeStyle = theme.accent;
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([6, 4]);
+      for (var ai = 0; ai < archives.length; ai++) {
+        var ah = archives[ai].header;
+        var ax1 = lonToWorldX(ah.minLon, view.zoom) - centerWx + width / 2;
+        var ax2 = lonToWorldX(ah.maxLon, view.zoom) - centerWx + width / 2;
+        var ay1 = latToWorldY(ah.maxLat, view.zoom) - centerWy + height / 2;
+        var ay2 = latToWorldY(ah.minLat, view.zoom) - centerWy + height / 2;
+        if (ax2 >= 0 && ax1 <= width && ay2 >= 0 && ay1 <= height) {
+          ctx.strokeRect(ax1, ay1, Math.max(2, ax2 - ax1), Math.max(2, ay2 - ay1));
+        }
+      }
+      ctx.restore();
+
+      // Draw center crosshair.
+      ctx.save();
+      ctx.strokeStyle = theme.inkSecondary;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(width / 2 - 12, height / 2);
+      ctx.lineTo(width / 2 + 12, height / 2);
+      ctx.moveTo(width / 2, height / 2 - 12);
+      ctx.lineTo(width / 2, height / 2 + 12);
+      ctx.stroke();
+      ctx.restore();
+
+      // Draw gazetteer pins.
+      renderedPins = [];
+      ctx.save();
+      ctx.font = "600 11px " + theme.fontSans;
+      for (var pi = 0; pi < gazetteerPins.length; pi++) {
+        var pin = gazetteerPins[pi];
+        var px = lonToWorldX(pin.lon, view.zoom) - centerWx + width / 2;
+        var py = latToWorldY(pin.lat, view.zoom) - centerWy + height / 2;
+        if (px < -16 || px > width + 16 || py < -16 || py > height + 16) continue;
+        renderedPins.push({ x: px, y: py, pin: pin });
+        if (pin.selected) {
+          ctx.beginPath();
+          ctx.arc(px, py, 11, 0, Math.PI * 2);
+          ctx.strokeStyle = theme.accent;
+          ctx.lineWidth = 1.6;
+          ctx.stroke();
+        }
+        ctx.beginPath();
+        ctx.arc(px, py, pin.selected ? 6 : 5, 0, Math.PI * 2);
+        ctx.fillStyle = pin.selected ? theme.ink : theme.accent;
+        ctx.fill();
+        ctx.strokeStyle = pin.selected ? theme.accent : theme.surface;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        if (pi < 18 || pin.selected) {
+          var pLabel = pin.title.length > 24 ? pin.title.slice(0, 23) + "\u2026" : pin.title;
+          ctx.lineWidth = 3;
+          ctx.strokeStyle = theme.surface;
+          ctx.fillStyle = theme.ink;
+          ctx.strokeText(pLabel, px + 9, py + 4);
+          ctx.fillText(pLabel, px + 9, py + 4);
+        }
+      }
+      ctx.restore();
+
+      ctx.restore();
+      updateReadouts();
+    }
+
+    function clientToCanvasLatLon(clientX, clientY) {
+      var rect = canvas.getBoundingClientRect();
+      if (!rect.width || !rect.height) return null;
+      var cx = clientX - rect.left;
+      var cy = clientY - rect.top;
+      var centerWx = lonToWorldX(view.lon, view.zoom);
+      var centerWy = latToWorldY(view.lat, view.zoom);
+      var wx = centerWx + (cx - rect.width / 2);
+      var wy = centerWy + (cy - rect.height / 2);
+      return {
+        x: cx,
+        y: cy,
+        lat: clamp(worldYToLat(wy, view.zoom), -MAX_LAT_MERC, MAX_LAT_MERC),
+        lon: clamp(worldXToLon(wx, view.zoom), -180, 180)
+      };
+    }
+
+    var dragging = false;
+    var moved = false;
+    var lastX = 0;
+    var lastY = 0;
+
+    canvas.addEventListener("pointerdown", function (ev) {
+      if (ev.button !== 0) return;
+      dragging = true;
+      moved = false;
+      lastX = ev.clientX;
+      lastY = ev.clientY;
+      canvas.classList.add("is-dragging");
+      if (typeof canvas.setPointerCapture === "function") {
+        try { canvas.setPointerCapture(ev.pointerId); } catch (_err) {}
+      }
+    });
+
+    canvas.addEventListener("pointermove", function (ev) {
+      var pt = clientToCanvasLatLon(ev.clientX, ev.clientY);
+      if (pt && cursorOut) {
+        cursorOut.textContent = "Cursor: " + pt.lat.toFixed(5) + ", " + pt.lon.toFixed(5);
+      }
+      if (!dragging) return;
+      var dx = ev.clientX - lastX;
+      var dy = ev.clientY - lastY;
+      if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
+        moved = true;
+      }
+      lastX = ev.clientX;
+      lastY = ev.clientY;
+      var centerWx = lonToWorldX(view.lon, view.zoom) - dx;
+      var centerWy = latToWorldY(view.lat, view.zoom) - dy;
+      view.lon = clamp(worldXToLon(centerWx, view.zoom), -180, 180);
+      view.lat = clamp(worldYToLat(centerWy, view.zoom), -MAX_LAT_MERC, MAX_LAT_MERC);
+      queueRender();
+    });
+
+    canvas.addEventListener("pointerup", function (ev) {
+      if (!dragging) return;
+      dragging = false;
+      canvas.classList.remove("is-dragging");
+      if (!moved) {
+        var rect = canvas.getBoundingClientRect();
+        var cx = ev.clientX - rect.left;
+        var cy = ev.clientY - rect.top;
+        for (var i = 0; i < renderedPins.length; i++) {
+          var rp = renderedPins[i];
+          if (Math.hypot(rp.x - cx, rp.y - cy) <= 12 && isSafeRelativeHref(rp.pin.href)) {
+            window.location.href = rp.pin.href;
+            return;
+          }
+        }
+      }
+    });
+
+    canvas.addEventListener("pointercancel", function () {
+      dragging = false;
+      canvas.classList.remove("is-dragging");
+    });
+
+    canvas.addEventListener("wheel", function (ev) {
+      ev.preventDefault();
+      var nextZ = ev.deltaY < 0 ? Math.min(18, view.zoom + 1) : Math.max(0, view.zoom - 1);
+      if (nextZ === view.zoom) return;
+      var pt = clientToCanvasLatLon(ev.clientX, ev.clientY);
+      if (pt) {
+        var rect = canvas.getBoundingClientRect();
+        var nextWx = lonToWorldX(pt.lon, nextZ) - (pt.x - rect.width / 2);
+        var nextWy = latToWorldY(pt.lat, nextZ) - (pt.y - rect.height / 2);
+        view.zoom = nextZ;
+        view.lon = clamp(worldXToLon(nextWx, nextZ), -180, 180);
+        view.lat = clamp(worldYToLat(nextWy, nextZ), -MAX_LAT_MERC, MAX_LAT_MERC);
+      } else {
+        view.zoom = nextZ;
+      }
+      queueRender();
+    }, { passive: false });
+
+    function bindToolbarBtn(id, handler) {
+      var el = document.getElementById(id);
+      if (!el) return;
+      el.addEventListener("click", function (ev) {
+        ev.preventDefault();
+        handler();
+        queueRender();
+      });
+    }
+
+    function panByPixels(dx, dy) {
+      var wx = lonToWorldX(view.lon, view.zoom) + dx;
+      var wy = latToWorldY(view.lat, view.zoom) + dy;
+      view.lon = clamp(worldXToLon(wx, view.zoom), -180, 180);
+      view.lat = clamp(worldYToLat(wy, view.zoom), -MAX_LAT_MERC, MAX_LAT_MERC);
+    }
+
+    bindToolbarBtn("btn-zoom-in", function () {
+      view.zoom = Math.min(18, view.zoom + 1);
+    });
+    bindToolbarBtn("btn-zoom-out", function () {
+      view.zoom = Math.max(0, view.zoom - 1);
+    });
+    bindToolbarBtn("btn-pan-n", function () { panByPixels(0, -140); });
+    bindToolbarBtn("btn-pan-s", function () { panByPixels(0, 140); });
+    bindToolbarBtn("btn-pan-w", function () { panByPixels(-180, 0); });
+    bindToolbarBtn("btn-pan-e", function () { panByPixels(180, 0); });
+    bindToolbarBtn("btn-reset", function () {
+      view.lat = clamp(initCenterLat, -MAX_LAT_MERC, MAX_LAT_MERC);
+      view.lon = clamp(initCenterLon, -180, 180);
+      view.zoom = clamp(initZoom, 0, 18);
+    });
+
+    window.addEventListener("resize", queueRender);
+    render();
+  }
+
+  // Probe local PMTiles archives with HTTP Range bytes=0-126 (zero external requests)
+  // and activate the offline 2D canvas renderer when supported.
+  var probePromises = archiveCards.map(function (card) {
+    var mapId = card.getAttribute("data-map-id") || "";
     var tileUrl = card.getAttribute("data-tile-url");
     var badge = card.querySelector("[data-range-status]");
-    if (!tileUrl || !badge || typeof fetch !== "function") return;
-    fetch(tileUrl, { headers: { Range: "bytes=0-126" } })
+    if (!tileUrl) return Promise.resolve(null);
+
+    return fetch(tileUrl, { headers: { Range: "bytes=0-126" } })
       .then(function (resp) {
         if (resp.status !== 206) {
           throw new Error("HTTP " + resp.status);
@@ -652,17 +1910,48 @@
       })
       .then(function (buf) {
         var bytes = new Uint8Array(buf);
-        var magicOk = bytes.length >= 8 &&
-          bytes[0] === 80 && bytes[1] === 77 && bytes[2] === 84 &&
-          bytes[3] === 105 && bytes[4] === 108 && bytes[5] === 101 &&
-          bytes[6] === 115 && bytes[7] === 3;
-        if (magicOk) {
-          badge.textContent = "PMTiles v3 · HTTP 206 Ready";
+        if (!hasBigInt) {
+          var magicOk = bytes.length >= 8 &&
+            bytes[0] === 80 && bytes[1] === 77 && bytes[2] === 84 &&
+            bytes[3] === 105 && bytes[4] === 108 && bytes[5] === 101 &&
+            bytes[6] === 115 && bytes[7] === 3;
+          if (magicOk && badge) {
+            badge.textContent = "PMTiles v3 · HTTP 206 Ready";
+          }
+          return null;
         }
+        var header = parsePmtilesHeader(bytes);
+        if (!header) return null;
+
+        var needsGzip = header.internalCompression === 2 || header.tileCompression === 2;
+        var supportedComp =
+          (header.internalCompression === 1 || header.internalCompression === 2) &&
+          (header.tileCompression === 1 || header.tileCompression === 2) &&
+          (!needsGzip || hasDecompress);
+        var supportedType = header.tileType === 1 || tileMimeForType(header.tileType) !== null;
+
+        if (badge) {
+          badge.textContent = (supportedComp && supportedType)
+            ? "PMTiles v3 · Canvas Ready"
+            : "PMTiles v3 · HTTP 206 Ready";
+        }
+
+        if (!supportedComp || !supportedType || header.rootDirLength <= 0) {
+          return null;
+        }
+        return createArchiveClient(mapId, tileUrl, header);
       })
       .catch(function () {
-        // Keep server-verified status badge on probe failure.
+        // Keep server-verified status badge and zero-JS SVG fallback on probe failure.
+        return null;
       });
+  });
+
+  Promise.all(probePromises).then(function (results) {
+    var ready = results.filter(Boolean);
+    if (ready.length > 0) {
+      startCanvasViewer(ready);
+    }
   });
 })();
 </script>

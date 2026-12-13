@@ -5,30 +5,28 @@
 //! 64 KiB chunked `futures_core::Stream`, and renders a zero-JS inline SVG
 //! coordinate viewport + gazetteer search UI at `/maps`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{Read as _, SeekFrom};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::SystemTime;
 
 use askama::Template;
-use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use futures_core::Stream;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncSeekExt, ReadBuf};
+use tokio::io::AsyncReadExt as _;
 
 use pergamon_core::library::wiki::slugify_wiki_title;
 use pergamon_core::pack::types::{DocType, DocumentRecord};
 
+use crate::media_routes;
 use crate::profiles_routes;
 use crate::registry::MountedPack;
 use crate::routes::{AppState, theme_from_headers};
@@ -43,7 +41,7 @@ const PMTILES_SPEC_VERSION_3: u8 = 3;
 const E7_SCALE: f64 = 10_000_000.0;
 
 const MAX_MAP_ID_LEN: usize = 128;
-const RANGE_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_CACHED_MAP_FILES: usize = 64;
 const MAX_PLACES: usize = 50;
 const MAX_WIKI_LINKS_PER_PLACE: usize = 3;
 const MAX_PIN_LABELS: usize = 18;
@@ -304,8 +302,8 @@ pub fn discover_pmtiles(packs_dir: &Path) -> Vec<DiscoveredMap> {
             continue;
         }
 
-        let size_bytes = match fs::metadata(&path) {
-            Ok(meta) => meta.len(),
+        let (size_bytes, mtime) = match fs::metadata(&path) {
+            Ok(meta) => (meta.len(), meta.modified().ok()),
             Err(err) => {
                 tracing::warn!(
                     path = %path.display(),
@@ -327,6 +325,16 @@ pub fn discover_pmtiles(packs_dir: &Path) -> Vec<DiscoveredMap> {
                 continue;
             }
         };
+
+        cache_validated_map_file(
+            packs_dir,
+            &map_id,
+            ValidatedMapFile {
+                path: path.clone(),
+                len: size_bytes,
+                mtime,
+            },
+        );
 
         let file_name = path
             .file_name()
@@ -371,9 +379,128 @@ fn read_pmtiles_header_from_file(path: &Path) -> Result<PmtilesHeader, String> {
     parse_pmtiles_v3_header(&buf[..read_total])
 }
 
+#[derive(Clone, Debug)]
+struct ValidatedMapFile {
+    path: PathBuf,
+    len: u64,
+    mtime: Option<SystemTime>,
+}
+
+type MapFileCache = RwLock<HashMap<(PathBuf, String), ValidatedMapFile>>;
+
+static VALIDATED_MAP_CACHE: OnceLock<MapFileCache> = OnceLock::new();
+
+fn map_file_cache() -> &'static MapFileCache {
+    VALIDATED_MAP_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn cache_validated_map_file(packs_dir: &Path, map_id: &str, entry: ValidatedMapFile) {
+    if let Ok(mut guard) = map_file_cache().write() {
+        if guard.len() >= MAX_CACHED_MAP_FILES
+            && !guard.contains_key(&(packs_dir.to_path_buf(), map_id.to_owned()))
+        {
+            guard.clear();
+        }
+        guard.insert((packs_dir.to_path_buf(), map_id.to_owned()), entry);
+    }
+}
+
+fn evict_cached_map_file(packs_dir: &Path, map_id: &str) {
+    if let Ok(mut guard) = map_file_cache().write() {
+        guard.remove(&(packs_dir.to_path_buf(), map_id.to_owned()));
+    }
+}
+
+fn get_cached_map_file(packs_dir: &Path, map_id: &str) -> Option<ValidatedMapFile> {
+    map_file_cache().read().ok().and_then(|guard| {
+        guard
+            .get(&(packs_dir.to_path_buf(), map_id.to_owned()))
+            .cloned()
+    })
+}
+
+/// Resolves `<packs_dir>/<map_id>.perg-map` (preferred) or `<packs_dir>/<map_id>.pmtiles`
+/// asynchronously, reusing cached validated PMTiles v3 metadata when unchanged so tile
+/// Range requests never synchronously re-read the 127-byte header on Tokio worker threads.
+async fn resolve_map_file_path_async(packs_dir: &Path, map_id: &str) -> Option<PathBuf> {
+    if !is_valid_map_id(map_id) {
+        return None;
+    }
+
+    if let Some(cached) = get_cached_map_file(packs_dir, map_id)
+        && let Ok(meta) = tokio::fs::metadata(&cached.path).await
+        && meta.is_file()
+        && meta.len() == cached.len
+        && meta.modified().ok() == cached.mtime
+    {
+        return Some(cached.path);
+    }
+
+    for ext in ["perg-map", "pmtiles"] {
+        let candidate = packs_dir.join(format!("{map_id}.{ext}"));
+        let Ok(mut file) = tokio::fs::File::open(&candidate).await else {
+            continue;
+        };
+        let Ok(meta) = file.metadata().await else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mut buf = [0u8; PMTILES_V3_HEADER_LEN];
+        let mut read_total = 0usize;
+        let mut read_ok = true;
+        while read_total < PMTILES_V3_HEADER_LEN {
+            match file.read(&mut buf[read_total..]).await {
+                Ok(0) => break,
+                Ok(n) => read_total += n,
+                Err(err) => {
+                    tracing::warn!(
+                        map_id = %map_id,
+                        path = %candidate.display(),
+                        error = %err,
+                        "failed to read PMTiles header candidate"
+                    );
+                    read_ok = false;
+                    break;
+                }
+            }
+        }
+        if !read_ok {
+            continue;
+        }
+        match parse_pmtiles_v3_header(&buf[..read_total]) {
+            Ok(_) => {
+                cache_validated_map_file(
+                    packs_dir,
+                    map_id,
+                    ValidatedMapFile {
+                        path: candidate.clone(),
+                        len: meta.len(),
+                        mtime: meta.modified().ok(),
+                    },
+                );
+                return Some(candidate);
+            }
+            Err(reason) => {
+                tracing::warn!(
+                    map_id = %map_id,
+                    path = %candidate.display(),
+                    reason = %reason,
+                    "skipping corrupt PMTiles candidate during tile resolution"
+                );
+            }
+        }
+    }
+
+    evict_cached_map_file(packs_dir, map_id);
+    None
+}
+
 /// Resolves `<packs_dir>/<map_id>.perg-map` (preferred) or `<packs_dir>/<map_id>.pmtiles`,
 /// validating the 127-byte PMTiles v3 header so corrupt files return `None` (`404`) and a
 /// corrupt `.perg-map` never shadows a valid `.pmtiles`.
+#[cfg(test)]
 fn resolve_map_file_path(packs_dir: &Path, map_id: &str) -> Option<PathBuf> {
     if !is_valid_map_id(map_id) {
         return None;
@@ -395,64 +522,6 @@ fn resolve_map_file_path(packs_dir: &Path, map_id: &str) -> Option<PathBuf> {
         }
     }
     None
-}
-
-/// Bounded-memory 64 KiB chunked byte-range stream over an async file handle.
-struct RangeFileStream {
-    file: tokio::fs::File,
-    remaining: u64,
-    buf: Vec<u8>,
-}
-
-impl RangeFileStream {
-    fn new(file: tokio::fs::File, length: u64) -> Self {
-        let cap = usize::try_from(length)
-            .unwrap_or(RANGE_CHUNK_BYTES)
-            .min(RANGE_CHUNK_BYTES);
-        Self {
-            file,
-            remaining: length,
-            buf: vec![0u8; cap],
-        }
-    }
-}
-
-impl Stream for RangeFileStream {
-    type Item = std::io::Result<Bytes>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if self.remaining == 0 {
-            return Poll::Ready(None);
-        }
-
-        let this = self.as_mut().get_mut();
-        let to_read = usize::try_from(this.remaining)
-            .unwrap_or(RANGE_CHUNK_BYTES)
-            .min(RANGE_CHUNK_BYTES);
-        if this.buf.len() < to_read {
-            this.buf.resize(to_read, 0);
-        }
-
-        let mut read_buf = ReadBuf::new(&mut this.buf[..to_read]);
-        match Pin::new(&mut this.file).poll_read(cx, &mut read_buf) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(err)) => {
-                this.remaining = 0;
-                Poll::Ready(Some(Err(err)))
-            }
-            Poll::Ready(Ok(())) => {
-                let filled = read_buf.filled();
-                if filled.is_empty() {
-                    this.remaining = 0;
-                    Poll::Ready(None)
-                } else {
-                    let n = filled.len();
-                    this.remaining = this.remaining.saturating_sub(n as u64);
-                    Poll::Ready(Some(Ok(Bytes::copy_from_slice(filled))))
-                }
-            }
-        }
-    }
 }
 
 // ============================================================================
@@ -569,6 +638,10 @@ struct MapArchiveView {
     compression_label: String,
     min_zoom: u8,
     max_zoom: u8,
+    min_lon: String,
+    min_lat: String,
+    max_lon: String,
+    max_lat: String,
     addressed_tiles_count: u64,
     bounds_label: String,
     center_href: String,
@@ -689,136 +762,151 @@ async fn maps_handler(
     Query(raw_query): Query<MapsQueryParams>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
-    let active_profile = profiles_routes::active_profile_name(&state, &headers);
     let parsed = raw_query.parse();
 
-    let discovered = discover_pmtiles(state.registry.packs_dir());
-    let places = load_gazetteer_places(&state, &parsed);
-    let viewport = compute_viewport(&parsed, &places, &discovered);
+    let state_bg = Arc::clone(&state);
+    let tmpl_res = tokio::task::spawn_blocking(move || {
+        let active_profile = profiles_routes::active_profile_name(&state_bg, &headers);
+        let discovered = discover_pmtiles(state_bg.registry.packs_dir());
+        let places = load_gazetteer_places(&state_bg, &parsed);
+        let viewport = compute_viewport(&parsed, &places, &discovered);
 
-    let (lon_lines, lat_lines) = build_graticule(viewport);
-    let archive_boxes = build_archive_boxes(&discovered, viewport);
-    let pins = build_svg_pins(&places, viewport);
+        let (lon_lines, lat_lines) = build_graticule(viewport);
+        let archive_boxes = build_archive_boxes(&discovered, viewport);
+        let pins = build_svg_pins(&places, viewport);
 
-    let (center_x, center_y) = project_to_svg(viewport.center_lat, viewport.center_lon, viewport);
-    let (scale_bar_px, scale_label) = compute_scale_bar(viewport);
+        let (center_x, center_y) =
+            project_to_svg(viewport.center_lat, viewport.center_lon, viewport);
+        let (scale_bar_px, scale_label) = compute_scale_bar(viewport);
 
-    let lon_step = ((viewport.max_lon - viewport.min_lon) * 0.35).max(0.01);
-    let lat_step = ((viewport.max_lat - viewport.min_lat) * 0.35).max(0.01);
-    let q_ref = (!parsed.q.is_empty()).then_some(parsed.q.as_str());
+        let lon_step = ((viewport.max_lon - viewport.min_lon) * 0.35).max(0.01);
+        let lat_step = ((viewport.max_lat - viewport.min_lat) * 0.35).max(0.01);
+        let q_ref = (!parsed.q.is_empty()).then_some(parsed.q.as_str());
 
-    let nav_zoom_in = build_maps_href(
-        viewport.center_lat,
-        viewport.center_lon,
-        viewport.zoom.saturating_add(1).min(18),
-        q_ref,
-        None,
-    );
-    let nav_zoom_out = build_maps_href(
-        viewport.center_lat,
-        viewport.center_lon,
-        viewport.zoom.saturating_sub(1),
-        q_ref,
-        None,
-    );
-    let nav_pan_n = build_maps_href(
-        (viewport.center_lat + lat_step).clamp(-89.9, 89.9),
-        viewport.center_lon,
-        viewport.zoom,
-        q_ref,
-        None,
-    );
-    let nav_pan_s = build_maps_href(
-        (viewport.center_lat - lat_step).clamp(-89.9, 89.9),
-        viewport.center_lon,
-        viewport.zoom,
-        q_ref,
-        None,
-    );
-    let nav_pan_w = build_maps_href(
-        viewport.center_lat,
-        (viewport.center_lon - lon_step).clamp(-180.0, 180.0),
-        viewport.zoom,
-        q_ref,
-        None,
-    );
-    let nav_pan_e = build_maps_href(
-        viewport.center_lat,
-        (viewport.center_lon + lon_step).clamp(-180.0, 180.0),
-        viewport.zoom,
-        q_ref,
-        None,
-    );
+        let nav_zoom_in = build_maps_href(
+            viewport.center_lat,
+            viewport.center_lon,
+            viewport.zoom.saturating_add(1).min(18),
+            q_ref,
+            None,
+        );
+        let nav_zoom_out = build_maps_href(
+            viewport.center_lat,
+            viewport.center_lon,
+            viewport.zoom.saturating_sub(1),
+            q_ref,
+            None,
+        );
+        let nav_pan_n = build_maps_href(
+            (viewport.center_lat + lat_step).clamp(-89.9, 89.9),
+            viewport.center_lon,
+            viewport.zoom,
+            q_ref,
+            None,
+        );
+        let nav_pan_s = build_maps_href(
+            (viewport.center_lat - lat_step).clamp(-89.9, 89.9),
+            viewport.center_lon,
+            viewport.zoom,
+            q_ref,
+            None,
+        );
+        let nav_pan_w = build_maps_href(
+            viewport.center_lat,
+            (viewport.center_lon - lon_step).clamp(-180.0, 180.0),
+            viewport.zoom,
+            q_ref,
+            None,
+        );
+        let nav_pan_e = build_maps_href(
+            viewport.center_lat,
+            (viewport.center_lon + lon_step).clamp(-180.0, 180.0),
+            viewport.zoom,
+            q_ref,
+            None,
+        );
 
-    let maps: Vec<MapArchiveView> = discovered
-        .iter()
-        .map(|m| MapArchiveView {
-            map_id: m.map_id.clone(),
-            tile_url: m.tile_url.clone(),
-            size_human: m.size_human.clone(),
-            tile_type_label: m.tile_type_label.clone(),
-            compression_label: m.compression_label.clone(),
-            min_zoom: m.header.min_zoom,
-            max_zoom: m.header.max_zoom,
-            addressed_tiles_count: m.header.addressed_tiles_count,
-            bounds_label: format!(
-                "{:.2}, {:.2} to {:.2}, {:.2}",
-                m.header.min_lat, m.header.min_lon, m.header.max_lat, m.header.max_lon
+        let maps: Vec<MapArchiveView> = discovered
+            .iter()
+            .map(|m| MapArchiveView {
+                map_id: m.map_id.clone(),
+                tile_url: m.tile_url.clone(),
+                size_human: m.size_human.clone(),
+                tile_type_label: m.tile_type_label.clone(),
+                compression_label: m.compression_label.clone(),
+                min_zoom: m.header.min_zoom,
+                max_zoom: m.header.max_zoom,
+                min_lon: format!("{:.6}", m.header.min_lon),
+                min_lat: format!("{:.6}", m.header.min_lat),
+                max_lon: format!("{:.6}", m.header.max_lon),
+                max_lat: format!("{:.6}", m.header.max_lat),
+                addressed_tiles_count: m.header.addressed_tiles_count,
+                bounds_label: format!(
+                    "{:.2}, {:.2} to {:.2}, {:.2}",
+                    m.header.min_lat, m.header.min_lon, m.header.max_lat, m.header.max_lon
+                ),
+                center_href: build_maps_href(
+                    m.header.center_lat,
+                    m.header.center_lon,
+                    m.header.center_zoom.min(18),
+                    q_ref,
+                    None,
+                ),
+            })
+            .collect();
+
+        let tmpl = MapsTemplate {
+            theme,
+            active_profile,
+            query: parsed.q,
+            center_lat: format!("{:.6}", viewport.center_lat),
+            center_lon: format!("{:.6}", viewport.center_lon),
+            center_lat_str: format!("{:.5}", viewport.center_lat),
+            center_lon_str: format!("{:.5}", viewport.center_lon),
+            zoom: viewport.zoom,
+            view_min_lon: format!("{:.6}", viewport.min_lon),
+            view_max_lon: format!("{:.6}", viewport.max_lon),
+            view_min_lat: format!("{:.6}", viewport.min_lat),
+            view_max_lat: format!("{:.6}", viewport.max_lat),
+            viewport_bounds_label: format!(
+                "{:.3}, {:.3} → {:.3}, {:.3}",
+                viewport.min_lat, viewport.min_lon, viewport.max_lat, viewport.max_lon
             ),
-            center_href: build_maps_href(
-                m.header.center_lat,
-                m.header.center_lon,
-                m.header.center_zoom.min(18),
-                q_ref,
-                None,
-            ),
-        })
-        .collect();
+            center_svg_x: format!("{center_x:.1}"),
+            center_svg_y: format!("{center_y:.1}"),
+            center_cross_x1: format!("{:.1}", center_x - 16.0),
+            center_cross_x2: format!("{:.1}", center_x + 16.0),
+            center_cross_y1: format!("{:.1}", center_y - 16.0),
+            center_cross_y2: format!("{:.1}", center_y + 16.0),
+            scale_bar_px: format!("{:.1}", scale_bar_px + 2.0),
+            scale_label,
+            nav_zoom_in,
+            nav_zoom_out,
+            nav_pan_n,
+            nav_pan_s,
+            nav_pan_w,
+            nav_pan_e,
+            lon_lines,
+            lat_lines,
+            archive_boxes,
+            pins,
+            maps,
+            places,
+        };
 
-    let tmpl = MapsTemplate {
-        theme,
-        active_profile,
-        query: parsed.q,
-        center_lat: format!("{:.6}", viewport.center_lat),
-        center_lon: format!("{:.6}", viewport.center_lon),
-        center_lat_str: format!("{:.5}", viewport.center_lat),
-        center_lon_str: format!("{:.5}", viewport.center_lon),
-        zoom: viewport.zoom,
-        view_min_lon: format!("{:.6}", viewport.min_lon),
-        view_max_lon: format!("{:.6}", viewport.max_lon),
-        view_min_lat: format!("{:.6}", viewport.min_lat),
-        view_max_lat: format!("{:.6}", viewport.max_lat),
-        viewport_bounds_label: format!(
-            "{:.3}, {:.3} → {:.3}, {:.3}",
-            viewport.min_lat, viewport.min_lon, viewport.max_lat, viewport.max_lon
-        ),
-        center_svg_x: format!("{center_x:.1}"),
-        center_svg_y: format!("{center_y:.1}"),
-        center_cross_x1: format!("{:.1}", center_x - 16.0),
-        center_cross_x2: format!("{:.1}", center_x + 16.0),
-        center_cross_y1: format!("{:.1}", center_y - 16.0),
-        center_cross_y2: format!("{:.1}", center_y + 16.0),
-        scale_bar_px: format!("{:.1}", scale_bar_px + 2.0),
-        scale_label,
-        nav_zoom_in,
-        nav_zoom_out,
-        nav_pan_n,
-        nav_pan_s,
-        nav_pan_w,
-        nav_pan_e,
-        lon_lines,
-        lat_lines,
-        archive_boxes,
-        pins,
-        maps,
-        places,
-    };
+        tmpl.render()
+    })
+    .await;
 
-    match tmpl.render() {
-        Ok(html) => (StatusCode::OK, Html(html)).into_response(),
-        Err(err) => {
+    match tmpl_res {
+        Ok(Ok(html)) => (StatusCode::OK, Html(html)).into_response(),
+        Ok(Err(err)) => {
             tracing::error!(error = %err, "maps template render failed");
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "blocking maps handler task failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
         }
     }
 }
@@ -826,28 +914,39 @@ async fn maps_handler(
 async fn maps_api_places_handler(
     State(state): State<Arc<AppState>>,
     Query(raw_query): Query<MapsQueryParams>,
-) -> impl IntoResponse {
+) -> Response {
     let parsed = raw_query.parse();
-    let maps = discover_pmtiles(state.registry.packs_dir());
-    let places = load_gazetteer_places(&state, &parsed);
-    let viewport = compute_viewport(&parsed, &places, &maps);
+    let state_bg = Arc::clone(&state);
+    match tokio::task::spawn_blocking(move || {
+        let maps = discover_pmtiles(state_bg.registry.packs_dir());
+        let places = load_gazetteer_places(&state_bg, &parsed);
+        let viewport = compute_viewport(&parsed, &places, &maps);
 
-    Json(MapsApiResponse {
-        query: parsed.q,
-        center: MapsCenterJson {
-            lat: viewport.center_lat,
-            lon: viewport.center_lon,
-            zoom: viewport.zoom,
-        },
-        bounds: MapsBoundsJson {
-            min_lon: viewport.min_lon,
-            min_lat: viewport.min_lat,
-            max_lon: viewport.max_lon,
-            max_lat: viewport.max_lat,
-        },
-        maps,
-        places,
+        MapsApiResponse {
+            query: parsed.q,
+            center: MapsCenterJson {
+                lat: viewport.center_lat,
+                lon: viewport.center_lon,
+                zoom: viewport.zoom,
+            },
+            bounds: MapsBoundsJson {
+                min_lon: viewport.min_lon,
+                min_lat: viewport.min_lat,
+                max_lon: viewport.max_lon,
+                max_lat: viewport.max_lat,
+            },
+            maps,
+            places,
+        }
     })
+    .await
+    {
+        Ok(payload) => Json(payload).into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "blocking maps_api_places task failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
+        }
+    }
 }
 
 async fn maps_tile_handler(
@@ -859,119 +958,19 @@ async fn maps_tile_handler(
         return (StatusCode::BAD_REQUEST, "Invalid map_id").into_response();
     }
 
-    let Some(path) = resolve_map_file_path(state.registry.packs_dir(), &map_id) else {
+    let Some(path) = resolve_map_file_path_async(state.registry.packs_dir(), &map_id).await else {
         return (StatusCode::NOT_FOUND, "Map archive not found").into_response();
     };
 
-    let mut file = match tokio::fs::File::open(&path).await {
-        Ok(f) => f,
-        Err(err) => {
-            tracing::warn!(
-                map_id = %map_id,
-                path = %path.display(),
-                error = %err,
-                "failed to open PMTiles archive"
-            );
-            return (StatusCode::NOT_FOUND, "Map archive not found").into_response();
-        }
+    let range_header = match headers.get(header::RANGE) {
+        Some(raw) => match raw.to_str() {
+            Ok(s) => Some(s),
+            Err(_) => Some("invalid"),
+        },
+        None => None,
     };
 
-    let total_len = match file.metadata().await {
-        Ok(meta) if meta.is_file() => meta.len(),
-        Ok(_) => return (StatusCode::NOT_FOUND, "Map archive not found").into_response(),
-        Err(err) => {
-            tracing::error!(
-                map_id = %map_id,
-                error = %err,
-                "failed to read PMTiles archive metadata"
-            );
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to read map archive",
-            )
-                .into_response();
-        }
-    };
-
-    if let Some(raw_range) = headers.get(header::RANGE) {
-        let range_str = match raw_range.to_str() {
-            Ok(s) => s,
-            Err(_) => return range_not_satisfiable_response(total_len),
-        };
-        let Some((start, end)) = parse_http_range(range_str, total_len) else {
-            return range_not_satisfiable_response(total_len);
-        };
-
-        if let Err(err) = file.seek(SeekFrom::Start(start)).await {
-            tracing::error!(
-                map_id = %map_id,
-                start,
-                error = %err,
-                "failed to seek PMTiles archive"
-            );
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to seek map archive",
-            )
-                .into_response();
-        }
-
-        let length = end.saturating_sub(start).saturating_add(1);
-        let content_range = format!("bytes {start}-{end}/{total_len}");
-        let content_length = length.to_string();
-        let body = Body::from_stream(RangeFileStream::new(file, length));
-
-        let mut resp = Response::new(body);
-        *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
-        let resp_headers = resp.headers_mut();
-        resp_headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/vnd.pmtiles"),
-        );
-        resp_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-        if let Ok(val) = HeaderValue::from_str(&content_range) {
-            resp_headers.insert(header::CONTENT_RANGE, val);
-        }
-        if let Ok(val) = HeaderValue::from_str(&content_length) {
-            resp_headers.insert(header::CONTENT_LENGTH, val);
-        }
-        resp_headers.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("public, max-age=86400"),
-        );
-        return resp;
-    }
-
-    // No Range header: stream the entire archive in 64 KiB chunks.
-    let content_length = total_len.to_string();
-    let body = Body::from_stream(RangeFileStream::new(file, total_len));
-    let mut resp = Response::new(body);
-    *resp.status_mut() = StatusCode::OK;
-    let resp_headers = resp.headers_mut();
-    resp_headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/vnd.pmtiles"),
-    );
-    resp_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    if let Ok(val) = HeaderValue::from_str(&content_length) {
-        resp_headers.insert(header::CONTENT_LENGTH, val);
-    }
-    resp_headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=86400"),
-    );
-    resp
-}
-
-fn range_not_satisfiable_response(total_len: u64) -> Response {
-    let content_range = format!("bytes */{total_len}");
-    let mut resp = (StatusCode::RANGE_NOT_SATISFIABLE, "Range Not Satisfiable").into_response();
-    let headers = resp.headers_mut();
-    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    if let Ok(val) = HeaderValue::from_str(&content_range) {
-        headers.insert(header::CONTENT_RANGE, val);
-    }
-    resp
+    media_routes::stream_file_range(&path, "application/vnd.pmtiles", range_header).await
 }
 
 // ============================================================================
@@ -1051,6 +1050,7 @@ fn load_gazetteer_places(state: &AppState, query: &ParsedMapsQuery) -> Vec<Place
         raw_docs.truncate(MAX_PLACES);
     }
 
+    let all_packs = state.registry.list_packs();
     let q_ref = (!query.q.is_empty()).then_some(query.q.as_str());
     let mut places = Vec::with_capacity(raw_docs.len());
 
@@ -1071,6 +1071,7 @@ fn load_gazetteer_places(state: &AppState, query: &ParsedMapsQuery) -> Vec<Place
             .is_some_and(|sel| sel.eq_ignore_ascii_case(&doc.slug));
         let wiki_links = find_wiki_links_for_place(
             state,
+            &all_packs,
             &pack.pack_id,
             &doc.slug,
             &doc.title,
@@ -1118,8 +1119,11 @@ fn parse_place_metadata(raw: Option<&str>) -> Option<PlaceMetadata> {
     serde_json::from_str(text).ok()
 }
 
+/// Resolves direct `O(log N)` slug lookups across local wiki articles and mounted packs
+/// without running any FTS5 fan-out queries.
 fn find_wiki_links_for_place(
     state: &AppState,
+    packs: &[MountedPack],
     place_pack_id: &str,
     place_slug: &str,
     place_title: &str,
@@ -1127,120 +1131,82 @@ fn find_wiki_links_for_place(
 ) -> Vec<WikiLinkView> {
     let mut links: Vec<WikiLinkView> = Vec::new();
     let mut seen_hrefs: HashSet<String> = HashSet::new();
-    let packs = state.registry.list_packs();
 
-    // 1. Direct lookup via `wiki_slug` (exact, lowercase, and kebab-case slugified).
-    if let Some(raw_slug) = wiki_slug.map(str::trim).filter(|s| !s.is_empty()) {
-        let mut candidates = Vec::with_capacity(3);
-        candidates.push(raw_slug.to_owned());
-        let lower = raw_slug.to_ascii_lowercase();
-        if !candidates.contains(&lower) {
-            candidates.push(lower);
-        }
-        let slugified = slugify_wiki_title(raw_slug);
-        if !slugified.is_empty() && !candidates.contains(&slugified) {
-            candidates.push(slugified);
-        }
+    let candidates = build_place_slug_candidates(wiki_slug, place_title);
+    if candidates.is_empty() {
+        return links;
+    }
 
-        for cand in &candidates {
-            if links.len() >= MAX_WIKI_LINKS_PER_PLACE {
-                return links;
-            }
-            if let Ok(Some(local_doc)) = state.library.get_wiki_article(cand) {
-                let href = format!("/wiki/{}", local_doc.article.slug);
-                if seen_hrefs.insert(href.clone()) {
-                    links.push(WikiLinkView {
-                        title: local_doc.article.title,
-                        href,
-                        source: "Field Notes".to_owned(),
-                    });
-                }
-            }
+    for cand in &candidates {
+        if links.len() >= MAX_WIKI_LINKS_PER_PLACE {
+            return links;
         }
-
-        for pack in &packs {
-            if links.len() >= MAX_WIKI_LINKS_PER_PLACE {
-                return links;
-            }
-            for cand in &candidates {
-                if let Ok(doc) = pack.reader.get_document_by_slug(cand) {
-                    if doc.doc_type == DocType::Place
-                        || (pack.pack_id == place_pack_id && doc.slug == place_slug)
-                    {
-                        continue;
-                    }
-                    let href = format!("/read/{}/{}", pack.pack_id, doc.slug);
-                    if seen_hrefs.insert(href.clone()) {
-                        links.push(WikiLinkView {
-                            title: doc.title,
-                            href,
-                            source: pack.reader.meta().title.clone(),
-                        });
-                        break;
-                    }
-                }
+        if let Ok(Some(local_doc)) = state.library.get_wiki_article(cand) {
+            let href = format!("/wiki/{}", local_doc.article.slug);
+            if seen_hrefs.insert(href.clone()) {
+                links.push(WikiLinkView {
+                    title: local_doc.article.title,
+                    href,
+                    source: "Field Notes".to_owned(),
+                });
             }
         }
     }
 
-    // 2. Federated FTS5 fallback across mounted encyclopedia packs & local wiki.
-    if links.len() < MAX_WIKI_LINKS_PER_PLACE {
-        let mut search_terms: Vec<String> = Vec::with_capacity(2);
-        if let Some(ws) = wiki_slug.map(str::trim).filter(|s| !s.is_empty()) {
-            let normalized = ws.replace(['_', '-'], " ");
-            if !normalized.trim().is_empty() {
-                search_terms.push(normalized);
-            }
+    for pack in packs {
+        if links.len() >= MAX_WIKI_LINKS_PER_PLACE {
+            return links;
         }
-        if !search_terms
-            .iter()
-            .any(|t| t.eq_ignore_ascii_case(place_title))
-        {
-            search_terms.push(place_title.to_owned());
-        }
-
-        for term in search_terms {
-            if links.len() >= MAX_WIKI_LINKS_PER_PLACE {
-                break;
-            }
-            let hits = search::federated_search_with_local(
-                &state.registry,
-                &state.library,
-                &SearchParams {
-                    q: term,
-                    pack: None,
-                    taxon: None,
-                    doc_type: None,
-                    limit: 6,
-                },
-            );
-            for hit in hits {
-                if links.len() >= MAX_WIKI_LINKS_PER_PLACE {
-                    break;
-                }
-                if hit.doc_type == DocType::Place
-                    || hit.pack_id == "uploads"
-                    || (hit.pack_id == place_pack_id && hit.slug == place_slug)
+        for cand in &candidates {
+            if let Ok(doc) = pack.reader.get_document_by_slug(cand) {
+                if doc.doc_type == DocType::Place
+                    || (pack.pack_id == place_pack_id && doc.slug == place_slug)
                 {
                     continue;
                 }
-                if seen_hrefs.insert(hit.href.clone()) {
-                    let source = if hit.pack_id == "wiki" {
-                        "Field Notes".to_owned()
-                    } else {
-                        hit.pack_title
-                    };
+                let href = match doc.doc_type {
+                    DocType::Video => format!("/video/{}/{}", pack.pack_id, doc.slug),
+                    _ => format!("/read/{}/{}", pack.pack_id, doc.slug),
+                };
+                if seen_hrefs.insert(href.clone()) {
                     links.push(WikiLinkView {
-                        title: hit.title,
-                        href: hit.href,
-                        source,
+                        title: doc.title,
+                        href,
+                        source: pack.reader.meta().title.clone(),
                     });
+                    break;
                 }
             }
         }
     }
 
     links
+}
+
+fn build_place_slug_candidates(wiki_slug: Option<&str>, place_title: &str) -> Vec<String> {
+    let mut candidates = Vec::with_capacity(6);
+    let mut push_unique = |val: String| {
+        if !val.is_empty() && !candidates.contains(&val) {
+            candidates.push(val);
+        }
+    };
+
+    if let Some(raw_slug) = wiki_slug.map(str::trim).filter(|s| !s.is_empty()) {
+        push_unique(raw_slug.to_owned());
+        let lower = raw_slug.to_ascii_lowercase();
+        push_unique(lower.clone());
+        push_unique(raw_slug.replace('_', "-"));
+        push_unique(lower.replace('_', "-"));
+        push_unique(raw_slug.replace('-', "_"));
+        push_unique(lower.replace('-', "_"));
+        push_unique(slugify_wiki_title(raw_slug));
+    } else {
+        let slugified = slugify_wiki_title(place_title);
+        push_unique(slugified.clone());
+        push_unique(slugified.replace('-', "_"));
+    }
+
+    candidates
 }
 
 // ============================================================================
@@ -2461,6 +2427,154 @@ mod tests {
         assert_eq!(api_json["places"].as_array().expect("places").len(), 1);
         assert_eq!(api_json["places"][0]["slug"], "alpine-matterhorn");
 
+        // 8. Tile Range responses include `X-Content-Type-Options: nosniff` and fall back to
+        //    200 OK on RFC 9110 multi-range headers via `media_routes::stream_file_range`.
+        assert_eq!(
+            range_resp.header("x-content-type-options"),
+            Some("nosniff"),
+            "206 Range response must include X-Content-Type-Options: nosniff"
+        );
+        assert_eq!(
+            full_resp.header("x-content-type-options"),
+            Some("nosniff"),
+            "200 full response must include X-Content-Type-Options: nosniff"
+        );
+        assert_eq!(
+            oob_resp.header("x-content-type-options"),
+            Some("nosniff"),
+            "416 response must include X-Content-Type-Options: nosniff"
+        );
+
+        let multi_range_resp = send_http(
+            addr,
+            "GET /maps/tiles/alps-topo HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-10, 20-30\r\n\r\n",
+        )
+        .await;
+        assert_eq!(
+            multi_range_resp.status, 200,
+            "syntactically valid multi-range header must fall back to 200 OK full response"
+        );
+        assert_eq!(
+            multi_range_resp.header("x-content-type-options"),
+            Some("nosniff")
+        );
+        assert_eq!(multi_range_resp.body.len(), map_bytes.len());
+
+        // 9. Verify progressive offline PMTiles canvas renderer markup & touch-action CSS exist.
+        assert!(html.contains("touch-action: manipulation;"));
+        assert!(html.contains("maps-canvas"));
+
         handle.abort();
+    }
+
+    #[test]
+    fn find_wiki_links_uses_direct_slug_lookup_without_fts_fan_out() {
+        let guard = TempDirGuard::new("direct_slug_only");
+        let cfg_block = SolidBlockConfig {
+            target_block_bytes: 2048,
+            compression_level: 3,
+            train_dict: false,
+            dict_max_bytes: 0,
+        };
+
+        let meta = PackMetaInput {
+            pack_id: "enc-pack".to_owned(),
+            title: "Encyclopedia".to_owned(),
+            description: "Test encyclopedia".to_owned(),
+            source_url: "https://example.org/enc".to_owned(),
+            license: "CC-BY-SA-4.0".to_owned(),
+            language: "en".to_owned(),
+            media_tier: MediaTier::Text,
+            created_at: "2026-12-13T00:00:00Z".to_owned(),
+        };
+        let mut writer =
+            PackWriter::create(&guard.path.join("enc.perg"), meta, cfg_block).expect("create pack");
+
+        // Doc 1: slug matches normalized underscore->hyphen `mont-blanc`.
+        writer.add_document(DocumentInput {
+            slug: "mont-blanc".to_owned(),
+            parent_slug: None,
+            doc_type: DocType::Article,
+            title: "Mont Blanc".to_owned(),
+            subtitle: None,
+            author: None,
+            published_year: None,
+            language: "en".to_owned(),
+            summary: Some("Highest mountain in the Alps.".to_owned()),
+            content_format: ContentFormat::Html,
+            body: b"<p>Mont Blanc rises to 4,808 m.</p>".to_vec(),
+            plain_text: "Mont Blanc rises to 4,808 m.".to_owned(),
+            toc_json: None,
+            metadata_json: None,
+            word_count: 6,
+            taxonomy: vec!["reference".to_owned()],
+        });
+
+        // Doc 2: unrelated slug, mentions `Mont Blanc` repeatedly in plain_text/title so an
+        // FTS5 fan-out would have matched it, whereas direct slug lookup must NOT return it!
+        writer.add_document(DocumentInput {
+            slug: "unrelated-alpine-diary".to_owned(),
+            parent_slug: None,
+            doc_type: DocType::Article,
+            title: "Climbing Mont Blanc in Winter".to_owned(),
+            subtitle: None,
+            author: None,
+            published_year: None,
+            language: "en".to_owned(),
+            summary: Some("Mont Blanc expedition notes.".to_owned()),
+            content_format: ContentFormat::Html,
+            body: b"<p>Mont Blanc Mont Blanc Mont Blanc.</p>".to_vec(),
+            plain_text: "Mont Blanc Mont Blanc Mont Blanc climbing winter diary".to_owned(),
+            toc_json: None,
+            metadata_json: None,
+            word_count: 8,
+            taxonomy: vec!["reference".to_owned()],
+        });
+        writer.finish().expect("finish pack");
+
+        let mut cfg = Config::default();
+        cfg.storage.packs_dir = guard.path.clone();
+        cfg.storage.sqlite_cache_kb = Some(512);
+        cfg.storage.block_lru_mb = Some(1);
+        cfg.storage.max_open_packs = Some(10);
+        let registry = PackRegistry::new(&cfg).expect("registry");
+        let library = LibraryDb::open_in_memory().expect("library");
+        library
+            .create_wiki_article(
+                "Mont Blanc Local Shelter",
+                Some("mont-blanc"),
+                "Emergency bivouac hut notes.",
+                "Ada",
+                &["local/maps".to_owned()],
+                "init",
+            )
+            .expect("local wiki");
+
+        let state = AppState {
+            keeper: Arc::new(crate::keeper::client::KeeperClient::from_config(&cfg)),
+            config: cfg,
+            registry,
+            library: Arc::new(library),
+        };
+        let packs = state.registry.list_packs();
+
+        let links = find_wiki_links_for_place(
+            &state,
+            &packs,
+            "gaz-pack",
+            "place-mont-blanc",
+            "Mont Blanc",
+            Some("Mont_Blanc"),
+        );
+
+        assert_eq!(links.len(), 2);
+        assert!(links.iter().any(|l| l.href == "/wiki/mont-blanc"));
+        assert!(links.iter().any(|l| l.href == "/read/enc-pack/mont-blanc"));
+        assert!(
+            !links
+                .iter()
+                .any(|l| l.href.contains("unrelated-alpine-diary")),
+            "find_wiki_links_for_place must NOT run FTS5 fan-out"
+        );
     }
 }

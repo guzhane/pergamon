@@ -136,6 +136,7 @@
           <input type="hidden" name="question" value="{{ question }}">
           <input type="hidden" name="answer" value="{{ answer_raw }}">
           <input type="hidden" name="citations_json" value="{{ citations_json }}">
+          <input type="hidden" name="safety_banner" value="{% if let Some(banner) = safety_banner %}{{ banner.message }}{% endif %}">
           <button type="submit" class="btn btn-sm btn-primary">Save to Local Wiki</button>
         </form>
 
@@ -317,23 +318,42 @@
   }
 
   function appendLineWithCitations(parent, text, hrefByIndex) {
-    var re = /\[(\d+)\]/g;
+    var re = /\[(\d+(?:\s*,\s*\d+)*)\]/g;
     var lastIdx = 0;
     var match;
     while ((match = re.exec(text)) !== null) {
       if (match.index > lastIdx) {
         parent.appendChild(document.createTextNode(text.slice(lastIdx, match.index)));
       }
-      var num = Number(match[1]);
-      var href = hrefByIndex[num];
-      if (href && isSafeRelativeHref(href)) {
-        var a = document.createElement("a");
-        a.className = "keeper-cite-ref";
-        a.setAttribute("href", href);
-        a.textContent = match[0];
-        parent.appendChild(a);
-      } else {
+      var rawNums = match[1].split(",");
+      var parsedNums = [];
+      var anyValid = false;
+      for (var k = 0; k < rawNums.length; k++) {
+        var n = Number(rawNums[k].trim());
+        parsedNums.push(n);
+        if (hrefByIndex[n] && isSafeRelativeHref(hrefByIndex[n])) {
+          anyValid = true;
+        }
+      }
+      if (!anyValid) {
         parent.appendChild(document.createTextNode(match[0]));
+      } else {
+        for (var m = 0; m < parsedNums.length; m++) {
+          if (m > 0) {
+            parent.appendChild(document.createTextNode(" "));
+          }
+          var num = parsedNums[m];
+          var href = hrefByIndex[num];
+          if (href && isSafeRelativeHref(href)) {
+            var a = document.createElement("a");
+            a.className = "keeper-cite-ref";
+            a.setAttribute("href", href);
+            a.textContent = "[" + String(num) + "]";
+            parent.appendChild(a);
+          } else {
+            parent.appendChild(document.createTextNode("[" + String(num) + "]"));
+          }
+        }
       }
       lastIdx = re.lastIndex;
     }
@@ -368,13 +388,43 @@
     }
   }
 
-  function updateSaveForms(question, answer, passages) {
-    var compactCitations = [];
-    var primaryPack = "keeper";
-    var primarySlug = "keeper-note";
-    var primaryTitle = question || "Library Keeper Answer";
-    var foundReadPassage = false;
+  function resolveNoteTarget(passages, question) {
+    if (Array.isArray(passages)) {
+      for (var i = 0; i < passages.length; i++) {
+        var p = passages[i];
+        if (!p || !isSafeRelativeHref(p.href)) continue;
+        var title = p.title || question || "Library Keeper Answer";
+        if (p.href.indexOf("/read/") === 0 || p.href.indexOf("/video/") === 0) {
+          if (p.pack_id && p.slug) {
+            return { pack_id: p.pack_id, slug: p.slug, doc_title: title };
+          }
+          var rest = p.href.indexOf("/read/") === 0 ? p.href.slice(6) : p.href.slice(7);
+          var slash = rest.indexOf("/");
+          if (slash > 0 && slash < rest.length - 1) {
+            return { pack_id: rest.slice(0, slash), slug: rest.slice(slash + 1), doc_title: title };
+          }
+        } else if (p.href.indexOf("/wiki/") === 0) {
+          var wikiSlug = p.href.slice(6) || p.slug;
+          if (wikiSlug) {
+            return { pack_id: "wiki", slug: wikiSlug, doc_title: title };
+          }
+        } else if (p.href.indexOf("/uploads/") === 0) {
+          var uploadId = p.href.slice(9) || p.slug;
+          if (uploadId) {
+            return { pack_id: "uploads", slug: uploadId, doc_title: title };
+          }
+        }
+      }
+    }
+    return {
+      pack_id: "keeper",
+      slug: "keeper-note",
+      doc_title: question || "Library Keeper Answer"
+    };
+  }
 
+  function updateSaveForms(question, answer, passages, safetyBanner) {
+    var compactCitations = [];
     if (Array.isArray(passages)) {
       for (var i = 0; i < passages.length; i++) {
         var p = passages[i];
@@ -384,25 +434,22 @@
           title: p.title || "",
           href: isSafeRelativeHref(p.href) ? p.href : ""
         });
-        if (!foundReadPassage && isSafeRelativeHref(p.href) && p.href.indexOf("/read/") === 0 && p.pack_id && p.slug) {
-          primaryPack = p.pack_id;
-          primarySlug = p.slug;
-          primaryTitle = p.title || primaryTitle;
-          foundReadPassage = true;
-        }
       }
     }
 
+    var target = resolveNoteTarget(passages, question);
     var citationsJson = JSON.stringify(compactCitations);
+    var bannerText = (safetyBanner && typeof safetyBanner.message === "string") ? safetyBanner.message : "";
     setFormField(wikiForm, "question", question);
     setFormField(wikiForm, "answer", answer);
     setFormField(wikiForm, "citations_json", citationsJson);
+    setFormField(wikiForm, "safety_banner", bannerText);
 
     setFormField(noteForm, "question", question);
     setFormField(noteForm, "answer", answer);
-    setFormField(noteForm, "pack_id", primaryPack);
-    setFormField(noteForm, "slug", primarySlug);
-    setFormField(noteForm, "doc_title", primaryTitle);
+    setFormField(noteForm, "pack_id", target.pack_id);
+    setFormField(noteForm, "slug", target.slug);
+    setFormField(noteForm, "doc_title", target.doc_title);
     setFormField(noteForm, "citations_json", citationsJson);
   }
 
@@ -423,17 +470,52 @@
     if (saveActions) saveActions.hidden = true;
 
     var currentPassages = [];
+    var currentSafetyBanner = null;
     var hrefByIndex = {};
     var fullAnswer = "";
     var receivedDone = false;
     var streamFailed = false;
+    var renderScheduled = false;
+    var rafId = null;
+
+    function flushAnswerRender() {
+      if (rafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      renderScheduled = false;
+      renderAnswerText(fullAnswer, hrefByIndex);
+    }
+
+    function scheduleAnswerRender() {
+      if (renderScheduled) return;
+      if (typeof requestAnimationFrame === "function") {
+        renderScheduled = true;
+        rafId = requestAnimationFrame(function () {
+          rafId = null;
+          renderScheduled = false;
+          renderAnswerText(fullAnswer, hrefByIndex);
+        });
+      } else {
+        renderAnswerText(fullAnswer, hrefByIndex);
+      }
+    }
+
+    var fetchHeaders = {
+      "Content-Type": "application/x-www-form-urlencoded",
+      "Accept": "text/event-stream"
+    };
+    var csrfMeta = document.querySelector('meta[name="csrf-token"]');
+    if (csrfMeta) {
+      var csrfToken = (csrfMeta.getAttribute("content") || "").trim();
+      if (csrfToken) {
+        fetchHeaders["X-CSRF-Token"] = csrfToken;
+      }
+    }
 
     fetch("/keeper/stream", {
       method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "Accept": "text/event-stream"
-      },
+      headers: fetchHeaders,
       body: new URLSearchParams({ question: question }).toString()
     }).then(function (response) {
       if (!response.ok || !response.body) {
@@ -462,6 +544,7 @@
 
         if (eventName === "meta") {
           currentPassages = Array.isArray(payload.passages) ? payload.passages : [];
+          currentSafetyBanner = payload.safety_banner || null;
           hrefByIndex = {};
           for (var i = 0; i < currentPassages.length; i++) {
             var p = currentPassages[i];
@@ -469,7 +552,7 @@
               hrefByIndex[Number(p.index)] = p.href;
             }
           }
-          renderSafetyBanner(payload.safety_banner || null);
+          renderSafetyBanner(currentSafetyBanner);
           renderCitations(currentPassages);
           var metaText = (payload.tier || "") + (payload.model ? (" \u00B7 " + payload.model) : "");
           if (answerMeta) answerMeta.textContent = metaText;
@@ -477,17 +560,19 @@
         } else if (eventName === "token") {
           if (typeof payload.text === "string" && payload.text.length > 0) {
             fullAnswer += payload.text;
-            renderAnswerText(fullAnswer, hrefByIndex);
+            scheduleAnswerRender();
           }
         } else if (eventName === "error") {
           streamFailed = true;
+          flushAnswerRender();
           showError(payload.message || "Keeper streaming error.");
           if (saveActions) saveActions.hidden = true;
           if (statusEl) statusEl.textContent = "";
         } else if (eventName === "done") {
           receivedDone = true;
+          flushAnswerRender();
           if (!streamFailed) {
-            updateSaveForms(question, fullAnswer, currentPassages);
+            updateSaveForms(question, fullAnswer, currentPassages, currentSafetyBanner);
             if (saveActions && fullAnswer.trim().length > 0) {
               saveActions.hidden = false;
             }
@@ -531,9 +616,10 @@
           if (step.done) {
             buffer += decoder.decode();
             processBuffer(true);
+            flushAnswerRender();
             if (!streamFailed && !receivedDone) {
               if (fullAnswer.trim().length > 0) {
-                updateSaveForms(question, fullAnswer, currentPassages);
+                updateSaveForms(question, fullAnswer, currentPassages, currentSafetyBanner);
                 if (saveActions) saveActions.hidden = false;
               }
               if (statusEl) statusEl.textContent = "Answer complete.";
@@ -548,6 +634,7 @@
 
       return pump();
     }).catch(function (err) {
+      flushAnswerRender();
       showError(err && err.message ? err.message : "Failed to contact Library Keeper.");
       if (statusEl) statusEl.textContent = "";
     }).finally(function () {

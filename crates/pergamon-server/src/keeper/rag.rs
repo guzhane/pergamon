@@ -7,11 +7,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use pergamon_core::config::KeeperTier;
 use pergamon_core::library::LibraryDb;
+use pergamon_core::library::wiki::LocalSearchHit;
+use pergamon_core::pack::reader::sanitize_fts_query;
 use pergamon_core::pack::schema;
-use pergamon_core::pack::types::{ContentFormat, DocType, DocumentRecord};
+use pergamon_core::pack::types::{ContentFormat, DocType, DocumentRecord, SearchHit};
 use pergamon_core::vec_sidecar::{self, VecSidecarReader};
 use pulldown_cmark::{Event, Options, Parser};
 use serde::{Deserialize, Serialize};
@@ -19,7 +22,7 @@ use tokio::sync::mpsc;
 
 use crate::keeper::client::{ChatMessage, KeeperClient};
 use crate::registry::{MountedPack, PackRegistry};
-use crate::search::{self, FederatedHit, SearchParams};
+use crate::search::FederatedHit;
 
 /// Explicit refusal returned without invoking the LLM when no library sources match.
 pub const NO_SOURCES_MESSAGE: &str = "No matching source documents were found in your mounted \
@@ -34,11 +37,27 @@ const MIN_VEC_COSINE_SCORE: f32 = 0.15;
 /// Default sampling temperature for grounded Keeper answers.
 const GROUNDED_TEMPERATURE: f32 = 0.2;
 
-/// Hard excerpt character ceiling for Tier 1 (Pi 3 micro models with 512–1024 token windows).
-const TIER1_MAX_EXCERPT_CHARS: usize = 1600;
+/// Hard excerpt character ceiling for Tier 1 (Pi 3 micro models with 512-token windows).
+///
+/// Leaves headroom for the terse system prompt (~130 chars), source heading (~120 chars),
+/// bounded question (200 chars), chat template tokens, and 192 output tokens within 512 tokens.
+const TIER1_MAX_EXCERPT_CHARS: usize = 720;
 
 /// Hard question character ceiling for Tier 1 prompts.
-const TIER1_MAX_QUESTION_CHARS: usize = 512;
+const TIER1_MAX_QUESTION_CHARS: usize = 200;
+
+/// Hard pack/document title character ceilings in Tier 1 prompt headers.
+const TIER1_MAX_PACK_TITLE_CHARS: usize = 48;
+const TIER1_MAX_DOC_TITLE_CHARS: usize = 64;
+
+/// Maximum character length allowed for any single whitespace-free token in `cap_words`.
+const MAX_SINGLE_TOKEN_CHARS: usize = 64;
+
+/// Maximum average characters per word multiplier enforced in `cap_words`.
+const MAX_CHARS_PER_WORD: usize = 12;
+
+/// Minimum keyword length used for cross-pack multi-hop title queries.
+const MULTI_HOP_MIN_KEYWORD_CHARS: usize = 4;
 
 /// Maximum number of per-keyword fallback FTS5 queries when the full AND query is sparse.
 const MAX_FALLBACK_KEYWORDS: usize = 6;
@@ -153,6 +172,35 @@ const STRUCTURAL_BANNER: SafetyBanner = SafetyBanner {
 injury. Verify all load calculations, spans, materials, and construction procedures directly in \
 the cited primary manual before building or repairing.",
 };
+
+const FOOD_SAFETY_BANNER: SafetyBanner = SafetyBanner {
+    domain: "food-safety",
+    message: "Food & Foraging Safety Notice: Misidentifying wild plants or mushrooms, or \
+improperly canning and preserving low-acid foods, can cause fatal poisoning or botulism. \
+Verify all identification keys, processing times, temperatures, and pressures directly in the \
+cited primary manual before consuming.",
+};
+
+const MEDICINE_TAXA: &[&str] = &["medicine"];
+
+const CHEMISTRY_TAXA: &[&str] = &["science/chemistry", "chemistry"];
+
+const ELECTRICAL_TAXA: &[&str] = &[
+    "energy/batteries",
+    "energy/electronics",
+    "energy/repair",
+    "energy/solar-wind",
+    "engineering/electrical",
+    "electrical",
+];
+
+const STRUCTURAL_TAXA: &[&str] = &[
+    "engineering/structures",
+    "engineering/structural",
+    "structural",
+];
+
+const FOOD_SAFETY_TAXA: &[&str] = &["agriculture/foraging", "agriculture/preservation"];
 
 const MEDICINE_TOKENS: &[&str] = &[
     "medicine",
@@ -288,65 +336,270 @@ const STRUCTURAL_PHRASES: &[&str] = &[
     "roof load",
 ];
 
-/// Detects whether a question or retrieved passage taxonomy touches a high-stakes domain
-/// (`medicine`, `chemistry`, `electrical`, or `structural`) requiring primary-source verification.
+const FOOD_SAFETY_TOKENS: &[&str] = &[
+    "botulism",
+    "botulinum",
+    "foraging",
+    "forage",
+    "toadstool",
+    "amanita",
+    "hemlock",
+    "nightshade",
+    "oleander",
+    "foxglove",
+    "canning",
+];
+
+const FOOD_SAFETY_PHRASES: &[&str] = &[
+    "wild mushroom",
+    "wild mushrooms",
+    "edible plant",
+    "edible plants",
+    "poisonous plant",
+    "poisonous plants",
+    "pressure canner",
+    "pressure canning",
+    "water bath canning",
+];
+
+/// Detects whether a question or retrieved passage (canonical taxonomy slugs, title, or excerpt)
+/// touches a high-stakes domain (`medicine`, `chemistry`, `electrical`, `structural`, or
+/// `food-safety`) requiring primary-source verification.
 #[must_use]
 pub fn detect_safety_banner(question: &str, passages: &[RetrievedPassage]) -> Option<SafetyBanner> {
-    let q_lower = question.to_ascii_lowercase();
-    let q_tokens: HashSet<String> = tokenize_lower(&q_lower).into_iter().collect();
-
-    let mut taxa_tokens: HashSet<String> = HashSet::new();
+    let mut texts_lower: Vec<String> = Vec::with_capacity(1 + passages.len() * 2);
     let mut taxa_lower: Vec<String> = Vec::new();
+    let mut all_tokens: HashSet<String> = HashSet::new();
+
+    let q_lower = question.to_ascii_lowercase();
+    for tok in tokenize_lower(&q_lower) {
+        all_tokens.insert(tok);
+    }
+    texts_lower.push(q_lower);
+
     for passage in passages {
         for taxon in &passage.taxa {
-            let lower = taxon.to_ascii_lowercase();
+            let lower = taxon.trim().to_ascii_lowercase();
+            if lower.is_empty() {
+                continue;
+            }
             for tok in tokenize_lower(&lower) {
-                taxa_tokens.insert(tok);
+                all_tokens.insert(tok);
             }
             taxa_lower.push(lower);
         }
+        if !passage.title.trim().is_empty() {
+            let lower = passage.title.to_ascii_lowercase();
+            for tok in tokenize_lower(&lower) {
+                all_tokens.insert(tok);
+            }
+            texts_lower.push(lower);
+        }
+        if !passage.excerpt.trim().is_empty() {
+            let lower = passage.excerpt.to_ascii_lowercase();
+            for tok in tokenize_lower(&lower) {
+                all_tokens.insert(tok);
+            }
+            texts_lower.push(lower);
+        }
     }
 
-    let matches_domain = |tokens: &[&str], phrases: &[&str]| -> bool {
-        if tokens
+    let matches_taxa = |canonical_taxa: &[&str]| -> bool {
+        canonical_taxa
             .iter()
-            .any(|t| q_tokens.contains(*t) || taxa_tokens.contains(*t))
-        {
+            .any(|target| taxa_lower.iter().any(|t| taxon_matches_slug(t, target)))
+    };
+
+    let matches_text = |tokens: &[&str], phrases: &[&str]| -> bool {
+        if tokens.iter().any(|t| all_tokens.contains(*t)) {
             return true;
         }
         phrases.iter().any(|phrase| {
-            contains_bounded_phrase(&q_lower, phrase)
+            texts_lower
+                .iter()
+                .any(|txt| contains_bounded_phrase(txt, phrase))
                 || taxa_lower
                     .iter()
                     .any(|taxon| contains_bounded_phrase(taxon, phrase))
         })
     };
 
-    if matches_domain(MEDICINE_TOKENS, MEDICINE_PHRASES) {
+    // Prefer explicit canonical taxonomy slugs first so domain classification is exact.
+    if matches_taxa(MEDICINE_TAXA) {
         return Some(MEDICINE_BANNER);
     }
-    if matches_domain(CHEMISTRY_TOKENS, CHEMISTRY_PHRASES) {
+    if matches_taxa(CHEMISTRY_TAXA) {
         return Some(CHEMISTRY_BANNER);
     }
-    if matches_domain(ELECTRICAL_TOKENS, ELECTRICAL_PHRASES) {
+    if matches_taxa(ELECTRICAL_TAXA) {
         return Some(ELECTRICAL_BANNER);
     }
-    if matches_domain(STRUCTURAL_TOKENS, STRUCTURAL_PHRASES) {
+    if matches_taxa(STRUCTURAL_TAXA) {
+        return Some(STRUCTURAL_BANNER);
+    }
+    if matches_taxa(FOOD_SAFETY_TAXA) {
+        return Some(FOOD_SAFETY_BANNER);
+    }
+
+    if matches_text(MEDICINE_TOKENS, MEDICINE_PHRASES) {
+        return Some(MEDICINE_BANNER);
+    }
+    // Check food-safety before generic chemistry tokens so phrases like "low-acid canning"
+    // classify as food-safety rather than general chemistry.
+    if matches_text(FOOD_SAFETY_TOKENS, FOOD_SAFETY_PHRASES) {
+        return Some(FOOD_SAFETY_BANNER);
+    }
+    if matches_text(CHEMISTRY_TOKENS, CHEMISTRY_PHRASES) {
+        return Some(CHEMISTRY_BANNER);
+    }
+    if matches_text(ELECTRICAL_TOKENS, ELECTRICAL_PHRASES)
+        || texts_lower.iter().any(|t| contains_hazardous_voltage(t))
+    {
+        return Some(ELECTRICAL_BANNER);
+    }
+    if matches_text(STRUCTURAL_TOKENS, STRUCTURAL_PHRASES) {
         return Some(STRUCTURAL_BANNER);
     }
 
     None
 }
 
+fn taxon_matches_slug(taxon_lower: &str, canonical_lower: &str) -> bool {
+    taxon_lower == canonical_lower
+        || taxon_lower
+            .strip_prefix(canonical_lower)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Detects hazardous voltage mentions such as `240 V`, `480v`, `120 VAC`, `48 VDC`, `120-V`,
+/// `0.4 kV`, or `11 kV` while avoiding low-voltage signals (`3.75 V`, `5V`, `12.50 V`) or
+/// non-voltage text (`page 240, v. 2`).
+fn contains_hazardous_voltage(text_lower: &str) -> bool {
+    let bytes = text_lower.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        // Require a non-alphanumeric, non-dot boundary before the number so `a240v` or `.75 V`
+        // cannot match as a standalone integer.
+        if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'.') {
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            continue;
+        }
+
+        let num_start = i;
+        while i < len && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+            i += 1;
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        let num_end = i;
+        let Ok(value) = text_lower[num_start..num_end].parse::<f64>() else {
+            continue;
+        };
+        if !value.is_finite() {
+            continue;
+        }
+
+        // Allow optional spaces or a single hyphen between the digits and unit (`240 V`, `120-V`).
+        let mut u = num_end;
+        let mut saw_sep = false;
+        while u < len && (bytes[u] == b' ' || bytes[u] == b'\t') {
+            saw_sep = true;
+            u += 1;
+        }
+        if !saw_sep && u < len && bytes[u] == b'-' {
+            u += 1;
+        }
+
+        let unit_start = u;
+        while u < len && bytes[u].is_ascii_alphabetic() {
+            u += 1;
+        }
+        if unit_start == u {
+            continue;
+        }
+        // Ensure the unit is not glued to trailing digits or a hyphenated letter like `1945 V-E`.
+        if u < len && bytes[u].is_ascii_digit() {
+            continue;
+        }
+        if u + 1 < len && bytes[u] == b'-' && bytes[u + 1].is_ascii_alphabetic() {
+            continue;
+        }
+
+        let unit = &text_lower[unit_start..u];
+        let is_kv = matches!(unit, "kv" | "kilovolt" | "kilovolts");
+        let is_v = matches!(unit, "v" | "vac" | "vdc" | "volt" | "volts");
+        if (is_kv && (0.048..=10_000.0).contains(&value))
+            || (is_v && (48.0..=100_000.0).contains(&value))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Retrieves the top grounded passages for `question` respecting `tier`'s context budget.
 ///
-/// Runs federated FTS5 search across all mounted `.perg` packs and local wiki/uploads.
-/// On `Tier3` and `Tier4`, fuses BM25 rankings with optional `.perg-vec` embedding sidecars
-/// via Reciprocal Rank Fusion when `/v1/embeddings` is available, and uses cross-pack
-/// related discovery when multi-hop enrichment has remaining passage budget.
+/// Runs federated FTS5 search across all mounted `.perg` packs and local wiki/uploads
+/// (excluding `taxonomy = "keeper"` wiki drafts so saved Keeper answers never self-cite).
+/// Pack FTS5 fan-out, multi-hop enrichment, `.perg-vec` scoring, and body decompression
+/// run inside `tokio::task::spawn_blocking`.
 pub async fn retrieve_passages(
     registry: &PackRegistry,
     library: &LibraryDb,
+    client: &KeeperClient,
+    question: &str,
+    tier: KeeperTier,
+) -> Vec<RetrievedPassage> {
+    retrieve_passages_internal(
+        registry,
+        LibrarySource::Borrowed(library),
+        client,
+        question,
+        tier,
+    )
+    .await
+}
+
+/// Shared-`Arc` variant of [`retrieve_passages`] used by HTTP routes so local `library.db`
+/// FTS5 queries and passage materialization also execute inside `tokio::task::spawn_blocking`.
+pub(crate) async fn retrieve_passages_shared(
+    registry: &PackRegistry,
+    library: Arc<LibraryDb>,
+    client: &KeeperClient,
+    question: &str,
+    tier: KeeperTier,
+) -> Vec<RetrievedPassage> {
+    retrieve_passages_internal(
+        registry,
+        LibrarySource::Shared(library),
+        client,
+        question,
+        tier,
+    )
+    .await
+}
+
+enum LibrarySource<'a> {
+    Borrowed(&'a LibraryDb),
+    Shared(Arc<LibraryDb>),
+}
+
+async fn retrieve_passages_internal(
+    registry: &PackRegistry,
+    library: LibrarySource<'_>,
     client: &KeeperClient,
     question: &str,
     tier: KeeperTier,
@@ -358,13 +611,50 @@ pub async fn retrieve_passages(
 
     let query_terms = extract_query_terms(question);
     let candidate_limit = (budget.max_passages.saturating_mul(4)).clamp(12, 48);
+    let packs = registry.list_packs();
 
-    // 1. Federated BM25 FTS5 retrieval across mounted packs + local wiki/uploads.
-    let bm25_hits = run_fts_candidates(registry, library, question, &query_terms, candidate_limit);
+    // 1. Federated BM25 FTS5 retrieval across mounted packs + non-keeper local wiki/uploads
+    //    inside `tokio::task::spawn_blocking`.
+    let bm25_hits = match &library {
+        LibrarySource::Shared(lib_arc) => {
+            let packs_bg = packs.clone();
+            let lib_bg = Arc::clone(lib_arc);
+            let q_bg = question.to_owned();
+            let terms_bg = query_terms.clone();
+            match tokio::task::spawn_blocking(move || {
+                run_fts_candidates(&packs_bg, Some(&lib_bg), &q_bg, &terms_bg, candidate_limit)
+            })
+            .await
+            {
+                Ok(hits) => hits,
+                Err(err) => {
+                    tracing::warn!(error = %err, "blocking FTS5 retrieval task failed");
+                    Vec::new()
+                }
+            }
+        }
+        LibrarySource::Borrowed(lib_ref) => {
+            let packs_bg = packs.clone();
+            let q_bg = question.to_owned();
+            let terms_bg = query_terms.clone();
+            let pack_hits = match tokio::task::spawn_blocking(move || {
+                run_fts_candidates(&packs_bg, None, &q_bg, &terms_bg, candidate_limit)
+            })
+            .await
+            {
+                Ok(hits) => hits,
+                Err(err) => {
+                    tracing::warn!(error = %err, "blocking pack FTS5 retrieval task failed");
+                    Vec::new()
+                }
+            };
+            merge_local_fts_candidates(pack_hits, lib_ref, question, &query_terms, candidate_limit)
+        }
+    };
 
     // 2. Optional Tier 3+ hybrid `.perg-vec` retrieval + RRF fusion.
     let mut ranked = if budget.use_hybrid_vec && client.is_configured() {
-        fuse_with_vec_sidecars(registry, client, question, bm25_hits, candidate_limit).await
+        fuse_with_vec_sidecars(&packs, client, question, bm25_hits, candidate_limit).await
     } else {
         bm25_hits
             .into_iter()
@@ -372,17 +662,114 @@ pub async fn retrieve_passages(
             .collect()
     };
 
-    // 3. Optional Tier 3+ multi-hop cross-pack enrichment if slots remain.
-    if budget.use_multi_hop && !ranked.is_empty() && ranked.len() < budget.max_passages {
-        enrich_multi_hop(registry, &mut ranked, budget.max_passages);
+    // 3. Optional Tier 3+ multi-hop cross-pack enrichment (inside `spawn_blocking`).
+    if budget.use_multi_hop && !ranked.is_empty() {
+        let packs_bg = packs.clone();
+        let max_passages = budget.max_passages;
+        let ranked_in = std::mem::take(&mut ranked);
+        ranked = match tokio::task::spawn_blocking(move || {
+            let mut list = ranked_in;
+            enrich_multi_hop(&packs_bg, &mut list, max_passages);
+            list
+        })
+        .await
+        {
+            Ok(updated) => updated,
+            Err(err) => {
+                tracing::warn!(error = %err, "blocking multi-hop enrichment task failed");
+                Vec::new()
+            }
+        };
     }
 
-    // 4. Decompress bodies, strip markup, and extract focused excerpts within the tier budget.
-    //    Mounted `.perg` pack decompression and markup stripping run on Tokio's blocking pool
-    //    so large solid-block reads never stall async worker threads.
-    let mut passages = Vec::with_capacity(budget.max_passages.min(ranked.len()));
+    // 4. Decompress bodies, strip markup, and extract focused excerpts within the tier budget
+    //    inside `tokio::task::spawn_blocking`.
+    let pack_map: HashMap<String, MountedPack> =
+        packs.into_iter().map(|p| (p.pack_id.clone(), p)).collect();
+
+    match library {
+        LibrarySource::Shared(lib_arc) => {
+            let terms_bg = query_terms;
+            let max_passages = budget.max_passages;
+            let max_words = budget.max_words_per_passage;
+            match tokio::task::spawn_blocking(move || {
+                materialize_all_passages(
+                    &pack_map,
+                    &lib_arc,
+                    ranked,
+                    &terms_bg,
+                    max_passages,
+                    max_words,
+                )
+            })
+            .await
+            {
+                Ok(passages) => passages,
+                Err(err) => {
+                    tracing::warn!(error = %err, "blocking passage materialization task failed");
+                    Vec::new()
+                }
+            }
+        }
+        LibrarySource::Borrowed(lib_ref) => {
+            let mut passages = Vec::with_capacity(budget.max_passages.min(ranked.len()));
+            for candidate in ranked {
+                if passages.len() >= budget.max_passages {
+                    break;
+                }
+                let next_index = passages.len() + 1;
+                let maybe_passage = if candidate.pack_id == "wiki"
+                    || candidate.pack_id == "uploads"
+                    || candidate.href.starts_with("/uploads/")
+                {
+                    materialize_local_passage(
+                        lib_ref,
+                        &candidate,
+                        &query_terms,
+                        budget.max_words_per_passage,
+                        next_index,
+                    )
+                } else if let Some(pack) = pack_map.get(&candidate.pack_id).cloned() {
+                    let terms = query_terms.clone();
+                    let max_words = budget.max_words_per_passage;
+                    match tokio::task::spawn_blocking(move || {
+                        materialize_pack_passage(&pack, &candidate, &terms, max_words, next_index)
+                    })
+                    .await
+                    {
+                        Ok(passage) => passage,
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "blocking passage decompression task failed; skipping candidate"
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(passage) = maybe_passage {
+                    passages.push(passage);
+                }
+            }
+            passages
+        }
+    }
+}
+
+fn materialize_all_passages(
+    pack_map: &HashMap<String, MountedPack>,
+    library: &LibraryDb,
+    ranked: Vec<CandidateHit>,
+    query_terms: &[String],
+    max_passages: usize,
+    max_words: usize,
+) -> Vec<RetrievedPassage> {
+    let mut passages = Vec::with_capacity(max_passages.min(ranked.len()));
     for candidate in ranked {
-        if passages.len() >= budget.max_passages {
+        if passages.len() >= max_passages {
             break;
         }
         let next_index = passages.len() + 1;
@@ -390,30 +777,9 @@ pub async fn retrieve_passages(
             || candidate.pack_id == "uploads"
             || candidate.href.starts_with("/uploads/")
         {
-            materialize_local_passage(
-                library,
-                &candidate,
-                &query_terms,
-                budget.max_words_per_passage,
-                next_index,
-            )
-        } else if let Some(pack) = registry.get(&candidate.pack_id) {
-            let terms = query_terms.clone();
-            let max_words = budget.max_words_per_passage;
-            match tokio::task::spawn_blocking(move || {
-                materialize_pack_passage(&pack, &candidate, &terms, max_words, next_index)
-            })
-            .await
-            {
-                Ok(passage) => passage,
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "blocking passage decompression task failed; skipping candidate"
-                    );
-                    None
-                }
-            }
+            materialize_local_passage(library, &candidate, query_terms, max_words, next_index)
+        } else if let Some(pack) = pack_map.get(&candidate.pack_id) {
+            materialize_pack_passage(pack, &candidate, query_terms, max_words, next_index)
         } else {
             None
         };
@@ -422,7 +788,6 @@ pub async fn retrieve_passages(
             passages.push(passage);
         }
     }
-
     passages
 }
 
@@ -457,7 +822,7 @@ sources. If the sources are insufficient, state clearly what is missing."
         KeeperTier::Tier3 | KeeperTier::Tier4 => {
             "You are the Pergamon Library Keeper, an offline reference assistant. \
 Synthesize a clear, accurate answer using ONLY the numbered source excerpts provided below. \
-Cite every factual claim inline using bracketed source numbers such as [1], [2] (or [Pack: Title]). \
+Cite every factual claim inline using bracketed source numbers such as [1] or [2]. \
 Never fabricate facts, dosages, measurements, or procedures beyond the provided excerpts. \
 If the excerpts conflict, note the discrepancy with citations. If information is missing, \
 explicitly state what cannot be answered from the mounted library."
@@ -488,9 +853,12 @@ explicitly state what cannot be answered from the mounted library."
         }
 
         if tier == KeeperTier::Tier1 {
+            let pack_title =
+                truncate_chars_on_word_boundary(&passage.pack_title, TIER1_MAX_PACK_TITLE_CHARS);
+            let doc_title =
+                truncate_chars_on_word_boundary(&passage.title, TIER1_MAX_DOC_TITLE_CHARS);
             user_content.push_str(&format!(
-                "[{cite_idx}] {}: {}\n{excerpt}\n\n",
-                passage.pack_title, passage.title
+                "[{cite_idx}] {pack_title}: {doc_title}\n{excerpt}\n\n"
             ));
         } else {
             user_content.push_str(&format!(
@@ -564,6 +932,45 @@ pub async fn ask_keeper(
     })
 }
 
+/// Shared-`Arc` variant of [`ask_keeper`] running all retrieval inside `spawn_blocking`.
+pub(crate) async fn ask_keeper_shared(
+    registry: &PackRegistry,
+    library: Arc<LibraryDb>,
+    client: &KeeperClient,
+    question: &str,
+) -> std::result::Result<KeeperAnswer, String> {
+    let tier = validate_keeper_request(client, question)?;
+    let budget = budget_for_tier(tier);
+
+    let passages = retrieve_passages_shared(registry, library, client, question, tier).await;
+    let safety_banner = detect_safety_banner(question, &passages);
+
+    if passages.is_empty() {
+        return Ok(KeeperAnswer {
+            answer: NO_SOURCES_MESSAGE.to_owned(),
+            passages: Vec::new(),
+            safety_banner,
+            tier,
+            model: String::new(),
+            grounded: false,
+        });
+    }
+
+    let messages = build_grounded_messages(question, &passages, tier);
+    let completion = client
+        .chat_completion(messages, budget.max_output_tokens, GROUNDED_TEMPERATURE)
+        .await?;
+
+    Ok(KeeperAnswer {
+        answer: completion.content,
+        passages,
+        safety_banner,
+        tier,
+        model: completion.model,
+        grounded: true,
+    })
+}
+
 /// Runs the grounded retrieval + safety check and streams token deltas from the Keeper sidecar.
 ///
 /// If no matching library documents are found, sends [`NO_SOURCES_MESSAGE`] on the returned
@@ -585,6 +992,40 @@ pub async fn ask_keeper_stream(
     let budget = budget_for_tier(tier);
 
     let passages = retrieve_passages(registry, library, client, question, tier).await;
+    let safety_banner = detect_safety_banner(question, &passages);
+
+    if passages.is_empty() {
+        let (tx, rx) = mpsc::channel(1);
+        let _ = tx.send(Ok(NO_SOURCES_MESSAGE.to_owned())).await;
+        return Ok((Vec::new(), safety_banner, rx));
+    }
+
+    let messages = build_grounded_messages(question, &passages, tier);
+    let rx = client
+        .chat_completion_stream(messages, budget.max_output_tokens, GROUNDED_TEMPERATURE)
+        .await?;
+
+    Ok((passages, safety_banner, rx))
+}
+
+/// Shared-`Arc` variant of [`ask_keeper_stream`] running all retrieval inside `spawn_blocking`.
+pub(crate) async fn ask_keeper_stream_shared(
+    registry: &PackRegistry,
+    library: Arc<LibraryDb>,
+    client: &KeeperClient,
+    question: &str,
+) -> std::result::Result<
+    (
+        Vec<RetrievedPassage>,
+        Option<SafetyBanner>,
+        mpsc::Receiver<std::result::Result<String, String>>,
+    ),
+    String,
+> {
+    let tier = validate_keeper_request(client, question)?;
+    let budget = budget_for_tier(tier);
+
+    let passages = retrieve_passages_shared(registry, library, client, question, tier).await;
     let safety_banner = detect_safety_banner(question, &passages);
 
     if passages.is_empty() {
@@ -662,9 +1103,138 @@ impl CandidateHit {
     }
 }
 
+fn federated_hit_from_pack(pack: &MountedPack, hit: SearchHit) -> FederatedHit {
+    let href = match hit.doc_type {
+        DocType::Video => format!("/video/{}/{}", pack.pack_id, hit.slug),
+        _ => format!("/read/{}/{}", pack.pack_id, hit.slug),
+    };
+    FederatedHit {
+        pack_id: pack.pack_id.clone(),
+        pack_title: pack.reader.meta().title.clone(),
+        doc_id: hit.doc_id,
+        slug: hit.slug,
+        title: hit.title,
+        author: hit.author,
+        doc_type: hit.doc_type,
+        summary: hit.summary,
+        score: hit.score,
+        href,
+    }
+}
+
+fn federated_hit_from_doc(pack: &MountedPack, doc: DocumentRecord, score: f64) -> FederatedHit {
+    let href = match doc.doc_type {
+        DocType::Video => format!("/video/{}/{}", pack.pack_id, doc.slug),
+        _ => format!("/read/{}/{}", pack.pack_id, doc.slug),
+    };
+    FederatedHit {
+        pack_id: pack.pack_id.clone(),
+        pack_title: pack.reader.meta().title.clone(),
+        doc_id: doc.doc_id,
+        slug: doc.slug,
+        title: doc.title,
+        author: doc.author,
+        doc_type: doc.doc_type,
+        summary: doc.summary,
+        score,
+        href,
+    }
+}
+
+fn federated_hit_from_local(hit: LocalSearchHit) -> FederatedHit {
+    let (pack_id, pack_title, href) = match hit.kind.as_str() {
+        "wiki" => (
+            "wiki".to_owned(),
+            "Field Notes (Local Wiki)".to_owned(),
+            format!("/wiki/{}", hit.slug),
+        ),
+        "upload" => (
+            "uploads".to_owned(),
+            "Local Uploads".to_owned(),
+            format!("/uploads/{}", hit.item_id),
+        ),
+        other => (
+            other.to_owned(),
+            "Local Archive".to_owned(),
+            format!("/uploads/{}", hit.item_id),
+        ),
+    };
+    let author = (!hit.author.trim().is_empty()).then_some(hit.author);
+    let summary = (!hit.summary.trim().is_empty()).then_some(hit.summary);
+    FederatedHit {
+        pack_id,
+        pack_title,
+        doc_id: 0,
+        slug: hit.slug,
+        title: hit.title,
+        author,
+        doc_type: DocType::Article,
+        summary,
+        score: hit.score,
+        href,
+    }
+}
+
+fn search_packs_and_local_excluding_keeper(
+    packs: &[MountedPack],
+    library: Option<&LibraryDb>,
+    raw_query: &str,
+    limit: usize,
+) -> Vec<FederatedHit> {
+    let Some(fts_query) = sanitize_fts_query(raw_query) else {
+        return Vec::new();
+    };
+    if limit == 0 {
+        return Vec::new();
+    }
+
+    let mut hits = Vec::new();
+    for pack in packs {
+        match pack.reader.search_fts(&fts_query, limit) {
+            Ok(pack_hits) => {
+                for hit in pack_hits {
+                    hits.push(federated_hit_from_pack(pack, hit));
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    pack_id = %pack.pack_id,
+                    error = %err,
+                    "Keeper FTS5 search failed for pack; skipping"
+                );
+            }
+        }
+    }
+
+    if let Some(lib) = library {
+        match lib.search_local_fts_excluding_taxon(&fts_query, Some("keeper"), limit) {
+            Ok(local_hits) => {
+                for hit in local_hits {
+                    hits.push(federated_hit_from_local(hit));
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Keeper local FTS5 search failed; returning mounted pack results only"
+                );
+            }
+        }
+    }
+
+    hits.sort_by(|a, b| {
+        a.score
+            .total_cmp(&b.score)
+            .then_with(|| a.pack_id.cmp(&b.pack_id))
+            .then_with(|| a.slug.cmp(&b.slug))
+    });
+    hits.truncate(limit);
+    hits
+}
+
 fn run_fts_candidates(
-    registry: &PackRegistry,
-    library: &LibraryDb,
+    packs: &[MountedPack],
+    library: Option<&LibraryDb>,
     raw_question: &str,
     query_terms: &[String],
     limit: usize,
@@ -675,15 +1245,7 @@ fn run_fts_candidates(
         query_terms.join(" ")
     };
 
-    let mut hits = search::federated_search_with_local(
-        registry,
-        library,
-        &SearchParams {
-            q: primary_q,
-            limit,
-            ..Default::default()
-        },
-    );
+    let mut hits = search_packs_and_local_excluding_keeper(packs, library, &primary_q, limit);
 
     if hits.len() >= limit || query_terms.len() <= 1 {
         return hits;
@@ -696,34 +1258,10 @@ fn run_fts_candidates(
         .map(|h| (h.pack_id.clone(), h.slug.clone()))
         .collect();
 
-    let mut fallback_keywords: Vec<&str> = query_terms
-        .iter()
-        .map(String::as_str)
-        .filter(|tok| tok.chars().count() >= 3)
-        .collect();
-    if fallback_keywords.is_empty() {
-        fallback_keywords = query_terms.iter().map(String::as_str).collect();
-    }
-    // Prefer longer, more specific terms first while capping fan-out.
-    fallback_keywords.sort_by(|a, b| {
-        b.chars()
-            .count()
-            .cmp(&a.chars().count())
-            .then_with(|| a.cmp(b))
-    });
-    fallback_keywords.truncate(MAX_FALLBACK_KEYWORDS);
-
+    let fallback_keywords = select_fallback_keywords(query_terms);
     let mut by_key: HashMap<(String, String), (usize, f64, FederatedHit)> = HashMap::new();
     for kw in fallback_keywords {
-        let kw_hits = search::federated_search_with_local(
-            registry,
-            library,
-            &SearchParams {
-                q: kw.to_owned(),
-                limit,
-                ..Default::default()
-            },
-        );
+        let kw_hits = search_packs_and_local_excluding_keeper(packs, library, kw, limit);
         for hit in kw_hits {
             let key = (hit.pack_id.clone(), hit.slug.clone());
             if seen.contains(&key) {
@@ -762,17 +1300,68 @@ fn run_fts_candidates(
     hits
 }
 
+fn merge_local_fts_candidates(
+    mut pack_hits: Vec<FederatedHit>,
+    library: &LibraryDb,
+    raw_question: &str,
+    query_terms: &[String],
+    limit: usize,
+) -> Vec<FederatedHit> {
+    let local_hits = run_fts_candidates(&[], Some(library), raw_question, query_terms, limit);
+    if local_hits.is_empty() {
+        return pack_hits;
+    }
+
+    let mut seen: HashSet<(String, String)> = pack_hits
+        .iter()
+        .map(|h| (h.pack_id.clone(), h.slug.clone()))
+        .collect();
+    for hit in local_hits {
+        if seen.insert((hit.pack_id.clone(), hit.slug.clone())) {
+            pack_hits.push(hit);
+        }
+    }
+    pack_hits.sort_by(|a, b| {
+        a.score
+            .total_cmp(&b.score)
+            .then_with(|| a.pack_id.cmp(&b.pack_id))
+            .then_with(|| a.slug.cmp(&b.slug))
+    });
+    pack_hits.truncate(limit);
+    pack_hits
+}
+
+fn select_fallback_keywords(query_terms: &[String]) -> Vec<&str> {
+    let mut fallback_keywords: Vec<&str> = query_terms
+        .iter()
+        .map(String::as_str)
+        .filter(|tok| tok.chars().count() >= 3)
+        .collect();
+    if fallback_keywords.is_empty() {
+        fallback_keywords = query_terms.iter().map(String::as_str).collect();
+    }
+    // Prefer longer, more specific terms first while capping fan-out.
+    fallback_keywords.sort_by(|a, b| {
+        b.chars()
+            .count()
+            .cmp(&a.chars().count())
+            .then_with(|| a.cmp(b))
+    });
+    fallback_keywords.truncate(MAX_FALLBACK_KEYWORDS);
+    fallback_keywords
+}
+
 async fn fuse_with_vec_sidecars(
-    registry: &PackRegistry,
+    packs: &[MountedPack],
     client: &KeeperClient,
     question: &str,
     bm25_hits: Vec<FederatedHit>,
     candidate_limit: usize,
 ) -> Vec<CandidateHit> {
-    let packs = registry.list_packs();
+    let packs_owned = packs.to_vec();
     let packs_with_sidecars: Vec<(MountedPack, PathBuf)> =
         match tokio::task::spawn_blocking(move || {
-            packs
+            packs_owned
                 .into_iter()
                 .filter_map(|pack| {
                     let sidecar_path = vec_sidecar::sidecar_path_for_pack(&pack.path);
@@ -802,9 +1391,9 @@ async fn fuse_with_vec_sidecars(
             .collect();
     }
 
-    let query_embedding = match client.embed(&[question.to_owned()]).await {
-        Ok(mut vecs) => match vecs.pop() {
-            Some(v) if !v.is_empty() => v,
+    let (embed_model_used, query_embedding) = match client.embed(&[question.to_owned()]).await {
+        Ok((model_used, mut vecs)) => match vecs.pop() {
+            Some(v) if !v.is_empty() => (model_used, v),
             _ => {
                 return bm25_hits
                     .into_iter()
@@ -828,6 +1417,7 @@ async fn fuse_with_vec_sidecars(
     match tokio::task::spawn_blocking(move || {
         fuse_with_vec_sidecars_blocking(
             packs_with_sidecars,
+            &embed_model_used,
             &query_embedding,
             bm25_hits,
             candidate_limit,
@@ -851,6 +1441,7 @@ async fn fuse_with_vec_sidecars(
 
 fn fuse_with_vec_sidecars_blocking(
     packs_with_sidecars: Vec<(MountedPack, PathBuf)>,
+    embed_model_used: &str,
     query_embedding: &[f32],
     bm25_hits: Vec<FederatedHit>,
     candidate_limit: usize,
@@ -883,6 +1474,16 @@ fn fuse_with_vec_sidecars_blocking(
                 continue;
             }
         };
+
+        if !reader.matches_model(embed_model_used) {
+            tracing::warn!(
+                pack_id = %pack.pack_id,
+                sidecar_model = %reader.model_name(),
+                configured_embedding_model = %embed_model_used,
+                "skipping .perg-vec sidecar due to embedding model mismatch; falling back to FTS5 for pack"
+            );
+            continue;
+        }
 
         // Search a wider chunk window and deduplicate by `doc_id` preserving the
         // first/highest-ranked chunk order and its best-scoring chunk excerpt.
@@ -997,10 +1598,14 @@ fn resolve_pack_slugs_by_doc_ids(pack: &MountedPack, doc_ids: &[i64]) -> HashMap
 }
 
 fn enrich_multi_hop(
-    registry: &PackRegistry,
+    packs: &[MountedPack],
     candidates: &mut Vec<CandidateHit>,
     max_passages: usize,
 ) {
+    if max_passages == 0 || packs.len() <= 1 {
+        return;
+    }
+
     let Some(seed) = candidates
         .iter()
         .find(|c| c.pack_id != "wiki" && c.pack_id != "uploads")
@@ -1009,7 +1614,7 @@ fn enrich_multi_hop(
         return;
     };
 
-    let Some(pack) = registry.get(&seed.pack_id) else {
+    let Some(pack) = packs.iter().find(|p| p.pack_id == seed.pack_id) else {
         return;
     };
     let Ok(doc) = pack.reader.get_document_by_slug(&seed.slug) else {
@@ -1019,25 +1624,129 @@ fn enrich_multi_hop(
         .reader
         .list_document_taxa(doc.doc_id)
         .unwrap_or_default();
-    let needed = max_passages.saturating_sub(candidates.len());
+
+    let top_window = candidates.len().min(max_passages);
+    let top_packs: HashSet<&str> = candidates[..top_window]
+        .iter()
+        .filter(|c| c.pack_id != "wiki" && c.pack_id != "uploads")
+        .map(|c| c.pack_id.as_str())
+        .collect();
+
+    let (needed, replace_tail) = if candidates.len() < max_passages {
+        (max_passages - candidates.len(), false)
+    } else if top_packs.len() <= 1 {
+        (2.min(max_passages / 2), true)
+    } else {
+        return;
+    };
+
     if needed == 0 {
         return;
     }
 
-    let related = search::find_related_across_packs(registry, &seed.pack_id, &doc, &taxa, needed);
-    let mut seen: HashSet<(String, String)> = candidates
+    let related = find_related_across_packs_in_slice(packs, &seed.pack_id, &doc, &taxa, needed);
+    let mut seen: HashSet<(String, String)> = candidates[..top_window]
         .iter()
         .map(|c| (c.pack_id.clone(), c.slug.clone()))
         .collect();
 
+    let mut fresh: Vec<CandidateHit> = Vec::new();
     for hit in related {
-        if candidates.len() >= max_passages {
+        if fresh.len() >= needed {
             break;
         }
         if seen.insert((hit.pack_id.clone(), hit.slug.clone())) {
-            candidates.push(CandidateHit::from_federated(hit));
+            fresh.push(CandidateHit::from_federated(hit));
         }
     }
+
+    if fresh.is_empty() {
+        return;
+    }
+
+    if replace_tail {
+        let keep = max_passages.saturating_sub(fresh.len());
+        candidates.truncate(keep);
+        candidates.extend(fresh);
+    } else {
+        candidates.extend(fresh);
+    }
+}
+
+fn find_related_across_packs_in_slice(
+    packs: &[MountedPack],
+    current_pack_id: &str,
+    doc: &DocumentRecord,
+    taxa: &[String],
+    limit: usize,
+) -> Vec<FederatedHit> {
+    if limit == 0 {
+        return Vec::new();
+    }
+
+    let other_packs: Vec<&MountedPack> = packs
+        .iter()
+        .filter(|p| p.pack_id != current_pack_id)
+        .collect();
+    if other_packs.is_empty() {
+        return Vec::new();
+    }
+
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut hits: Vec<FederatedHit> = Vec::new();
+
+    let fts_query = build_multi_hop_fts_query(&doc.title);
+    if !fts_query.is_empty() {
+        for pack in &other_packs {
+            if let Ok(pack_hits) = pack.reader.search_fts(&fts_query, limit) {
+                for hit in pack_hits {
+                    if seen.insert((pack.pack_id.clone(), hit.slug.clone())) {
+                        hits.push(federated_hit_from_pack(pack, hit));
+                    }
+                }
+            }
+        }
+        hits.sort_by(|a, b| {
+            a.score
+                .total_cmp(&b.score)
+                .then_with(|| a.pack_id.cmp(&b.pack_id))
+                .then_with(|| a.slug.cmp(&b.slug))
+        });
+    }
+
+    if hits.len() < limit && !taxa.is_empty() {
+        'taxon_loop: for taxon in taxa {
+            for pack in &other_packs {
+                if let Ok(related_docs) = pack.reader.list_documents_by_taxon(taxon, limit, 0) {
+                    for related_doc in related_docs {
+                        if seen.insert((pack.pack_id.clone(), related_doc.slug.clone())) {
+                            hits.push(federated_hit_from_doc(pack, related_doc, 0.0));
+                            if hits.len() >= limit {
+                                break 'taxon_loop;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    hits.truncate(limit);
+    hits
+}
+
+fn build_multi_hop_fts_query(title: &str) -> String {
+    let mut seen = HashSet::new();
+    let mut quoted = Vec::new();
+    for tok in title.split(|c: char| !c.is_alphanumeric()) {
+        if tok.chars().count() >= MULTI_HOP_MIN_KEYWORD_CHARS {
+            let lower = tok.to_lowercase();
+            if seen.insert(lower) {
+                quoted.push(format!("\"{tok}\""));
+            }
+        }
+    }
+    quoted.join(" OR ")
 }
 
 fn materialize_local_passage(
@@ -1426,11 +2135,13 @@ fn extract_relevant_excerpt_with_hits(
                 .filter(|w| word_matches_any_term(w, query_terms))
                 .count()
         };
-        return (words.join(" "), hits, false);
+        let capped = cap_words(&words.join(" "), max_words);
+        let was_capped = capped.len() < text.trim().len();
+        return (capped, hits, was_capped);
     }
 
     if query_terms.is_empty() {
-        return (words[..max_words].join(" "), 0, true);
+        return (cap_words(&words[..max_words].join(" "), max_words), 0, true);
     }
 
     let match_flags: Vec<bool> = words
@@ -1467,7 +2178,11 @@ fn extract_relevant_excerpt_with_hits(
     };
     let end = (start + max_words).min(words.len());
 
-    (words[start..end].join(" "), best_hits, true)
+    (
+        cap_words(&words[start..end].join(" "), max_words),
+        best_hits,
+        true,
+    )
 }
 
 fn word_matches_any_term(word: &str, terms: &[String]) -> bool {
@@ -1486,16 +2201,36 @@ fn word_matches_any_term(word: &str, terms: &[String]) -> bool {
     })
 }
 
+/// Caps `text` to at most `max_words` whitespace-separated tokens while also bounding
+/// individual whitespace-free tokens (`MAX_SINGLE_TOKEN_CHARS`) and total character
+/// length (`max_words * MAX_CHARS_PER_WORD`) so base64 blobs or unsegmented text
+/// cannot blow past LLM context windows.
 fn cap_words(text: &str, max_words: usize) -> String {
     if max_words == 0 {
         return String::new();
     }
+    let max_total_chars = max_words.saturating_mul(MAX_CHARS_PER_WORD);
     let mut out = String::new();
+    let mut total_chars = 0usize;
+
     for (idx, word) in text.split_whitespace().take(max_words).enumerate() {
+        let sep_len = usize::from(idx > 0);
+        if total_chars.saturating_add(sep_len) >= max_total_chars {
+            break;
+        }
+        let budget_left = max_total_chars - total_chars - sep_len;
+        let tok_limit = MAX_SINGLE_TOKEN_CHARS.min(budget_left);
+        if tok_limit == 0 {
+            break;
+        }
         if idx > 0 {
             out.push(' ');
+            total_chars += 1;
         }
-        out.push_str(word);
+        for ch in word.chars().take(tok_limit) {
+            out.push(ch);
+            total_chars += 1;
+        }
     }
     out
 }
@@ -1790,6 +2525,14 @@ mod tests {
     }
 
     fn keeper_client_for(endpoint: &str, tier: KeeperTier) -> KeeperClient {
+        keeper_client_with_embed(endpoint, tier, None)
+    }
+
+    fn keeper_client_with_embed(
+        endpoint: &str,
+        tier: KeeperTier,
+        embedding_model: Option<&str>,
+    ) -> KeeperClient {
         let mut cfg = Config {
             profile: HardwareProfile::Desktop,
             ..Config::default()
@@ -1798,6 +2541,7 @@ mod tests {
         cfg.keeper.tier = Some(tier);
         cfg.keeper.endpoint = Some(endpoint.to_owned());
         cfg.keeper.model = Some("qwen2.5:7b".to_owned());
+        cfg.keeper.embedding_model = embedding_model.map(str::to_owned);
         cfg.keeper.timeout_secs = 5;
         KeeperClient::from_config(&cfg)
     }
@@ -1877,13 +2621,28 @@ mod tests {
 
         let total_chars: usize = messages.iter().map(|m| m.content.len()).sum();
         assert!(
-            total_chars < 3500,
-            "Tier 1 prompt too large ({total_chars} chars; must stay under 3500 chars / 1024 tokens)"
+            total_chars <= 1250,
+            "Tier 1 prompt too large ({total_chars} chars; must fit a 512-token context with 192 output tokens)"
         );
         let approx_tokens = total_chars / 4;
         assert!(
-            approx_tokens < 1024,
-            "Tier 1 estimated prompt tokens ({approx_tokens}) must stay under 1024"
+            approx_tokens + t1.max_output_tokens as usize <= 512,
+            "Tier 1 estimated prompt ({approx_tokens}) + output ({}) must fit within 512 tokens",
+            t1.max_output_tokens
+        );
+
+        // Verify Tier 3/4 prompt standardizes on [1]/[2] and does NOT mention `[Pack: Title]`.
+        let t3_msgs = build_grounded_messages("How to boil water?", &passages, KeeperTier::Tier3);
+        assert!(t3_msgs[0].content.contains("[1]"));
+        assert!(!t3_msgs[0].content.contains("[Pack: Title]"));
+
+        // Verify `cap_words` bounds massive whitespace-free tokens (e.g. base64 blobs).
+        let blob = "A".repeat(10_000);
+        let capped = cap_words(&blob, 200);
+        assert!(
+            capped.chars().count() <= MAX_SINGLE_TOKEN_CHARS,
+            "whitespace-free token must be capped, got {} chars",
+            capped.chars().count()
         );
     }
 
@@ -2301,7 +3060,8 @@ mod tests {
         });
 
         let endpoint = format!("http://{addr}");
-        let tier3_client = keeper_client_for(&endpoint, KeeperTier::Tier3);
+        let tier3_client =
+            keeper_client_with_embed(&endpoint, KeeperTier::Tier3, Some("bge-small-en-v1.5"));
 
         // Query uses synonym wording ("sterilize murky stream hydration") that does NOT match
         // `solar-sodis` via BM25 keywords, proving `.perg-vec` hybrid retrieval + RRF surfaces it!
@@ -2422,7 +3182,8 @@ mod tests {
         });
 
         let endpoint = format!("http://{addr}");
-        let tier3_client = keeper_client_for(&endpoint, KeeperTier::Tier3);
+        let tier3_client =
+            keeper_client_with_embed(&endpoint, KeeperTier::Tier3, Some("test-embed"));
 
         // Even though `/v1/embeddings` returns 500, Tier 3 falls back gracefully to FTS5
         // and retrieves both the `.perg` doc (focused excerpt around `schmutzdecke`) and local wiki.
@@ -2574,7 +3335,7 @@ mod tests {
         });
 
         let endpoint = format!("http://{addr}");
-        let client = keeper_client_for(&endpoint, KeeperTier::Tier3);
+        let client = keeper_client_with_embed(&endpoint, KeeperTier::Tier3, Some("bge-small"));
 
         // Zero literal word overlap with `full_plain`; relies on `.perg-vec` best chunk excerpt
         // to anchor `extract_relevant_excerpt` onto the deep paragraph past word 500!
@@ -2601,5 +3362,340 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn detect_safety_banner_matches_canonical_slugs_passage_text_and_spaced_voltages() {
+        let passage = |title: &str, excerpt: &str, taxa: &[&str]| {
+            vec![RetrievedPassage {
+                index: 1,
+                pack_id: "ref".to_owned(),
+                pack_title: "Reference".to_owned(),
+                slug: "doc".to_owned(),
+                title: title.to_owned(),
+                href: "/read/ref/doc".to_owned(),
+                excerpt: excerpt.to_owned(),
+                taxa: taxa.iter().map(|s| (*s).to_owned()).collect(),
+            }]
+        };
+
+        // Canonical energy/* slugs trigger electrical banner.
+        for slug in [
+            "energy/batteries",
+            "energy/electronics",
+            "energy/repair",
+            "energy/solar-wind",
+        ] {
+            let banner = detect_safety_banner(
+                "Tell me about chapter 2",
+                &passage("Guide", "Text", &[slug]),
+            )
+            .unwrap_or_else(|| panic!("canonical slug {slug} must trigger safety banner"));
+            assert_eq!(banner.domain, "electrical");
+        }
+
+        // Canonical engineering/structures triggers structural banner.
+        assert_eq!(
+            detect_safety_banner(
+                "Explain diagram 1",
+                &passage("Guide", "Text", &["engineering/structures"])
+            )
+            .expect("engineering/structures")
+            .domain,
+            "structural"
+        );
+
+        // Canonical agriculture/{foraging,preservation} trigger food-safety banner.
+        for slug in ["agriculture/foraging", "agriculture/preservation"] {
+            let banner =
+                detect_safety_banner("How do I prepare this?", &passage("Guide", "Text", &[slug]))
+                    .unwrap_or_else(|| panic!("canonical slug {slug} must trigger safety banner"));
+            assert_eq!(banner.domain, "food-safety");
+            assert!(banner.message.contains("primary manual"));
+        }
+
+        // Passage title & excerpt scanning catches high-stakes content even with neutral question + taxon.
+        assert_eq!(
+            detect_safety_banner(
+                "Summarize section 3",
+                &passage(
+                    "Pressure Canning Low-Acid Vegetables",
+                    "Prevent botulism spores by holding 116 C for the full duration.",
+                    &["local/field-notes"]
+                )
+            )
+            .expect("passage title/excerpt canning")
+            .domain,
+            "food-safety"
+        );
+        assert_eq!(
+            detect_safety_banner(
+                "Summarize section 3",
+                &passage(
+                    "Field Notes",
+                    "Inspect the 480v busbar before touching the disconnect.",
+                    &["education/reference"]
+                )
+            )
+            .expect("passage excerpt 480v")
+            .domain,
+            "electrical"
+        );
+
+        // Spaced, hyphenated, and decimal kV voltage formats trigger electrical banner.
+        for q in [
+            "How do I test a 240 V outlet?",
+            "Replacing a 480v relay",
+            "Connecting a 120-V subpanel",
+            "Checking 120 VAC output",
+            "Clearance from an 11 kV line",
+            "Measuring 0.4 kV across the feeder",
+            "Checking 48 V across the terminals",
+            "Testing 240V output",
+        ] {
+            assert_eq!(
+                detect_safety_banner(q, &[])
+                    .unwrap_or_else(|| panic!("voltage query '{q}' must trigger banner"))
+                    .domain,
+                "electrical"
+            );
+        }
+
+        // Low-voltage (including decimals like `3.75 V`, `12.50 V`, `0.012 kV`) or non-voltage references must NOT false-positive.
+        assert!(
+            detect_safety_banner("Powering a 5V USB sensor from a 12V car plug", &[]).is_none()
+        );
+        assert!(detect_safety_banner("Cell resting at 3.75 V and 12.50 V pack", &[]).is_none());
+        assert!(detect_safety_banner("Sensor reading 0.012 kV baseline", &[]).is_none());
+        assert!(detect_safety_banner("See page 240, v. 2 of the history chronicle", &[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn vec_sidecar_model_mismatch_falls_back_to_fts5_and_keeper_wiki_is_excluded() {
+        let guard = TempDirGuard::new("mismatch_and_keeper_excl");
+        let pack_path = guard.path.join("guide.perg");
+
+        write_test_pack(
+            &pack_path,
+            "guide-pack",
+            "Survival Guide",
+            vec![
+                TestDoc {
+                    slug: "water-boiling",
+                    title: "Boiling Water Safely",
+                    html_body: "<p>Bring drinking water to a rolling boil for one minute.</p>",
+                    plain_text: "Bring drinking water to a rolling boil for one minute.",
+                    taxa: &["agriculture/water"],
+                },
+                TestDoc {
+                    slug: "solar-still",
+                    title: "Solar Condensation Still",
+                    html_body: "<p>Dig a pit and place a clear plastic sheet over a catch cup.</p>",
+                    plain_text: "Dig a pit and place a clear plastic sheet over a catch cup.",
+                    taxa: &["agriculture/water"],
+                },
+            ],
+        );
+
+        let registry = build_registry(&guard.path);
+        let pack = registry.get("guide-pack").expect("pack");
+        let still_id = pack
+            .reader
+            .get_document_by_slug("solar-still")
+            .expect("doc")
+            .doc_id;
+
+        // Build sidecar with model `nomic-embed-text` pointing strongly at `solar-still`.
+        let sidecar_path = vec_sidecar::sidecar_path_for_pack(&pack_path);
+        let mut vec_writer = VecSidecarWriter::new(4, "nomic-embed-text");
+        vec_writer
+            .add_embedding(
+                still_id,
+                0,
+                "Solar condensation still",
+                &[1.0, 0.0, 0.0, 0.0],
+            )
+            .expect("add vec");
+        vec_writer
+            .write_to_file(&sidecar_path)
+            .expect("write sidecar");
+
+        // Add BOTH a saved Keeper wiki draft (`taxonomy = ["keeper"]`) and a normal user field note.
+        let library = LibraryDb::open_in_memory().expect("open library");
+        library
+            .create_wiki_article(
+                "Keeper: Boiling Water Safely",
+                Some("keeper-boiling-draft"),
+                "Previously generated AI answer about rolling boil drinking water.",
+                "Archivist",
+                &["keeper".to_owned()],
+                "Saved from Library Keeper",
+            )
+            .expect("create keeper draft");
+        library
+            .create_wiki_article(
+                "Community Boiling Water Notes",
+                Some("community-boiling-notes"),
+                "At high elevation boil drinking water for three minutes.",
+                "Ada",
+                &["agriculture/water".to_owned()],
+                "Field observation",
+            )
+            .expect("create human wiki note");
+
+        async fn embeddings() -> impl IntoResponse {
+            Json(json!({
+                "model": "bge-small-en-v1.5",
+                "data": [{ "index": 0, "embedding": [1.0, 0.0, 0.0, 0.0] }]
+            }))
+        }
+
+        let app = Router::new().route("/v1/embeddings", post(embeddings));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        // Configured embedding model (`bge-small-en-v1.5`) mismatches sidecar (`nomic-embed-text`).
+        let client =
+            keeper_client_with_embed(&endpoint, KeeperTier::Tier3, Some("bge-small-en-v1.5"));
+
+        // 1. Semantic-only query (zero literal keyword overlap) must NOT return `solar-still`
+        //    because the `.perg-vec` sidecar model mismatched!
+        let sem_only = retrieve_passages(
+            &registry,
+            &library,
+            &client,
+            "harvest arid desert dew moisture",
+            KeeperTier::Tier3,
+        )
+        .await;
+        assert!(
+            sem_only.is_empty(),
+            "mismatched .perg-vec sidecar must be skipped instead of returning hits"
+        );
+
+        // 2. Keyword query falls back to FTS5, includes pack + human wiki note, and EXCLUDES `keeper` draft!
+        let fts_passages = retrieve_passages(
+            &registry,
+            &library,
+            &client,
+            "rolling boil drinking water",
+            KeeperTier::Tier3,
+        )
+        .await;
+        assert!(
+            fts_passages.iter().any(|p| p.slug == "water-boiling"),
+            "pack FTS5 hit should be returned"
+        );
+        assert!(
+            fts_passages
+                .iter()
+                .any(|p| p.slug == "community-boiling-notes"),
+            "non-keeper human wiki note should be returned"
+        );
+        assert!(
+            !fts_passages
+                .iter()
+                .any(|p| p.slug == "keeper-boiling-draft"),
+            "saved keeper wiki draft must NEVER self-cite in RAG retrieval"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn tier3_multi_hop_triggers_cross_pack_enrichment_even_when_single_pack_fills_slots() {
+        let guard = TempDirGuard::new("multi_hop");
+
+        // Pack A has 6+ docs matching "filtration" (enough to fill Tier 3's 6 slots by itself).
+        let pack_a_docs: Vec<TestDoc<'_>> = vec![
+            TestDoc {
+                slug: "filt-1",
+                title: "Gravity Ceramic Filtration Guide",
+                html_body: "<p>Ceramic filtration removes protozoa from turbid stream water.</p>",
+                plain_text: "Ceramic filtration removes protozoa from turbid stream water.",
+                taxa: &["agriculture/water"],
+            },
+            TestDoc {
+                slug: "filt-2",
+                title: "Charcoal Filtration Bed",
+                html_body: "<p>Charcoal filtration improves taste after settling.</p>",
+                plain_text: "Charcoal filtration improves taste after settling.",
+                taxa: &["agriculture/water"],
+            },
+            TestDoc {
+                slug: "filt-3",
+                title: "Sand Filtration Maintenance",
+                html_body: "<p>Sand filtration requires periodic scraping.</p>",
+                plain_text: "Sand filtration requires periodic scraping.",
+                taxa: &["agriculture/water"],
+            },
+            TestDoc {
+                slug: "filt-4",
+                title: "Cloth Pre-Filtration",
+                html_body: "<p>Cloth filtration strains silt before boiling.</p>",
+                plain_text: "Cloth filtration strains silt before boiling.",
+                taxa: &["agriculture/water"],
+            },
+            TestDoc {
+                slug: "filt-5",
+                title: "Emergency Filtration Funnel",
+                html_body: "<p>Build an improvised filtration funnel with gravel.</p>",
+                plain_text: "Build an improvised filtration funnel with gravel.",
+                taxa: &["agriculture/water"],
+            },
+            TestDoc {
+                slug: "filt-6",
+                title: "Backwashing Filtration Media",
+                html_body: "<p>Backwash filtration media gently to restore flow.</p>",
+                plain_text: "Backwash filtration media gently to restore flow.",
+                taxa: &["agriculture/water"],
+            },
+        ];
+        write_test_pack(
+            &guard.path.join("01-water.perg"),
+            "water-pack",
+            "Water Manual",
+            pack_a_docs,
+        );
+
+        // Pack B shares taxonomy `agriculture/water` and mentions "Ceramic" (title keyword of top hit)
+        // without containing the literal query word "filtration".
+        write_test_pack(
+            &guard.path.join("02-pottery.perg"),
+            "pottery-pack",
+            "Kiln & Ceramics Handbook",
+            vec![TestDoc {
+                slug: "porous-ceramic-firing",
+                title: "Firing Porous Ceramic Vessels",
+                html_body: "<p>Mix sawdust into clay before firing to create microporous ceramic walls.</p>",
+                plain_text: "Mix sawdust into clay before firing to create microporous ceramic walls.",
+                taxa: &["agriculture/water"],
+            }],
+        );
+
+        let registry = build_registry(&guard.path);
+        let library = LibraryDb::open_in_memory().expect("open library");
+        let client = keeper_client_for("http://127.0.0.1:11434", KeeperTier::Tier3);
+
+        let passages = retrieve_passages(
+            &registry,
+            &library,
+            &client,
+            "filtration",
+            KeeperTier::Tier3,
+        )
+        .await;
+
+        assert_eq!(passages.len(), 6);
+        assert!(
+            passages
+                .iter()
+                .any(|p| p.pack_id == "pottery-pack" && p.slug == "porous-ceramic-firing"),
+            "multi-hop enrichment should surface related cross-pack document even when Pack A fills 6 slots"
+        );
     }
 }

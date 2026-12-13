@@ -116,6 +116,8 @@ struct SaveWikiForm {
     title: String,
     #[serde(default)]
     citations_json: String,
+    #[serde(default)]
+    safety_banner: String,
 }
 
 #[derive(Deserialize)]
@@ -246,7 +248,14 @@ async fn keeper_post_handler(
         );
     }
 
-    match rag::ask_keeper(&state.registry, &state.library, &state.keeper, &question).await {
+    match rag::ask_keeper_shared(
+        &state.registry,
+        Arc::clone(&state.library),
+        &state.keeper,
+        &question,
+    )
+    .await
+    {
         Ok(result) => {
             let answer_html = render_answer_with_citations_html(&result.answer, &result.passages);
             let answer_model = if result.model.trim().is_empty() {
@@ -339,20 +348,24 @@ async fn keeper_stream_handler(
         return (StatusCode::BAD_REQUEST, "Question must not be empty").into_response();
     }
 
-    let (passages, safety_banner, rx) =
-        match rag::ask_keeper_stream(&state.registry, &state.library, &state.keeper, &question)
-            .await
-        {
-            Ok(parts) => parts,
-            Err(err) => {
-                tracing::warn!(error = %err, "Keeper stream request failed");
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    format!("Library Keeper error: {err}"),
-                )
-                    .into_response();
-            }
-        };
+    let (passages, safety_banner, rx) = match rag::ask_keeper_stream_shared(
+        &state.registry,
+        Arc::clone(&state.library),
+        &state.keeper,
+        &question,
+    )
+    .await
+    {
+        Ok(parts) => parts,
+        Err(err) => {
+            tracing::warn!(error = %err, "Keeper stream request failed");
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("Library Keeper error: {err}"),
+            )
+                .into_response();
+        }
+    };
 
     let meta_payload = SseMetaPayload {
         passages,
@@ -420,49 +433,58 @@ async fn keeper_save_wiki_handler(
 
     let citations: Vec<SavedCitation> =
         serde_json::from_str(&form.citations_json).unwrap_or_default();
-    let body_md = build_wiki_markdown(&question, answer, &citations);
+    let safety_notice = resolve_wiki_safety_notice(&form.safety_banner, &question, &citations);
+    let body_md = build_wiki_markdown(&question, answer, &citations, safety_notice.as_deref());
 
-    let author = profiles_routes::active_profile_name(&state, &headers)
-        .unwrap_or_else(|| DEFAULT_WIKI_AUTHOR.to_owned());
-    let taxonomy = vec!["keeper".to_owned()];
+    let state_bg = Arc::clone(&state);
+    let headers_bg = headers;
+    let title_bg = title;
+    let body_bg = body_md;
+    let save_res = tokio::task::spawn_blocking(move || {
+        let author = profiles_routes::active_profile_name(&state_bg, &headers_bg)
+            .unwrap_or_else(|| DEFAULT_WIKI_AUTHOR.to_owned());
+        let taxonomy = vec!["keeper".to_owned()];
 
-    match state.library.create_wiki_article(
-        &title,
-        None,
-        &body_md,
-        &author,
-        &taxonomy,
-        "Saved from Library Keeper",
-    ) {
-        Ok(created) => Redirect::to(&format!("/wiki/{}", created.article.slug)).into_response(),
-        Err(PergamonError::Io(io_err)) if io_err.kind() == ErrorKind::AlreadyExists => {
-            let unique_slug = build_unique_wiki_slug(&title, &body_md);
-            match state.library.create_wiki_article(
-                &title,
-                Some(&unique_slug),
-                &body_md,
-                &author,
-                &taxonomy,
-                "Saved from Library Keeper",
-            ) {
-                Ok(created) => {
-                    Redirect::to(&format!("/wiki/{}", created.article.slug)).into_response()
-                }
-                Err(err) => {
-                    tracing::error!(error = %err, "failed to save Keeper answer to wiki after slug retry");
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Could not save Keeper answer to Local Wiki.",
-                    )
-                        .into_response()
-                }
+        match state_bg.library.create_wiki_article(
+            &title_bg,
+            None,
+            &body_bg,
+            &author,
+            &taxonomy,
+            "Saved from Library Keeper",
+        ) {
+            Ok(created) => Ok(created),
+            Err(PergamonError::Io(io_err)) if io_err.kind() == ErrorKind::AlreadyExists => {
+                let unique_slug = build_unique_wiki_slug(&title_bg, &body_bg);
+                state_bg.library.create_wiki_article(
+                    &title_bg,
+                    Some(&unique_slug),
+                    &body_bg,
+                    &author,
+                    &taxonomy,
+                    "Saved from Library Keeper",
+                )
             }
+            Err(err) => Err(err),
         }
-        Err(PergamonError::Io(io_err)) if io_err.kind() == ErrorKind::InvalidInput => {
+    })
+    .await;
+
+    match save_res {
+        Ok(Ok(created)) => Redirect::to(&format!("/wiki/{}", created.article.slug)).into_response(),
+        Ok(Err(PergamonError::Io(io_err))) if io_err.kind() == ErrorKind::InvalidInput => {
             (StatusCode::BAD_REQUEST, io_err.to_string()).into_response()
         }
-        Err(err) => {
+        Ok(Err(err)) => {
             tracing::error!(error = %err, "failed to save Keeper answer to wiki");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not save Keeper answer to Local Wiki.",
+            )
+                .into_response()
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "blocking wiki save task failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Could not save Keeper answer to Local Wiki.",
@@ -568,13 +590,22 @@ async fn keeper_save_note_handler(
         is_public: false,
     };
 
-    match state.library.create_annotation(input) {
-        Ok(_) => Redirect::to("/notes").into_response(),
-        Err(PergamonError::Io(io_err)) if io_err.kind() == ErrorKind::InvalidInput => {
+    let library = Arc::clone(&state.library);
+    match tokio::task::spawn_blocking(move || library.create_annotation(input)).await {
+        Ok(Ok(_)) => Redirect::to("/notes").into_response(),
+        Ok(Err(PergamonError::Io(io_err))) if io_err.kind() == ErrorKind::InvalidInput => {
             (StatusCode::BAD_REQUEST, io_err.to_string()).into_response()
         }
-        Err(err) => {
+        Ok(Err(err)) => {
             tracing::error!(error = %err, "failed to save Keeper answer to margin notes");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not save Keeper answer to Margin Notes.",
+            )
+                .into_response()
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "blocking margin note save task failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Could not save Keeper answer to Margin Notes.",
@@ -768,30 +799,65 @@ fn write_line_with_citations_html(
     let mut i = 0;
 
     while i < len {
-        if bytes[i] == b'[' {
-            let mut j = i + 1;
-            while j < len && bytes[j].is_ascii_digit() {
-                j += 1;
+        if bytes[i] == b'['
+            && let Some((end_bracket, nums)) = parse_citation_group(line, i)
+            && nums.iter().any(|num| href_by_index.contains_key(num))
+        {
+            for (pos, num) in nums.iter().enumerate() {
+                if pos > 0 {
+                    out.push(' ');
+                }
+                if let Some(&href) = href_by_index.get(num) {
+                    let _ = write!(
+                        out,
+                        "<a class=\"keeper-cite-ref\" href=\"{}\">[{num}]</a>",
+                        escape_html(href)
+                    );
+                } else {
+                    let _ = write!(out, "[{num}]");
+                }
             }
-            if j > i + 1
-                && j < len
-                && bytes[j] == b']'
-                && let Ok(num) = line[i + 1..j].parse::<usize>()
-                && let Some(&href) = href_by_index.get(&num)
-            {
-                let _ = write!(
-                    out,
-                    "<a class=\"keeper-cite-ref\" href=\"{}\">[{num}]</a>",
-                    escape_html(href)
-                );
-                i = j + 1;
-                continue;
-            }
+            i = end_bracket + 1;
+            continue;
         }
 
         let ch = line[i..].chars().next().unwrap_or(' ');
         push_escaped_char(out, ch);
         i += ch.len_utf8();
+    }
+}
+
+/// Parses a single `[1]` or grouped `[1, 2]` / `[1,2,3]` citation bracket starting at `start_idx`.
+fn parse_citation_group(line: &str, start_idx: usize) -> Option<(usize, Vec<usize>)> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    if bytes.get(start_idx) != Some(&b'[') {
+        return None;
+    }
+
+    let mut j = start_idx + 1;
+    while j < len && (bytes[j].is_ascii_digit() || matches!(bytes[j], b',' | b' ')) {
+        j += 1;
+    }
+    if j <= start_idx + 1 || bytes.get(j) != Some(&b']') {
+        return None;
+    }
+
+    let inner = &line[start_idx + 1..j];
+    let mut nums = Vec::new();
+    for part in inner.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let num = trimmed.parse::<usize>().ok()?;
+        nums.push(num);
+    }
+
+    if nums.is_empty() {
+        None
+    } else {
+        Some((j, nums))
     }
 }
 
@@ -831,15 +897,49 @@ fn to_saved_citations(passages: &[RetrievedPassage]) -> Vec<SavedCitation> {
 }
 
 fn resolve_note_target(passages: &[RetrievedPassage], question: &str) -> (String, String, String) {
-    if let Some(first_read) = passages
-        .iter()
-        .find(|p| p.href.starts_with("/read/") && !p.pack_id.is_empty() && !p.slug.is_empty())
-    {
-        return (
-            first_read.pack_id.clone(),
-            first_read.slug.clone(),
-            first_read.title.clone(),
-        );
+    for p in passages {
+        if !is_safe_relative_href(&p.href) {
+            continue;
+        }
+        let title = if p.title.trim().is_empty() {
+            "Cited Source".to_owned()
+        } else {
+            p.title.clone()
+        };
+
+        if let Some(rest) = p
+            .href
+            .strip_prefix("/read/")
+            .or_else(|| p.href.strip_prefix("/video/"))
+        {
+            if !p.pack_id.is_empty() && !p.slug.is_empty() {
+                return (p.pack_id.clone(), p.slug.clone(), title);
+            }
+            if let Some((pack_id, slug)) = rest.split_once('/')
+                && !pack_id.is_empty()
+                && !slug.is_empty()
+            {
+                return (pack_id.to_owned(), slug.to_owned(), title);
+            }
+        } else if let Some(wiki_slug) = p.href.strip_prefix("/wiki/") {
+            let slug = if !wiki_slug.is_empty() {
+                wiki_slug
+            } else {
+                p.slug.as_str()
+            };
+            if !slug.is_empty() {
+                return ("wiki".to_owned(), slug.to_owned(), title);
+            }
+        } else if let Some(upload_id) = p.href.strip_prefix("/uploads/") {
+            let id = if !upload_id.is_empty() {
+                upload_id
+            } else {
+                p.slug.as_str()
+            };
+            if !id.is_empty() {
+                return ("uploads".to_owned(), id.to_owned(), title);
+            }
+        }
     }
 
     let slug = {
@@ -858,8 +958,57 @@ fn resolve_note_target(passages: &[RetrievedPassage], question: &str) -> (String
     ("keeper".to_owned(), slug, title)
 }
 
-fn build_wiki_markdown(question: &str, answer: &str, citations: &[SavedCitation]) -> String {
+fn resolve_wiki_safety_notice(
+    submitted_banner: &str,
+    question: &str,
+    citations: &[SavedCitation],
+) -> Option<String> {
+    let cleaned: String = submitted_banner
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\r' | '\n') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    if !cleaned.is_empty() {
+        return Some(truncate_chars(&cleaned, 600));
+    }
+
+    let synthetic_passages: Vec<RetrievedPassage> = citations
+        .iter()
+        .map(|c| RetrievedPassage {
+            index: c.index,
+            pack_id: String::new(),
+            pack_title: c.pack_title.clone(),
+            slug: String::new(),
+            title: c.title.clone(),
+            href: c.href.clone(),
+            excerpt: String::new(),
+            taxa: Vec::new(),
+        })
+        .collect();
+    rag::detect_safety_banner(question, &synthetic_passages).map(|b| b.message.to_owned())
+}
+
+fn build_wiki_markdown(
+    question: &str,
+    answer: &str,
+    citations: &[SavedCitation],
+    safety_banner: Option<&str>,
+) -> String {
     let mut md = String::new();
+    if let Some(banner) = safety_banner.map(str::trim).filter(|b| !b.is_empty()) {
+        md.push_str("> **Safety Notice:** ");
+        md.push_str(banner);
+        md.push_str("\n\n");
+    }
     if !question.is_empty() {
         md.push_str("## Question\n\n");
         md.push_str(question);
@@ -1401,7 +1550,7 @@ mod tests {
             addr,
             "/keeper/save-wiki",
             &format!(
-                "question=Wound+Water+Care&answer=Irrigate+wounds+with+boiled+water+%5B1%5D.&citations_json={citations_encoded}"
+                "question=Wound+Water+Care&answer=Irrigate+wounds+with+boiled+water+%5B1%5D.&citations_json={citations_encoded}&safety_banner=Medical+Safety+Notice%3A+Verify+in+primary+manual."
             ),
             None,
         )
@@ -1420,6 +1569,12 @@ mod tests {
             .expect("query saved wiki article")
             .expect("saved wiki article exists in library.db");
         assert!(stored_article.revision.body_md.contains("Wound Water Care"));
+        assert!(
+            stored_article
+                .revision
+                .body_md
+                .contains("Medical Safety Notice: Verify in primary manual.")
+        );
         assert!(
             stored_article
                 .revision
@@ -1544,11 +1699,129 @@ mod tests {
             },
         ];
 
-        let md = build_wiki_markdown("Test question", "Test answer [3].", &citations);
+        let md = build_wiki_markdown("Test question", "Test answer [3].", &citations, None);
         assert!(md.contains("1. Space Bypass — Bad Space"));
         assert!(md.contains("2. Backslash Bypass — Bad Slash"));
         assert!(!md.contains("evil.example"));
         assert!(md.contains("3. [Wound Care](/read/field-med/wound-water-care) — Field Medicine"));
+
+        let md_with_banner = build_wiki_markdown(
+            "Test question",
+            "Test answer [3].",
+            &citations,
+            Some("Medical Safety Notice: Verify dosages in primary manual."),
+        );
+        assert!(
+            md_with_banner.starts_with(
+                "> **Safety Notice:** Medical Safety Notice: Verify dosages in primary manual.\n\n"
+            ),
+            "safety banner must be preserved at top of saved wiki draft"
+        );
+    }
+
+    #[test]
+    fn render_answer_html_links_grouped_citations() {
+        let passages = vec![
+            RetrievedPassage {
+                index: 1,
+                pack_id: "med".to_owned(),
+                pack_title: "Med".to_owned(),
+                slug: "water".to_owned(),
+                title: "Water".to_owned(),
+                href: "/read/med/water".to_owned(),
+                excerpt: "Boil water.".to_owned(),
+                taxa: vec![],
+            },
+            RetrievedPassage {
+                index: 2,
+                pack_id: "med".to_owned(),
+                pack_title: "Med".to_owned(),
+                slug: "bleeding".to_owned(),
+                title: "Bleeding".to_owned(),
+                href: "/read/med/bleeding".to_owned(),
+                excerpt: "Apply pressure.".to_owned(),
+                taxa: vec![],
+            },
+        ];
+
+        let html = render_answer_with_citations_html(
+            "Follow both manuals [1, 2], partial [1, 99], and invalid [88, 99].",
+            &passages,
+        );
+        assert!(html.contains(
+            "<a class=\"keeper-cite-ref\" href=\"/read/med/water\">[1]</a> \
+             <a class=\"keeper-cite-ref\" href=\"/read/med/bleeding\">[2]</a>"
+        ));
+        assert!(
+            html.contains("<a class=\"keeper-cite-ref\" href=\"/read/med/water\">[1]</a> [99]")
+        );
+        assert!(html.contains("[88, 99]"));
+        assert!(!html.contains("href=\"88\""));
+    }
+
+    #[test]
+    fn resolve_note_target_handles_video_wiki_and_uploads_without_keeper_fallback() {
+        let video_passages = vec![RetrievedPassage {
+            index: 1,
+            pack_id: "craft-vid".to_owned(),
+            pack_title: "Woodworking Videos".to_owned(),
+            slug: "mortise-joint".to_owned(),
+            title: "Cutting a Mortise Joint".to_owned(),
+            href: "/video/craft-vid/mortise-joint".to_owned(),
+            excerpt: "Mark shoulders carefully.".to_owned(),
+            taxa: vec![],
+        }];
+        assert_eq!(
+            resolve_note_target(&video_passages, "How do I cut a mortise?"),
+            (
+                "craft-vid".to_owned(),
+                "mortise-joint".to_owned(),
+                "Cutting a Mortise Joint".to_owned()
+            )
+        );
+
+        let wiki_passages = vec![RetrievedPassage {
+            index: 1,
+            pack_id: "wiki".to_owned(),
+            pack_title: "Field Notes (Local Wiki)".to_owned(),
+            slug: "spring-pump-log".to_owned(),
+            title: "Spring Pump Maintenance".to_owned(),
+            href: "/wiki/spring-pump-log".to_owned(),
+            excerpt: "Replace leather cup seal.".to_owned(),
+            taxa: vec![],
+        }];
+        assert_eq!(
+            resolve_note_target(&wiki_passages, "How to repair pump?"),
+            (
+                "wiki".to_owned(),
+                "spring-pump-log".to_owned(),
+                "Spring Pump Maintenance".to_owned()
+            )
+        );
+
+        let upload_passages = vec![RetrievedPassage {
+            index: 1,
+            pack_id: "uploads".to_owned(),
+            pack_title: "Local Uploads".to_owned(),
+            slug: "tractor-manual".to_owned(),
+            title: "Tractor Wiring Diagram".to_owned(),
+            href: "/uploads/0193a123-upload-id".to_owned(),
+            excerpt: "Alternator terminals.".to_owned(),
+            taxa: vec![],
+        }];
+        assert_eq!(
+            resolve_note_target(&upload_passages, "Tractor alternator wiring?"),
+            (
+                "uploads".to_owned(),
+                "0193a123-upload-id".to_owned(),
+                "Tractor Wiring Diagram".to_owned()
+            )
+        );
+
+        // Empty passages falls back gracefully to keeper.
+        let fallback = resolve_note_target(&[], "General Note");
+        assert_eq!(fallback.0, "keeper");
+        assert_eq!(fallback.1, "general-note");
     }
 
     #[tokio::test]

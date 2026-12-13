@@ -1,13 +1,14 @@
 //! OpenAI-compatible sidecar HTTP client and health/capability auto-detection (PGM-501).
 
 use std::net::Ipv6Addr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pergamon_core::config::{Config, KeeperConfig, KeeperTier};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio::time::timeout;
 
 /// Duration for which a sidecar health/model probe result is cached.
@@ -15,6 +16,18 @@ const HEALTH_CACHE_TTL: Duration = Duration::from_secs(15);
 
 /// Connect and read timeout used for sidecar health and model discovery probes.
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Minimum timeout (seconds) for non-streaming (E-Ink) chat completions.
+const MIN_NON_STREAMING_TIMEOUT_SECS: u64 = 180;
+
+/// Maximum total wall-clock duration allowed for a single SSE completion stream.
+const MAX_STREAM_DURATION: Duration = Duration::from_secs(300);
+
+/// Maximum cumulative UTF-8 output bytes accepted from a single SSE completion stream (64 KiB).
+const MAX_STREAM_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// Maximum number of `1xx` interim HTTP responses skipped before a final response head.
+const MAX_INTERIM_RESPONSES: usize = 8;
 
 /// Maximum buffered HTTP response body size (4 MiB).
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -70,22 +83,34 @@ pub struct KeeperStatus {
 
 type CachedHealth = Option<(Instant, bool, Vec<String>)>;
 
+#[derive(Debug)]
+struct HealthState {
+    cache: RwLock<CachedHealth>,
+    probe_lock: Arc<Mutex<()>>,
+    endpoint: Option<String>,
+}
+
 /// Lightweight async HTTP/1.1 client for local OpenAI-compatible sidecars (`llama-server`, `ollama`).
 #[derive(Debug)]
 pub struct KeeperClient {
     config: KeeperConfig,
     tier: KeeperTier,
-    health_cache: RwLock<CachedHealth>,
+    health: Arc<HealthState>,
 }
 
 impl KeeperClient {
     /// Builds a [`KeeperClient`] from the top-level Pergamon [`Config`].
     #[must_use]
     pub fn from_config(cfg: &Config) -> Self {
+        let endpoint = cfg.keeper.endpoint.clone();
         Self {
             config: cfg.keeper.clone(),
             tier: cfg.effective_keeper_tier(),
-            health_cache: RwLock::new(None),
+            health: Arc::new(HealthState {
+                cache: RwLock::new(None),
+                probe_lock: Arc::new(Mutex::new(())),
+                endpoint,
+            }),
         }
     }
 
@@ -108,11 +133,22 @@ impl KeeperClient {
         self.tier
     }
 
+    /// Returns the configured embedding model name, if any.
+    #[must_use]
+    pub fn embedding_model(&self) -> Option<&str> {
+        self.config
+            .embedding_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+    }
+
     /// Returns current Keeper configuration, sidecar health, and discovered model IDs.
     ///
     /// Performs zero network I/O when [`Self::is_configured`] is `false`. Otherwise
-    /// serves from a 15-second health cache before probing `/health` (falling back to
-    /// `/v1/models` for Ollama) with a 2-second timeout.
+    /// serves from a 15-second health cache and coalesces concurrent refreshes behind
+    /// a singleflight mutex before probing `/health` (falling back to `/v1/models`
+    /// for Ollama) with a 2-second timeout.
     pub async fn status(&self) -> KeeperStatus {
         if !self.is_configured() {
             return KeeperStatus {
@@ -125,16 +161,26 @@ impl KeeperClient {
             };
         }
 
-        if let Some((checked_at, online, models)) = self.health_cache.read().await.as_ref()
+        if let Some((checked_at, online, models)) = self.health.cache.read().await.as_ref()
             && checked_at.elapsed() < HEALTH_CACHE_TTL
         {
             return self.build_status(*online, models.clone());
         }
 
-        let (online, available_models) = self.probe_sidecar().await;
+        let _probe_guard = self.health.probe_lock.lock().await;
+
+        // Double-check after acquiring the singleflight lock in case another task just refreshed.
+        if let Some((checked_at, online, models)) = self.health.cache.read().await.as_ref()
+            && checked_at.elapsed() < HEALTH_CACHE_TTL
+        {
+            return self.build_status(*online, models.clone());
+        }
+
+        let (online, available_models) =
+            probe_sidecar_endpoint(self.health.endpoint.as_deref()).await;
 
         {
-            let mut cache = self.health_cache.write().await;
+            let mut cache = self.health.cache.write().await;
             *cache = Some((Instant::now(), online, available_models.clone()));
         }
 
@@ -142,14 +188,55 @@ impl KeeperClient {
     }
 
     /// Fast availability check returning `false` immediately when unconfigured or offline.
+    ///
+    /// Uses stale-while-revalidate when a previous health probe has expired: returns the
+    /// last known availability non-blockingly and triggers at most one background refresh
+    /// behind the singleflight probe lock so concurrent `/search` traffic never stampedes.
     pub async fn is_available(&self) -> bool {
         if !self.is_configured() {
             return false;
         }
-        self.status().await.online
+
+        let cached_state = {
+            let guard = self.health.cache.read().await;
+            guard
+                .as_ref()
+                .map(|(checked_at, online, _)| (checked_at.elapsed() < HEALTH_CACHE_TTL, *online))
+        };
+
+        match cached_state {
+            Some((true, online)) => online,
+            Some((false, stale_online)) => {
+                self.spawn_background_health_refresh();
+                stale_online
+            }
+            None => self.status().await.online,
+        }
+    }
+
+    fn spawn_background_health_refresh(&self) {
+        if let Ok(guard) = Arc::clone(&self.health.probe_lock).try_lock_owned() {
+            let health = Arc::clone(&self.health);
+            tokio::spawn(async move {
+                let _guard = guard;
+                let still_stale = match health.cache.read().await.as_ref() {
+                    Some((checked_at, _, _)) => checked_at.elapsed() >= HEALTH_CACHE_TTL,
+                    None => true,
+                };
+                if !still_stale {
+                    return;
+                }
+                let (online, models) = probe_sidecar_endpoint(health.endpoint.as_deref()).await;
+                let mut cache = health.cache.write().await;
+                *cache = Some((Instant::now(), online, models));
+            });
+        }
     }
 
     /// Calls `POST /v1/chat/completions` (`stream: false`) and parses the assistant reply.
+    ///
+    /// Uses at least `180` seconds (`timeout_secs.max(180)`) so slow E-Ink / Raspberry Pi
+    /// non-streaming completions can finish without prematurely timing out.
     pub async fn chat_completion(
         &self,
         messages: Vec<ChatMessage>,
@@ -175,7 +262,7 @@ impl KeeperClient {
             &path,
             "application/json",
             Some(&body),
-            self.request_timeout(),
+            self.non_streaming_completion_timeout(),
             MAX_RESPONSE_BYTES,
         )
         .await?;
@@ -190,6 +277,13 @@ impl KeeperClient {
 
         let parsed: ChatCompletionResponse = serde_json::from_slice(&resp.body)
             .map_err(|err| format!("invalid chat completion JSON response: {err}"))?;
+
+        if let Some(err_val) = parsed.error {
+            return Err(format!(
+                "sidecar chat completion error: {}",
+                extract_json_error(&err_val)
+            ));
+        }
 
         let first = parsed
             .choices
@@ -211,7 +305,11 @@ impl KeeperClient {
     }
 
     /// Calls `POST /v1/chat/completions` (`stream: true`) and forwards SSE text deltas
-    /// onto a bounded channel (`capacity = 64`) until `data: [DONE]` or EOF.
+    /// onto a bounded channel (`capacity = 64`) until `data: [DONE]`, `Content-Length`, or EOF.
+    ///
+    /// Drops the upstream TCP stream immediately if the receiver closes, caps total wall-clock
+    /// duration to 300 s and cumulative output to 64 KiB, joins multi-line `data:` SSE frames,
+    /// and surfaces in-stream `data: {"error": ...}` payloads as stream errors.
     pub async fn chat_completion_stream(
         &self,
         messages: Vec<ChatMessage>,
@@ -261,79 +359,37 @@ impl KeeperClient {
         }
 
         let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
-        let mut line_reader = StreamLineReader::new(reader, head.is_chunked);
+        let line_reader = StreamLineReader::new(reader, head.is_chunked, head.content_length);
 
         tokio::spawn(async move {
-            loop {
-                let next_line =
-                    match timeout(req_timeout, line_reader.read_line(MAX_LINE_BYTES)).await {
-                        Ok(Ok(line)) => line,
-                        Ok(Err(err)) => {
-                            let _ = tx.send(Err(err)).await;
-                            break;
-                        }
-                        Err(_) => {
-                            let _ = tx
-                                .send(Err(format!(
-                                    "SSE stream timed out after {}s waiting for next chunk",
-                                    req_timeout.as_secs()
-                                )))
-                                .await;
-                            break;
-                        }
-                    };
-
-                let Some(line) = next_line else {
-                    break;
-                };
-
-                if line.is_empty() || line.starts_with(':') {
-                    continue;
-                }
-
-                let Some(raw_data) = line.strip_prefix("data:") else {
-                    continue;
-                };
-                let data = raw_data.trim();
-                if data.is_empty() {
-                    continue;
-                }
-                if data == "[DONE]" {
-                    break;
-                }
-
-                let chunk: StreamChunkResponse = match serde_json::from_str(data) {
-                    Ok(parsed) => parsed,
-                    Err(err) => {
-                        let _ = tx.send(Err(format!("invalid SSE chunk JSON: {err}"))).await;
-                        break;
-                    }
-                };
-
-                if let Some(delta) = chunk
-                    .choices
-                    .into_iter()
-                    .next()
-                    .and_then(|choice| choice.delta.content)
-                    && !delta.is_empty()
-                    && tx.send(Ok(delta)).await.is_err()
-                {
-                    break;
-                }
-            }
+            drive_sse_stream(
+                line_reader,
+                tx,
+                req_timeout,
+                MAX_STREAM_DURATION,
+                MAX_STREAM_OUTPUT_BYTES,
+            )
+            .await;
         });
 
         Ok(rx)
     }
 
-    /// Calls `POST /v1/embeddings` and returns one embedding vector per input string.
-    pub async fn embed(&self, inputs: &[String]) -> std::result::Result<Vec<Vec<f32>>, String> {
-        let endpoint = self.configured_endpoint()?;
+    /// Calls `POST /v1/embeddings` using `keeper.embedding_endpoint` (falling back to
+    /// `keeper.endpoint`) and `keeper.embedding_model`, returning `(model_used, embeddings)`.
+    ///
+    /// Refuses to send the chat model when `embedding_model` is unset so callers fall back
+    /// cleanly to FTS5 rather than producing mismatched vector dimensions.
+    pub async fn embed(
+        &self,
+        inputs: &[String],
+    ) -> std::result::Result<(String, Vec<Vec<f32>>), String> {
+        let endpoint = self.configured_embedding_endpoint()?;
+        let model = self.configured_embedding_model()?;
         if inputs.is_empty() {
-            return Ok(Vec::new());
+            return Ok((model, Vec::new()));
         }
 
-        let model = self.resolve_model().await;
         let payload = EmbeddingRequest {
             model: &model,
             input: inputs,
@@ -360,6 +416,13 @@ impl KeeperClient {
         let parsed: EmbeddingResponse = serde_json::from_slice(&resp.body)
             .map_err(|err| format!("invalid embeddings JSON response: {err}"))?;
 
+        if let Some(err_val) = parsed.error {
+            return Err(format!(
+                "sidecar embeddings error: {}",
+                extract_json_error(&err_val)
+            ));
+        }
+
         if parsed.data.len() != inputs.len() {
             return Err(format!(
                 "embeddings response count mismatch: expected {}, got {}",
@@ -376,7 +439,17 @@ impl KeeperClient {
             .collect();
         indexed.sort_by_key(|(idx, _)| *idx);
 
-        Ok(indexed.into_iter().map(|(_, vec)| vec).collect())
+        let model_used = parsed
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map_or(model, str::to_owned);
+
+        Ok((
+            model_used,
+            indexed.into_iter().map(|(_, vec)| vec).collect(),
+        ))
     }
 
     fn build_status(&self, online: bool, available_models: Vec<String>) -> KeeperStatus {
@@ -411,8 +484,40 @@ impl KeeperClient {
         ParsedEndpoint::parse(raw)
     }
 
+    fn configured_embedding_endpoint(&self) -> std::result::Result<ParsedEndpoint, String> {
+        if !self.is_configured() {
+            return Err("keeper is not configured".to_owned());
+        }
+        let raw = self
+            .config
+            .embedding_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .or_else(|| {
+                self.config
+                    .endpoint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|e| !e.is_empty())
+            })
+            .ok_or_else(|| "keeper embedding endpoint is missing".to_owned())?;
+        ParsedEndpoint::parse(raw)
+    }
+
+    fn configured_embedding_model(&self) -> std::result::Result<String, String> {
+        self.embedding_model().map(str::to_owned).ok_or_else(|| {
+            "keeper.embedding_model is not configured; refusing to send chat model to /v1/embeddings"
+                .to_owned()
+        })
+    }
+
     fn request_timeout(&self) -> Duration {
         Duration::from_secs(self.config.timeout_secs.max(1))
+    }
+
+    fn non_streaming_completion_timeout(&self) -> Duration {
+        Duration::from_secs(self.config.timeout_secs.max(MIN_NON_STREAMING_TIMEOUT_SECS))
     }
 
     async fn resolve_model(&self) -> String {
@@ -430,43 +535,263 @@ impl KeeperClient {
             .model
             .unwrap_or_else(|| "default".to_owned())
     }
+}
 
-    async fn probe_sidecar(&self) -> (bool, Vec<String>) {
-        let Some(raw_endpoint) = self.config.endpoint.as_deref() else {
-            return (false, Vec::new());
+async fn probe_sidecar_endpoint(raw_endpoint: Option<&str>) -> (bool, Vec<String>) {
+    let Some(raw_endpoint) = raw_endpoint else {
+        return (false, Vec::new());
+    };
+    let Ok(endpoint) = ParsedEndpoint::parse(raw_endpoint) else {
+        return (false, Vec::new());
+    };
+
+    let health_path = endpoint.request_path("/health");
+    match http_request(
+        &endpoint,
+        "GET",
+        &health_path,
+        "application/json",
+        None,
+        HEALTH_PROBE_TIMEOUT,
+        MAX_RESPONSE_BYTES,
+    )
+    .await
+    {
+        Ok(resp) if (200..300).contains(&resp.status) => {
+            let models = fetch_models(&endpoint, HEALTH_PROBE_TIMEOUT)
+                .await
+                .unwrap_or_default();
+            (true, models)
+        }
+        // Ollama returns 404 on `/health` while serving OpenAI-compatible `/v1/models`.
+        Ok(resp) if matches!(resp.status, 404 | 405 | 501) => {
+            match fetch_models(&endpoint, HEALTH_PROBE_TIMEOUT).await {
+                Ok(models) => (true, models),
+                Err(_) => (false, Vec::new()),
+            }
+        }
+        Ok(_) | Err(_) => (false, Vec::new()),
+    }
+}
+
+enum SseEventOutcome {
+    Continue,
+    Stop,
+}
+
+async fn drive_sse_stream<R: AsyncBufRead + Unpin>(
+    mut line_reader: StreamLineReader<R>,
+    tx: mpsc::Sender<std::result::Result<String, String>>,
+    chunk_timeout: Duration,
+    max_duration: Duration,
+    max_output_bytes: usize,
+) {
+    let deadline = tokio::time::Instant::now() + max_duration;
+    let mut total_output_bytes = 0usize;
+    let mut event_data_lines: Vec<String> = Vec::new();
+    let mut event_data_bytes = 0usize;
+
+    loop {
+        let now = tokio::time::Instant::now();
+        let Some(remaining_total) = deadline.checked_duration_since(now) else {
+            let _ = send_or_closed(
+                &tx,
+                Err(format!(
+                    "SSE stream exceeded maximum duration ({}s)",
+                    max_duration.as_secs()
+                )),
+            )
+            .await;
+            break;
         };
-        let Ok(endpoint) = ParsedEndpoint::parse(raw_endpoint) else {
-            return (false, Vec::new());
+        if remaining_total.is_zero() {
+            let _ = send_or_closed(
+                &tx,
+                Err(format!(
+                    "SSE stream exceeded maximum duration ({}s)",
+                    max_duration.as_secs()
+                )),
+            )
+            .await;
+            break;
+        }
+
+        let wait = chunk_timeout.min(remaining_total);
+        let read_res = tokio::select! {
+            biased;
+            () = tx.closed() => break,
+            res = timeout(wait, line_reader.read_line(MAX_LINE_BYTES)) => res,
         };
 
-        let health_path = endpoint.request_path("/health");
-        match http_request(
-            &endpoint,
-            "GET",
-            &health_path,
-            "application/json",
-            None,
-            HEALTH_PROBE_TIMEOUT,
-            MAX_RESPONSE_BYTES,
-        )
-        .await
-        {
-            Ok(resp) if (200..300).contains(&resp.status) => {
-                let models = fetch_models(&endpoint, HEALTH_PROBE_TIMEOUT)
-                    .await
-                    .unwrap_or_default();
-                (true, models)
+        let next_line = match read_res {
+            Ok(Ok(line)) => line,
+            Ok(Err(err)) => {
+                let _ = send_or_closed(&tx, Err(err)).await;
+                break;
             }
-            // Ollama returns 404 on `/health` while serving OpenAI-compatible `/v1/models`.
-            Ok(resp) if matches!(resp.status, 404 | 405 | 501) => {
-                match fetch_models(&endpoint, HEALTH_PROBE_TIMEOUT).await {
-                    Ok(models) => (true, models),
-                    Err(_) => (false, Vec::new()),
-                }
+            Err(_) => {
+                let msg = if tokio::time::Instant::now() >= deadline {
+                    format!(
+                        "SSE stream exceeded maximum duration ({}s)",
+                        max_duration.as_secs()
+                    )
+                } else {
+                    format!(
+                        "SSE stream timed out after {}s waiting for next chunk",
+                        chunk_timeout.as_secs()
+                    )
+                };
+                let _ = send_or_closed(&tx, Err(msg)).await;
+                break;
             }
-            Ok(_) | Err(_) => (false, Vec::new()),
+        };
+
+        let Some(line) = next_line else {
+            // Flush any trailing SSE event buffered before EOF.
+            if !event_data_lines.is_empty() {
+                let _ = dispatch_sse_event(
+                    &mut event_data_lines,
+                    &mut event_data_bytes,
+                    &mut total_output_bytes,
+                    max_output_bytes,
+                    &tx,
+                )
+                .await;
+            }
+            break;
+        };
+
+        if line.is_empty() {
+            if !event_data_lines.is_empty()
+                && matches!(
+                    dispatch_sse_event(
+                        &mut event_data_lines,
+                        &mut event_data_bytes,
+                        &mut total_output_bytes,
+                        max_output_bytes,
+                        &tx,
+                    )
+                    .await,
+                    SseEventOutcome::Stop
+                )
+            {
+                break;
+            }
+            continue;
+        }
+
+        if line.starts_with(':') {
+            continue;
+        }
+
+        if let Some(raw_data) = line.strip_prefix("data:") {
+            // Per W3C SSE spec, strip at most one leading U+0020 space after `data:`.
+            let piece = raw_data.strip_prefix(' ').unwrap_or(raw_data);
+            let added = piece
+                .len()
+                .saturating_add(usize::from(!event_data_lines.is_empty()));
+            if event_data_bytes.saturating_add(added) > MAX_LINE_BYTES {
+                let _ = send_or_closed(
+                    &tx,
+                    Err(format!(
+                        "SSE event exceeded maximum allowed length ({MAX_LINE_BYTES} bytes)"
+                    )),
+                )
+                .await;
+                break;
+            }
+            event_data_bytes += added;
+            event_data_lines.push(piece.to_owned());
         }
     }
+}
+
+async fn dispatch_sse_event(
+    event_data_lines: &mut Vec<String>,
+    event_data_bytes: &mut usize,
+    total_output_bytes: &mut usize,
+    max_output_bytes: usize,
+    tx: &mpsc::Sender<std::result::Result<String, String>>,
+) -> SseEventOutcome {
+    let joined = event_data_lines.join("\n");
+    event_data_lines.clear();
+    *event_data_bytes = 0;
+
+    let data = joined.trim();
+    if data.is_empty() {
+        return SseEventOutcome::Continue;
+    }
+    if data == "[DONE]" {
+        return SseEventOutcome::Stop;
+    }
+
+    let chunk: StreamChunkResponse = match serde_json::from_str(data) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            let _ = send_or_closed(tx, Err(format!("invalid SSE chunk JSON: {err}"))).await;
+            return SseEventOutcome::Stop;
+        }
+    };
+
+    if let Some(err_val) = chunk.error {
+        let msg = extract_json_error(&err_val);
+        let _ = send_or_closed(tx, Err(format!("sidecar stream error: {msg}"))).await;
+        return SseEventOutcome::Stop;
+    }
+
+    if let Some(delta) = chunk
+        .choices
+        .into_iter()
+        .next()
+        .and_then(|choice| choice.delta.content)
+        && !delta.is_empty()
+    {
+        if total_output_bytes.saturating_add(delta.len()) > max_output_bytes {
+            let _ = send_or_closed(
+                tx,
+                Err(format!(
+                    "SSE stream exceeded maximum output size ({max_output_bytes} bytes)"
+                )),
+            )
+            .await;
+            return SseEventOutcome::Stop;
+        }
+        *total_output_bytes += delta.len();
+        if !send_or_closed(tx, Ok(delta)).await {
+            return SseEventOutcome::Stop;
+        }
+    }
+
+    SseEventOutcome::Continue
+}
+
+async fn send_or_closed(
+    tx: &mpsc::Sender<std::result::Result<String, String>>,
+    item: std::result::Result<String, String>,
+) -> bool {
+    tokio::select! {
+        biased;
+        () = tx.closed() => false,
+        res = tx.send(item) => res.is_ok(),
+    }
+}
+
+fn extract_json_error(err_val: &serde_json::Value) -> String {
+    if let Some(s) = err_val.as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    if let Some(obj) = err_val.as_object()
+        && let Some(msg) = obj.get("message").and_then(serde_json::Value::as_str)
+    {
+        let trimmed = msg.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    err_val.to_string()
 }
 
 async fn fetch_models(
@@ -719,64 +1044,82 @@ async fn open_http_response(
 async fn read_response_head<R: AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> std::result::Result<HttpResponseHead, String> {
-    let status_line = read_line_bounded(reader, MAX_LINE_BYTES)
-        .await?
-        .ok_or_else(|| "unexpected EOF while reading HTTP status line".to_owned())?;
+    for _ in 0..=MAX_INTERIM_RESPONSES {
+        let status_line = read_line_bounded(reader, MAX_LINE_BYTES)
+            .await?
+            .ok_or_else(|| "unexpected EOF while reading HTTP status line".to_owned())?;
 
-    let mut parts = status_line.split_ascii_whitespace();
-    let version = parts
-        .next()
-        .ok_or_else(|| format!("malformed HTTP status line: '{status_line}'"))?;
-    if !version.starts_with("HTTP/1.") {
-        return Err(format!("unsupported HTTP response version: '{version}'"));
-    }
-    let status_str = parts
-        .next()
-        .ok_or_else(|| format!("missing HTTP status code in '{status_line}'"))?;
-    let status = status_str
-        .parse::<u16>()
-        .map_err(|_| format!("invalid HTTP status code '{status_str}'"))?;
-
-    let mut content_length: Option<usize> = None;
-    let mut is_chunked = false;
-
-    for _ in 0..MAX_HEADER_LINES {
-        let Some(line) = read_line_bounded(reader, MAX_LINE_BYTES).await? else {
-            return Err("unexpected EOF before end of HTTP response headers".to_owned());
-        };
-        if line.is_empty() {
-            return Ok(HttpResponseHead {
-                status,
-                content_length,
-                is_chunked,
-            });
+        let mut parts = status_line.split_ascii_whitespace();
+        let version = parts
+            .next()
+            .ok_or_else(|| format!("malformed HTTP status line: '{status_line}'"))?;
+        if !version.starts_with("HTTP/1.") {
+            return Err(format!("unsupported HTTP response version: '{version}'"));
         }
-        let Some((name, value)) = line.split_once(':') else {
-            return Err(format!("malformed HTTP header line: '{line}'"));
-        };
-        let value = value.trim();
-        if name.eq_ignore_ascii_case("transfer-encoding") {
-            if value
-                .split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
-            {
-                is_chunked = true;
+        let status_str = parts
+            .next()
+            .ok_or_else(|| format!("missing HTTP status code in '{status_line}'"))?;
+        let status = status_str
+            .parse::<u16>()
+            .map_err(|_| format!("invalid HTTP status code '{status_str}'"))?;
+
+        let mut content_length: Option<usize> = None;
+        let mut is_chunked = false;
+        let mut finished_headers = false;
+
+        for _ in 0..MAX_HEADER_LINES {
+            let Some(line) = read_line_bounded(reader, MAX_LINE_BYTES).await? else {
+                return Err("unexpected EOF before end of HTTP response headers".to_owned());
+            };
+            if line.is_empty() {
+                finished_headers = true;
+                break;
             }
-        } else if name.eq_ignore_ascii_case("content-length") {
-            let parsed_len = value
-                .parse::<usize>()
-                .map_err(|_| format!("invalid Content-Length header '{value}'"))?;
-            if let Some(prev) = content_length
-                && prev != parsed_len
-            {
-                return Err("conflicting Content-Length headers in HTTP response".to_owned());
+            let Some((name, value)) = line.split_once(':') else {
+                return Err(format!("malformed HTTP header line: '{line}'"));
+            };
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("transfer-encoding") {
+                if value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+                {
+                    is_chunked = true;
+                }
+            } else if name.eq_ignore_ascii_case("content-length") {
+                let parsed_len = value
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid Content-Length header '{value}'"))?;
+                if let Some(prev) = content_length
+                    && prev != parsed_len
+                {
+                    return Err("conflicting Content-Length headers in HTTP response".to_owned());
+                }
+                content_length = Some(parsed_len);
             }
-            content_length = Some(parsed_len);
         }
+
+        if !finished_headers {
+            return Err(format!(
+                "HTTP response exceeded maximum header count ({MAX_HEADER_LINES})"
+            ));
+        }
+
+        // Skip RFC 9110 `1xx` interim responses (e.g. `100 Continue`, `103 Early Hints`)
+        // except `101 Switching Protocols`.
+        if (100..=199).contains(&status) && status != 101 {
+            continue;
+        }
+
+        return Ok(HttpResponseHead {
+            status,
+            content_length,
+            is_chunked,
+        });
     }
 
     Err(format!(
-        "HTTP response exceeded maximum header count ({MAX_HEADER_LINES})"
+        "HTTP response exceeded maximum 1xx interim responses ({MAX_INTERIM_RESPONSES})"
     ))
 }
 
@@ -936,10 +1279,13 @@ async fn read_line_bounded<R: AsyncBufRead + Unpin>(
         .map_err(|err| format!("HTTP stream contained invalid UTF-8 line: {err}"))
 }
 
-/// Line reader that transparently decodes `Transfer-Encoding: chunked` framing for SSE streams.
+/// Line reader that transparently decodes `Transfer-Encoding: chunked` framing and
+/// honors `Content-Length` framing for SSE streams so keep-alive responses terminate
+/// cleanly without waiting for TCP EOF.
 struct StreamLineReader<R> {
     reader: R,
     chunked: bool,
+    content_length_remaining: Option<usize>,
     chunk_remaining: usize,
     need_chunk_crlf: bool,
     eof: bool,
@@ -947,10 +1293,11 @@ struct StreamLineReader<R> {
 }
 
 impl<R: AsyncBufRead + Unpin> StreamLineReader<R> {
-    const fn new(reader: R, chunked: bool) -> Self {
+    const fn new(reader: R, chunked: bool, content_length: Option<usize>) -> Self {
         Self {
             reader,
             chunked,
+            content_length_remaining: if chunked { None } else { content_length },
             chunk_remaining: 0,
             need_chunk_crlf: false,
             eof: false,
@@ -960,6 +1307,9 @@ impl<R: AsyncBufRead + Unpin> StreamLineReader<R> {
 
     async fn read_line(&mut self, max_bytes: usize) -> std::result::Result<Option<String>, String> {
         if !self.chunked {
+            if let Some(remaining) = self.content_length_remaining {
+                return self.read_line_content_length(remaining, max_bytes).await;
+            }
             return read_line_bounded(&mut self.reader, max_bytes).await;
         }
 
@@ -1045,6 +1395,73 @@ impl<R: AsyncBufRead + Unpin> StreamLineReader<R> {
             .map(Some)
             .map_err(|err| format!("SSE stream contained invalid UTF-8: {err}"))
     }
+
+    async fn read_line_content_length(
+        &mut self,
+        mut remaining: usize,
+        max_bytes: usize,
+    ) -> std::result::Result<Option<String>, String> {
+        while remaining > 0 {
+            let avail = self
+                .reader
+                .fill_buf()
+                .await
+                .map_err(|err| format!("failed to read HTTP stream: {err}"))?;
+            if avail.is_empty() {
+                self.content_length_remaining = Some(0);
+                self.pending.clear();
+                return Err("unexpected EOF before Content-Length bytes were received".to_owned());
+            }
+            let window = &avail[..avail.len().min(remaining)];
+            if let Some(nl_pos) = window.iter().position(|&b| b == b'\n') {
+                let take = nl_pos + 1;
+                if self.pending.len().saturating_add(take) > max_bytes {
+                    self.content_length_remaining = Some(remaining);
+                    return Err(format!(
+                        "SSE line exceeded maximum allowed length ({max_bytes} bytes)"
+                    ));
+                }
+                self.pending.extend_from_slice(&window[..take]);
+                self.reader.consume(take);
+                remaining -= take;
+                self.content_length_remaining = Some(remaining);
+
+                let mut line_bytes = std::mem::take(&mut self.pending);
+                if line_bytes.ends_with(b"\n") {
+                    line_bytes.pop();
+                    if line_bytes.ends_with(b"\r") {
+                        line_bytes.pop();
+                    }
+                }
+                return String::from_utf8(line_bytes)
+                    .map(Some)
+                    .map_err(|err| format!("SSE stream contained invalid UTF-8: {err}"));
+            }
+
+            let take = window.len();
+            if self.pending.len().saturating_add(take) > max_bytes {
+                self.content_length_remaining = Some(remaining);
+                return Err(format!(
+                    "SSE line exceeded maximum allowed length ({max_bytes} bytes)"
+                ));
+            }
+            self.pending.extend_from_slice(window);
+            self.reader.consume(take);
+            remaining -= take;
+        }
+
+        self.content_length_remaining = Some(0);
+        if self.pending.is_empty() {
+            return Ok(None);
+        }
+        let mut tail = std::mem::take(&mut self.pending);
+        if tail.ends_with(b"\r") {
+            tail.pop();
+        }
+        String::from_utf8(tail)
+            .map(Some)
+            .map_err(|err| format!("SSE stream contained invalid UTF-8: {err}"))
+    }
 }
 
 fn format_http_error(op: &str, status: u16, body: &[u8]) -> String {
@@ -1075,6 +1492,8 @@ struct ChatCompletionResponse {
     #[serde(default)]
     choices: Vec<ChatChoice>,
     usage: Option<ChatUsage>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -1097,6 +1516,8 @@ struct ChatUsage {
 struct StreamChunkResponse {
     #[serde(default)]
     choices: Vec<StreamChoice>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -1118,8 +1539,11 @@ struct EmbeddingRequest<'a> {
 
 #[derive(Deserialize)]
 struct EmbeddingResponse {
+    model: Option<String>,
     #[serde(default)]
     data: Vec<EmbeddingItem>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -1259,7 +1683,7 @@ mod tests {
             part2.len()
         );
 
-        let mut line_reader = StreamLineReader::new(BufReader::new(wire.as_bytes()), true);
+        let mut line_reader = StreamLineReader::new(BufReader::new(wire.as_bytes()), true, None);
         let mut lines = Vec::new();
         while let Some(line) = line_reader
             .read_line(MAX_LINE_BYTES)
@@ -1426,7 +1850,8 @@ mod tests {
         });
 
         let endpoint = format!("http://{addr}");
-        let cfg = test_config(Some(&endpoint), Some(KeeperTier::Tier3), true);
+        let mut cfg = test_config(Some(&endpoint), Some(KeeperTier::Tier3), true);
+        cfg.keeper.embedding_model = Some("nomic-embed-text".to_owned());
         let client = KeeperClient::from_config(&cfg);
 
         // Status probe + health cache verification.
@@ -1474,11 +1899,14 @@ mod tests {
 
         // Embeddings.
         let inputs = vec!["water".to_owned(), "shelter".to_owned()];
-        let vecs = client.embed(&inputs).await.expect("embeddings");
+        let (embed_model, vecs) = client.embed(&inputs).await.expect("embeddings");
+        assert_eq!(embed_model, "nomic-embed-text");
         assert_eq!(vecs, vec![vec![1.0_f32, 0.0], vec![0.5_f32, 0.25]]);
 
         // Empty embed input does zero work.
-        assert!(client.embed(&[]).await.expect("empty embed").is_empty());
+        let (empty_model, empty_vecs) = client.embed(&[]).await.expect("empty embed");
+        assert_eq!(empty_model, "nomic-embed-text");
+        assert!(empty_vecs.is_empty());
 
         server.abort();
     }
@@ -1750,5 +2178,425 @@ mod tests {
 
         let _ = done_tx.send(());
         server.await.expect("204 server task");
+    }
+
+    #[tokio::test]
+    async fn embed_uses_dedicated_embedding_endpoint_and_refuses_unset_embedding_model() {
+        let chat_embed_hits = Arc::new(AtomicUsize::new(0));
+        let dedicated_embed_hits = Arc::new(AtomicUsize::new(0));
+
+        // Chat server should NEVER receive `/v1/embeddings` when `embedding_model` is unset
+        // OR when `embedding_endpoint` points elsewhere.
+        let chat_hits_clone = Arc::clone(&chat_embed_hits);
+        let chat_app = Router::new().route(
+            "/v1/embeddings",
+            post(move || {
+                let hits = Arc::clone(&chat_hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            }),
+        );
+        let chat_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind chat");
+        let chat_addr = chat_listener.local_addr().expect("chat addr");
+        let chat_server = tokio::spawn(async move {
+            let _ = axum::serve(chat_listener, chat_app).await;
+        });
+
+        // Dedicated embedding server verifies exact `embedding_model` is sent.
+        let ded_hits_clone = Arc::clone(&dedicated_embed_hits);
+        let embed_app = Router::new().route(
+            "/v1/embeddings",
+            post(move |Json(req): Json<Value>| {
+                let hits = Arc::clone(&ded_hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(
+                        req.get("model").and_then(Value::as_str),
+                        Some("bge-small-en-v1.5")
+                    );
+                    Json(json!({
+                        "model": "bge-small-en-v1.5",
+                        "data": [{ "index": 0, "embedding": [0.25, 0.75] }]
+                    }))
+                }
+            }),
+        );
+        let embed_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind embed");
+        let embed_addr = embed_listener.local_addr().expect("embed addr");
+        let embed_server = tokio::spawn(async move {
+            let _ = axum::serve(embed_listener, embed_app).await;
+        });
+
+        // 1. Unset `embedding_model` must fail locally without sending chat model over HTTP.
+        let chat_ep = format!("http://{chat_addr}");
+        let cfg_unset = test_config(Some(&chat_ep), Some(KeeperTier::Tier3), true);
+        let client_unset = KeeperClient::from_config(&cfg_unset);
+        let err = client_unset
+            .embed(&["water".to_owned()])
+            .await
+            .expect_err("unset embedding_model must error");
+        assert!(err.contains("embedding_model"));
+        assert_eq!(chat_embed_hits.load(Ordering::SeqCst), 0);
+
+        // 2. Configured `embedding_endpoint` + `embedding_model` hits the dedicated server.
+        let mut cfg_ded = test_config(Some(&chat_ep), Some(KeeperTier::Tier3), true);
+        cfg_ded.keeper.embedding_endpoint = Some(format!("http://{embed_addr}"));
+        cfg_ded.keeper.embedding_model = Some("bge-small-en-v1.5".to_owned());
+        let client_ded = KeeperClient::from_config(&cfg_ded);
+
+        let (model_used, vecs) = client_ded
+            .embed(&["water".to_owned()])
+            .await
+            .expect("dedicated embedding server");
+        assert_eq!(model_used, "bge-small-en-v1.5");
+        assert_eq!(vecs, vec![vec![0.25_f32, 0.75]]);
+        assert_eq!(dedicated_embed_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(chat_embed_hits.load(Ordering::SeqCst), 0);
+
+        chat_server.abort();
+        embed_server.abort();
+    }
+
+    #[tokio::test]
+    async fn sse_surfaces_in_stream_error_payload_as_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Partial \"}}]}\n\n",
+                "data: {\"error\":{\"message\":\"context window exceeded\"}}\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        let cfg = test_config(Some(&endpoint), Some(KeeperTier::Tier2), true);
+        let client = KeeperClient::from_config(&cfg);
+        let mut rx = client
+            .chat_completion_stream(
+                vec![ChatMessage {
+                    role: "user".to_owned(),
+                    content: "hi".to_owned(),
+                }],
+                32,
+                0.0,
+            )
+            .await
+            .expect("open stream");
+
+        let first = rx.recv().await.expect("first token").expect("ok delta");
+        assert_eq!(first, "Partial ");
+        let second = rx
+            .recv()
+            .await
+            .expect("error frame")
+            .expect_err("must propagate in-stream error");
+        assert!(
+            second.contains("context window exceeded"),
+            "unexpected error: {second}"
+        );
+        assert!(rx.recv().await.is_none());
+
+        server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn sse_content_length_terminates_keepalive_without_done_and_joins_multiline_data() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+
+            // Multi-line SSE `data:` frame with `Content-Length` and NO `data: [DONE]`,
+            // while keeping the TCP socket open to verify we don't hang for timeout_secs!
+            let sse = concat!(
+                "data: {\"choices\":[\n",
+                "data: {\"delta\":{\"content\":\"multi-line ok\"}}\n",
+                "data: ]}\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{sse}",
+                sse.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = release_rx.await;
+            drop(sock);
+        });
+
+        let endpoint = format!("http://{addr}");
+        let cfg = test_config(Some(&endpoint), Some(KeeperTier::Tier2), true);
+        let client = KeeperClient::from_config(&cfg);
+        let started = Instant::now();
+        let mut rx = client
+            .chat_completion_stream(
+                vec![ChatMessage {
+                    role: "user".to_owned(),
+                    content: "hi".to_owned(),
+                }],
+                32,
+                0.0,
+            )
+            .await
+            .expect("open stream");
+
+        let mut parts = Vec::new();
+        while let Some(item) = rx.recv().await {
+            parts.push(item.expect("delta"));
+        }
+        assert_eq!(parts, vec!["multi-line ok"]);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "Content-Length SSE stream should terminate promptly without waiting for TCP EOF"
+        );
+
+        let _ = release_tx.send(());
+        server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn read_response_head_skips_1xx_interim_responses() {
+        let wire = concat!(
+            "HTTP/1.1 100 Continue\r\n\r\n",
+            "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n",
+            "body"
+        );
+        let mut reader = BufReader::new(wire.as_bytes());
+        let head = read_response_head(&mut reader)
+            .await
+            .expect("skip 1xx heads");
+        assert_eq!(head.status, 200);
+        assert_eq!(head.content_length, Some(4));
+        let body = read_http_body(&mut reader, &head, 1024)
+            .await
+            .expect("read body");
+        assert_eq!(body, b"body");
+    }
+
+    #[tokio::test]
+    async fn singleflight_probe_coalesces_and_stale_while_revalidate_returns_immediately() {
+        let probe_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&probe_hits);
+
+        let app = Router::new()
+            .route(
+                "/health",
+                get(move || {
+                    let hits = Arc::clone(&hits_clone);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({ "data": [{ "id": "qwen" }] })) }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        let cfg = test_config(Some(&endpoint), Some(KeeperTier::Tier2), true);
+        let client = Arc::new(KeeperClient::from_config(&cfg));
+
+        // 1. Concurrent cold status() calls coalesce behind singleflight mutex into 1 probe.
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let c = Arc::clone(&client);
+            tasks.push(tokio::spawn(async move { c.status().await }));
+        }
+        for task in tasks {
+            assert!(task.await.expect("join").online);
+        }
+        assert_eq!(
+            probe_hits.load(Ordering::SeqCst),
+            1,
+            "concurrent cold probes must coalesce into a single sidecar request"
+        );
+
+        // 2. Expire cache timestamp manually; concurrent is_available() calls must return
+        //    immediately with stale value while spawning at most 1 background refresh!
+        {
+            let mut cache = client.health.cache.write().await;
+            *cache = Some((
+                Instant::now()
+                    .checked_sub(HEALTH_CACHE_TTL + Duration::from_secs(5))
+                    .unwrap_or_else(Instant::now),
+                true,
+                vec!["qwen".to_owned()],
+            ));
+        }
+
+        let started = Instant::now();
+        let mut swr_tasks = Vec::new();
+        for _ in 0..8 {
+            let c = Arc::clone(&client);
+            swr_tasks.push(tokio::spawn(async move { c.is_available().await }));
+        }
+        for task in swr_tasks {
+            assert!(task.await.expect("join"));
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(80),
+            "stale-while-revalidate must not block callers on the 120ms probe"
+        );
+
+        // Wait for background refresh to finish and verify exactly 1 refresh probe fired.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(probe_hits.load(Ordering::SeqCst), 2);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dropping_stream_receiver_closes_upstream_socket_immediately_and_output_cap_enforced() {
+        // 1. Verify non-streaming completion timeout floor is 180s.
+        let mut cfg = test_config(
+            Some("http://127.0.0.1:11434"),
+            Some(KeeperTier::Tier2),
+            true,
+        );
+        cfg.keeper.timeout_secs = 30;
+        assert_eq!(
+            KeeperClient::from_config(&cfg).non_streaming_completion_timeout(),
+            Duration::from_secs(180)
+        );
+        cfg.keeper.timeout_secs = 240;
+        assert_eq!(
+            KeeperClient::from_config(&cfg).non_streaming_completion_timeout(),
+            Duration::from_secs(240)
+        );
+
+        // 2. Verify receiver drop closes the upstream TCP connection promptly even while
+        //    the upstream server is idle waiting to send the next token.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut req_buf = [0u8; 4096];
+            let _ = sock.read(&mut req_buf).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+            let _ = sock.write_all(head.as_bytes()).await;
+            // Wait until client closes the TCP socket.
+            let mut drain = [0u8; 16];
+            let _ = sock.read(&mut drain).await;
+            let _ = closed_tx.send(());
+        });
+
+        let endpoint = format!("http://{addr}");
+        let cfg = test_config(Some(&endpoint), Some(KeeperTier::Tier2), true);
+        let client = KeeperClient::from_config(&cfg);
+        let rx = client
+            .chat_completion_stream(
+                vec![ChatMessage {
+                    role: "user".to_owned(),
+                    content: "hi".to_owned(),
+                }],
+                32,
+                0.0,
+            )
+            .await
+            .expect("open stream");
+
+        drop(rx);
+        timeout(Duration::from_secs(2), closed_rx)
+            .await
+            .expect("upstream socket must close promptly when receiver drops")
+            .expect("closed signal");
+        server.await.expect("server");
+
+        // 3. Verify output cap stops runaway streams cleanly with an error.
+        let (tx, mut cap_rx) = mpsc::channel(8);
+        let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"1234567890\"}}]}\n\n\
+                       data: {\"choices\":[{\"delta\":{\"content\":\"1234567890\"}}]}\n\n";
+        let reader = StreamLineReader::new(BufReader::new(payload.as_bytes()), false, None);
+        drive_sse_stream(
+            reader,
+            tx,
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+            15,
+        )
+        .await;
+        assert_eq!(
+            cap_rx.recv().await.expect("first").expect("ok"),
+            "1234567890"
+        );
+        let cap_err = cap_rx
+            .recv()
+            .await
+            .expect("cap error")
+            .expect_err("must enforce output cap");
+        assert!(cap_err.contains("maximum output size"));
+    }
+
+    #[tokio::test]
+    async fn sse_content_length_premature_eof_returns_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut req_buf = [0u8; 4096];
+            let _ = sock.read(&mut req_buf).await;
+            // Declare Content-Length: 200, send one partial SSE frame (< 200 bytes), then close TCP.
+            let partial = "data: {\"choices\":[{\"delta\":{\"content\":\"truncated\"}}]}\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{partial}"
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            drop(sock);
+        });
+
+        let endpoint = format!("http://{addr}");
+        let cfg = test_config(Some(&endpoint), Some(KeeperTier::Tier2), true);
+        let client = KeeperClient::from_config(&cfg);
+        let mut rx = client
+            .chat_completion_stream(
+                vec![ChatMessage {
+                    role: "user".to_owned(),
+                    content: "hi".to_owned(),
+                }],
+                32,
+                0.0,
+            )
+            .await
+            .expect("open stream");
+
+        let first = rx.recv().await.expect("first token").expect("ok delta");
+        assert_eq!(first, "truncated");
+        let err =
+            rx.recv().await.expect("EOF error").expect_err(
+                "premature TCP EOF before Content-Length must fail instead of silent done",
+            );
+        assert!(
+            err.contains("unexpected EOF before Content-Length"),
+            "unexpected error: {err}"
+        );
+        assert!(rx.recv().await.is_none());
+
+        server.await.expect("server");
     }
 }
