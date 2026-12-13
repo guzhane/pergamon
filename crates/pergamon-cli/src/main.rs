@@ -8,6 +8,10 @@ use clap::{Args, Parser, Subcommand};
 use pergamon_build::builder::{BuildOptions, BuildStats};
 use pergamon_build::folder::build_folder_pack;
 use pergamon_build::gutenberg::build_gutenberg_pack;
+use pergamon_build::manuals::build_manuals_pack;
+use pergamon_build::maps::build_maps_pack;
+use pergamon_build::stackexchange::build_stackexchange_pack;
+use pergamon_build::video::build_video_pack;
 use pergamon_build::wikipedia::build_wikipedia_pack;
 use pergamon_core::config::{Config, HardwareProfile};
 use pergamon_core::library::LibraryDb;
@@ -100,6 +104,14 @@ enum BuildSource {
     Gutenberg(BuildCommonArgs),
     /// Build a pack from a Wikimedia XML dump.
     Wikipedia(BuildCommonArgs),
+    /// Build a pack from Survivor Library / CD3WD manuals (PDFs, HTML, Markdown, diagrams).
+    Manuals(BuildCommonArgs),
+    /// Build a Q&A pack from a Stack Exchange XML dump (Posts.xml and optional Comments.xml).
+    Stackexchange(BuildCommonArgs),
+    /// Build a curated video pack with WebVTT transcripts and companion media files.
+    Video(BuildCommonArgs),
+    /// Build an offline gazetteer pack and validated PMTiles v3 companion map.
+    Maps(BuildCommonArgs),
 }
 
 #[derive(Args, Debug, Clone)]
@@ -361,12 +373,20 @@ fn build_pack(source: BuildSource) -> Result<(), Box<dyn std::error::Error>> {
         Folder,
         Gutenberg,
         Wikipedia,
+        Manuals,
+        Stackexchange,
+        Video,
+        Maps,
     }
 
     let (kind, args) = match source {
         BuildSource::Folder(args) => (SourceKind::Folder, args),
         BuildSource::Gutenberg(args) => (SourceKind::Gutenberg, args),
         BuildSource::Wikipedia(args) => (SourceKind::Wikipedia, args),
+        BuildSource::Manuals(args) => (SourceKind::Manuals, args),
+        BuildSource::Stackexchange(args) => (SourceKind::Stackexchange, args),
+        BuildSource::Video(args) => (SourceKind::Video, args),
+        BuildSource::Maps(args) => (SourceKind::Maps, args),
     };
 
     let meta = PackMetaInput {
@@ -394,6 +414,12 @@ fn build_pack(source: BuildSource) -> Result<(), Box<dyn std::error::Error>> {
         SourceKind::Folder => build_folder_pack(&args.input, &args.output, meta, options)?,
         SourceKind::Gutenberg => build_gutenberg_pack(&args.input, &args.output, meta, options)?,
         SourceKind::Wikipedia => build_wikipedia_pack(&args.input, &args.output, meta, options)?,
+        SourceKind::Manuals => build_manuals_pack(&args.input, &args.output, meta, options)?,
+        SourceKind::Stackexchange => {
+            build_stackexchange_pack(&args.input, &args.output, meta, options)?
+        }
+        SourceKind::Video => build_video_pack(&args.input, &args.output, meta, options)?,
+        SourceKind::Maps => build_maps_pack(&args.input, &args.output, meta, options)?,
     };
 
     let root: String = stats.meta.root_hash.chars().take(16).collect();
@@ -738,6 +764,135 @@ mod tests {
                 assert_eq!(args.max_documents, Some(100));
             }
             other => panic!("expected Build::Wikipedia, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_build_manuals() {
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "build",
+            "manuals",
+            "--input",
+            "/tmp/manuals",
+            "--output",
+            "/tmp/manuals.perg",
+            "--pack-id",
+            "survivor-manuals",
+            "--title",
+            "Survivor Manuals",
+            "--taxonomy",
+            "engineering",
+        ])
+        .expect("parse build manuals");
+
+        match cli.command {
+            Commands::Build {
+                source: BuildSource::Manuals(args),
+            } => {
+                assert_eq!(args.input, PathBuf::from("/tmp/manuals"));
+                assert_eq!(args.output, PathBuf::from("/tmp/manuals.perg"));
+                assert_eq!(args.pack_id, "survivor-manuals");
+                assert_eq!(args.title, "Survivor Manuals");
+                assert_eq!(args.taxonomy, vec!["engineering"]);
+            }
+            other => panic!("expected Build::Manuals, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_build_stackexchange() {
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "build",
+            "stackexchange",
+            "--input",
+            "/tmp/se-dump",
+            "--output",
+            "/tmp/diy.perg",
+            "--pack-id",
+            "diy-se",
+            "--title",
+            "DIY Stack Exchange",
+            "--max-documents",
+            "250",
+        ])
+        .expect("parse build stackexchange");
+
+        match cli.command {
+            Commands::Build {
+                source: BuildSource::Stackexchange(args),
+            } => {
+                assert_eq!(args.input, PathBuf::from("/tmp/se-dump"));
+                assert_eq!(args.output, PathBuf::from("/tmp/diy.perg"));
+                assert_eq!(args.pack_id, "diy-se");
+                assert_eq!(args.title, "DIY Stack Exchange");
+                assert_eq!(args.max_documents, Some(250));
+            }
+            other => panic!("expected Build::Stackexchange, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_build_video() {
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "build",
+            "video",
+            "--input",
+            "/tmp/videos",
+            "--output",
+            "/tmp/videos.perg",
+            "--pack-id",
+            "field-videos",
+            "--title",
+            "Field Instructional Videos",
+            "--media-tier",
+            "standard",
+        ])
+        .expect("parse build video");
+
+        match cli.command {
+            Commands::Build {
+                source: BuildSource::Video(args),
+            } => {
+                assert_eq!(args.input, PathBuf::from("/tmp/videos"));
+                assert_eq!(args.output, PathBuf::from("/tmp/videos.perg"));
+                assert_eq!(args.pack_id, "field-videos");
+                assert_eq!(args.title, "Field Instructional Videos");
+                assert_eq!(args.media_tier, MediaTier::Standard);
+            }
+            other => panic!("expected Build::Video, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_build_maps() {
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "build",
+            "maps",
+            "--input",
+            "/tmp/maps-src",
+            "--output",
+            "/tmp/region.perg",
+            "--pack-id",
+            "region-maps",
+            "--title",
+            "Regional Gazetteer & Maps",
+        ])
+        .expect("parse build maps");
+
+        match cli.command {
+            Commands::Build {
+                source: BuildSource::Maps(args),
+            } => {
+                assert_eq!(args.input, PathBuf::from("/tmp/maps-src"));
+                assert_eq!(args.output, PathBuf::from("/tmp/region.perg"));
+                assert_eq!(args.pack_id, "region-maps");
+                assert_eq!(args.title, "Regional Gazetteer & Maps");
+            }
+            other => panic!("expected Build::Maps, got {other:?}"),
         }
     }
 

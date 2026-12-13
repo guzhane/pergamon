@@ -142,7 +142,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 - **Acceptance Criteria**:
   - Searching a phrase spoken in a video returns the video document with a timestamped snippet.
 
-### `[ ]` PGM-208 — `pergamon build maps` (PMTiles + Offline Gazetteer Packager)
+### `[x]` PGM-208 — `pergamon build maps` (PMTiles + Offline Gazetteer Packager)
 - **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-201`
 - **Scope**: Validate/bundle regional or world OpenStreetMap `.perg-map` (PMTiles) archives and generate a paired `.perg` gazetteer pack (cities, towns, rivers, peaks, coordinates, elevation, links to Wikipedia slugs).
 - **Acceptance Criteria**:
