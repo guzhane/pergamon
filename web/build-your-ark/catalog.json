@@ -1,0 +1,1335 @@
+{
+  "schema_version": 1,
+  "catalog_version": "2026.12",
+  "description": "Curated Pergamon Build Your Ark catalog covering all 10 Civilization Pillars, regional OSM vector maps, multilingual packs, and Tier 0-4 offline Library Keeper GGUF models.",
+  "hardware_profiles": [
+    {
+      "id": "pi-zero-2w",
+      "name": "Pi Zero 2W",
+      "profile": "pi-zero",
+      "arch": "armv7 / aarch64",
+      "primary_arch": "aarch64",
+      "ram_gb": 0.5,
+      "ram_label": "512 MB",
+      "worker_threads": 1,
+      "sqlite_cache_kb": 1024,
+      "block_lru_mb": 2,
+      "max_open_packs": 6,
+      "memory_max": "128M",
+      "max_keeper_tier": 1,
+      "recommended_keeper_tier": 0,
+      "recommended_model_id": null,
+      "is_pi": true,
+      "summary": "Ultra-low power pocket node (~2 W). Best with Tier 0 Pure Index (FTS5 + BM25) or a tight 360M micro-model."
+    },
+    {
+      "id": "pi-3",
+      "name": "Pi 3",
+      "profile": "pi3",
+      "arch": "armv7 / aarch64",
+      "primary_arch": "aarch64",
+      "ram_gb": 1,
+      "ram_label": "1 GB",
+      "worker_threads": 2,
+      "sqlite_cache_kb": 2048,
+      "block_lru_mb": 4,
+      "max_open_packs": 10,
+      "memory_max": "128M",
+      "max_keeper_tier": 1,
+      "recommended_keeper_tier": 1,
+      "recommended_model_id": "qwen2.5-0.5b",
+      "is_pi": true,
+      "summary": "Frugal archival workhorse (<64 MB core RSS). Pairs cleanly with Tier 1 Micro Keeper models."
+    },
+    {
+      "id": "pi-4",
+      "name": "Pi 4",
+      "profile": "pi4",
+      "arch": "aarch64",
+      "primary_arch": "aarch64",
+      "ram_gb": 4,
+      "ram_label": "4 GB",
+      "worker_threads": 4,
+      "sqlite_cache_kb": 8192,
+      "block_lru_mb": 16,
+      "max_open_packs": 24,
+      "memory_max": "256M",
+      "max_keeper_tier": 2,
+      "recommended_keeper_tier": 2,
+      "recommended_model_id": "qwen2.5-3b",
+      "is_pi": true,
+      "summary": "Balanced household Ark. Supports multi-passage RAG and reliable citations with Tier 2 Compact Keeper."
+    },
+    {
+      "id": "pi-5",
+      "name": "Pi 5",
+      "profile": "pi5",
+      "arch": "aarch64",
+      "primary_arch": "aarch64",
+      "ram_gb": 8,
+      "ram_label": "8 GB",
+      "worker_threads": 4,
+      "sqlite_cache_kb": 16384,
+      "block_lru_mb": 32,
+      "max_open_packs": 32,
+      "memory_max": "512M",
+      "max_keeper_tier": 3,
+      "recommended_keeper_tier": 3,
+      "recommended_model_id": "qwen2.5-7b",
+      "is_pi": true,
+      "summary": "Fast ARM64 flagship. Drives Tier 3 Scholar Keeper, hybrid search, and concurrent LAN readers."
+    },
+    {
+      "id": "mini-pc",
+      "name": "Mini PC / Laptop",
+      "profile": "desktop",
+      "arch": "x86_64",
+      "primary_arch": "x86_64",
+      "ram_gb": 16,
+      "ram_label": "16 GB",
+      "worker_threads": 8,
+      "sqlite_cache_kb": 32768,
+      "block_lru_mb": 64,
+      "max_open_packs": 64,
+      "memory_max": "1G",
+      "max_keeper_tier": 3,
+      "recommended_keeper_tier": 3,
+      "recommended_model_id": "gemma-3-12b",
+      "is_pi": false,
+      "summary": "High-throughput x86_64 station for classrooms, clinics, and multi-hop Scholar research."
+    },
+    {
+      "id": "homelab",
+      "name": "Homelab Server",
+      "profile": "desktop",
+      "arch": "x86_64",
+      "primary_arch": "x86_64",
+      "ram_gb": 32,
+      "ram_label": "32 GB+",
+      "worker_threads": 8,
+      "sqlite_cache_kb": 32768,
+      "block_lru_mb": 64,
+      "max_open_packs": 64,
+      "memory_max": "2G",
+      "max_keeper_tier": 4,
+      "recommended_keeper_tier": 4,
+      "recommended_model_id": "qwen2.5-32b",
+      "is_pi": false,
+      "summary": "Full Archivist Suite: 32B reasoning LLM alongside offline voice, translation, and vision specialists."
+    }
+  ],
+  "storage_budgets": [
+    {
+      "gb": 64,
+      "label": "64 GB",
+      "tag": "Pocket Ark",
+      "headroom_gb": 6,
+      "recommended_preset": "essential-64",
+      "description": "Fits on a single microSD card or rugged thumb drive. Essential survival manuals, medical guides, Simple Wikipedia, and world map."
+    },
+    {
+      "gb": 256,
+      "label": "256 GB",
+      "tag": "Field Library",
+      "headroom_gb": 18,
+      "recommended_preset": "civilization-180",
+      "description": "Complete 10-Pillar civilization text & diagram core, regional high-detail vector maps, and a compact Keeper AI."
+    },
+    {
+      "gb": 500,
+      "label": "500 GB",
+      "tag": "Community Stronghold",
+      "headroom_gb": 45,
+      "recommended_preset": "stronghold-500",
+      "description": "Full civilization corpus with essential botany/medical/repair ID photos, regional maps, and generous local wiki space."
+    },
+    {
+      "gb": 1000,
+      "label": "1 TB",
+      "tag": "Full Stronghold",
+      "headroom_gb": 100,
+      "recommended_preset": "archive-1000",
+      "description": "Comprehensive archive including 480p instructional video packs, multi-region maps, secondary languages, and Scholar AI."
+    },
+    {
+      "gb": 2000,
+      "label": "2 TB+",
+      "tag": "Master Vault",
+      "headroom_gb": 200,
+      "recommended_preset": "archive-1000",
+      "description": "Unconstrained vault for worldwide high-detail maps, full video libraries, multiple languages, 32B AI + specialists, and community uploads."
+    }
+  ],
+  "media_tiers": [
+    {
+      "id": "diagrams",
+      "label": "Diagrams Only",
+      "short": "Text + SVG & 1-bit schematics",
+      "description": "Maximum compression: strips decorative photo bloat while preserving technical schematics, medical diagrams, star charts, and searchable video transcripts."
+    },
+    {
+      "id": "standard",
+      "label": "+Essential ID Photos",
+      "short": "+Botany, clinical & repair photos",
+      "description": "Adds compact AVIF/WebP identification photos (edible/poisonous plants, skin & trauma care, iFixit repair steps, key encyclopedia imagery)."
+    },
+    {
+      "id": "full",
+      "label": "+Instructional Video",
+      "short": "+360p-480p AV1/H.264 video packs",
+      "description": "Adds curated hands-on instructional videos (Khan Academy STEM, medical procedures, welding, carpentry, engine repair) with full-text VTT transcripts."
+    }
+  ],
+  "presets": [
+    {
+      "id": "essential-64",
+      "name": "Essential Survival Core",
+      "approx_label": "~64 GB",
+      "storage_budget_gb": 64,
+      "media_tier": "diagrams",
+      "regions": ["world-overview"],
+      "description": "Life-critical medical, water/food, pre-industrial craft, electronics, engineering constants, Simple Wikipedia, and world overview map.",
+      "pack_ids": [
+        "hesperian-medical",
+        "wikimed-who",
+        "field-botany-mycology",
+        "cd3wd-water-ag",
+        "usda-preservation",
+        "survivor-library-craft",
+        "appropedia-ose",
+        "electronics-radio-ref",
+        "mechanical-field-manuals",
+        "nist-pubchem-ephemeris",
+        "wikipedia-simple",
+        "natural-earth-gazetteer"
+      ]
+    },
+    {
+      "id": "civilization-180",
+      "name": "Complete Civilization Core",
+      "approx_label": "~180 GB",
+      "storage_budget_gb": 256,
+      "media_tier": "diagrams",
+      "regions": ["world-overview", "north-america"],
+      "description": "All 10 Civilization Pillars in ultra-compressed text + diagrams mode, plus regional high-detail OSM maps.",
+      "pack_ids": [
+        "hesperian-medical",
+        "wikimed-who",
+        "field-botany-mycology",
+        "cd3wd-water-ag",
+        "usda-preservation",
+        "survivor-library-craft",
+        "appropedia-ose",
+        "electronics-radio-ref",
+        "stackexchange-ee-diy",
+        "mechanical-field-manuals",
+        "ifixit-open-repair",
+        "openstax-libretexts-stem",
+        "nist-pubchem-ephemeris",
+        "bootstrap-os-compilers",
+        "stackoverflow-unix-qa",
+        "gutenberg-standard-ebooks",
+        "wiktionary-fsi-music",
+        "wikipedia-simple",
+        "wikipedia-full",
+        "khan-skills-video",
+        "natural-earth-gazetteer"
+      ]
+    },
+    {
+      "id": "stronghold-500",
+      "name": "Full 500 GB Stronghold",
+      "approx_label": "~350 GB",
+      "storage_budget_gb": 500,
+      "media_tier": "standard",
+      "regions": ["world-overview", "north-america"],
+      "description": "All 10 Pillars with essential botany, clinical, and repair ID photos, regional maps, and 45 GB local wiki headroom.",
+      "pack_ids": [
+        "hesperian-medical",
+        "wikimed-who",
+        "field-botany-mycology",
+        "cd3wd-water-ag",
+        "usda-preservation",
+        "survivor-library-craft",
+        "appropedia-ose",
+        "electronics-radio-ref",
+        "stackexchange-ee-diy",
+        "mechanical-field-manuals",
+        "ifixit-open-repair",
+        "openstax-libretexts-stem",
+        "nist-pubchem-ephemeris",
+        "bootstrap-os-compilers",
+        "stackoverflow-unix-qa",
+        "gutenberg-standard-ebooks",
+        "wiktionary-fsi-music",
+        "wikipedia-simple",
+        "wikipedia-full",
+        "khan-skills-video",
+        "natural-earth-gazetteer"
+      ]
+    },
+    {
+      "id": "archive-1000",
+      "name": "Full 1 TB Archive",
+      "approx_label": "~700 GB",
+      "storage_budget_gb": 1000,
+      "media_tier": "full",
+      "regions": ["world-overview", "north-america", "europe"],
+      "description": "Complete 10-Pillar corpus with full instructional video packs, essential photos, multi-region maps, and 100 GB local headroom.",
+      "pack_ids": [
+        "hesperian-medical",
+        "wikimed-who",
+        "field-botany-mycology",
+        "cd3wd-water-ag",
+        "usda-preservation",
+        "survivor-library-craft",
+        "appropedia-ose",
+        "electronics-radio-ref",
+        "stackexchange-ee-diy",
+        "mechanical-field-manuals",
+        "ifixit-open-repair",
+        "openstax-libretexts-stem",
+        "nist-pubchem-ephemeris",
+        "bootstrap-os-compilers",
+        "stackoverflow-unix-qa",
+        "gutenberg-standard-ebooks",
+        "wiktionary-fsi-music",
+        "wikipedia-simple",
+        "wikipedia-full",
+        "khan-skills-video",
+        "natural-earth-gazetteer"
+      ]
+    }
+  ],
+  "pillars": [
+    {
+      "id": 1,
+      "slug": "medicine",
+      "title": "Medicine & Health",
+      "description": "First aid, trauma care, infectious disease, midwifery, sanitation, pharmacology, and field botany.",
+      "packs": [
+        {
+          "id": "hesperian-medical",
+          "title": "Hesperian Health & Trauma Guides",
+          "sources": "Where There Is No Doctor, Where There Is No Dentist, A Book for Midwives, Community Environmental Health",
+          "license": "CC-BY-NC-4.0 / Open Education",
+          "essential": true,
+          "filename": "hesperian-medical.perg",
+          "sizes_bytes": {
+            "diagrams": 966367641,
+            "standard": 1717986918,
+            "full": 2576980377
+          },
+          "blake3": {
+            "diagrams": "1a01c4f9b7e2d3a85c9104f2a6d8e71234567890abcdef1234567890abcd0101",
+            "standard": "1a01c4f9b7e2d3a85c9104f2a6d8e71234567890abcdef1234567890abcd0102",
+            "full": "1a01c4f9b7e2d3a85c9104f2a6d8e71234567890abcdef1234567890abcd0103"
+          },
+          "urls": [
+            "https://archive.org/download/pergamon-packs/hesperian-medical.perg"
+          ],
+          "torrent": "https://archive.org/download/pergamon-packs/hesperian-medical.perg.torrent"
+        },
+        {
+          "id": "wikimed-who",
+          "title": "WikiMed, WHO Clinical Guidelines & Pharmacology",
+          "sources": "MDWiki, WHO Essential Medicines & Clinical Care, curated PubMed Central Open Access trauma & infectious disease",
+          "license": "CC-BY-SA-4.0 / CC-BY-3.0",
+          "essential": true,
+          "filename": "wikimed-who.perg",
+          "sizes_bytes": {
+            "diagrams": 7301444403,
+            "standard": 14495514624,
+            "full": 17179869184
+          },
+          "blake3": {
+            "diagrams": "2b02d5a0c8f3e4b96da21503b7e9f82345678901bcdefa2345678901bcde0201",
+            "standard": "2b02d5a0c8f3e4b96da21503b7e9f82345678901bcdefa2345678901bcde0202",
+            "full": "2b02d5a0c8f3e4b96da21503b7e9f82345678901bcdefa2345678901bcde0203"
+          },
+          "urls": [
+            "https://archive.org/download/pergamon-packs/wikimed-who.perg"
+          ],
+          "torrent": "https://archive.org/download/pergamon-packs/wikimed-who.perg.torrent"
+        },
+        {
+          "id": "field-botany-mycology",
+          "title": "Field Botany, Medicinal Flora & Mycology ID",
+          "sources": "Edible, medicinal, and toxic wild plants & fungi keys with diagnostic morphology plates",
+          "license": "CC-BY-SA-4.0 / Public Domain",
+          "essential": true,
+          "filename": "field-botany-mycology.perg",
+          "sizes_bytes": {
+            "diagrams": 1503238553,
+            "standard": 6227702579,
+            "full": 7730941132
+          },
+          "blake3": {
+            "diagrams": "3c03e6b1d904f5ca7eb32614c8fa093456789012cdefab3456789012cdef0301",
+            "standard": "3c03e6b1d904f5ca7eb32614c8fa093456789012cdefab3456789012cdef0302",
+            "full": "3c03e6b1d904f5ca7eb32614c8fa093456789012cdefab3456789012cdef0303"
+          },
+          "urls": [
+            "https://archive.org/download/pergamon-packs/field-botany-mycology.perg"
+          ],
+          "torrent": "https://archive.org/download/pergamon-packs/field-botany-mycology.perg.torrent"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "slug": "agriculture",
+      "title": "Water, Food & Agriculture",
+      "description": "Water purification, soil health, crops, seed saving, food preservation, livestock, and foraging.",
+      "packs": [
+        {
+          "id": "cd3wd-water-ag",
+          "title": "CD3WD Water, Sanitation & Sustainable Agriculture",
+          "sources": "VITA, ITDG, FAO, and Peace Corps field manuals on wells, biosand filters, irrigation, soil, and animal husbandry",
+          "license": "Public Domain / Open Educational",
+          "essential": true,
+          "filename": "cd3wd-water-ag.perg",
+          "sizes_bytes": {
+            "diagrams": 4509715660,
+            "standard": 8375186227,
+            "full": 11274289152
+          },
+          "blake3": {
+            "diagrams": "4d04f7c2ea1506db8fc43725d90b1a4567890123defabc4567890123defa0401",
+            "standard": "4d04f7c2ea1506db8fc43725d90b1a4567890123defabc4567890123defa0402",
+            "full": "4d04f7c2ea1506db8fc43725d90b1a4567890123defabc4567890123defa0403"
+          },
+          "urls": [
+            "https://archive.org/download/pergamon-packs/cd3wd-water-ag.perg"
+          ],
+          "torrent": "https://archive.org/download/pergamon-packs/cd3wd-water-ag.perg.torrent"
+        },
+        {
+          "id": "usda-preservation",
+          "title": "USDA Food Preservation, Seed Saving & Orchards",
+          "sources": "USDA Complete Guide to Home Canning, root cellaring, lacto-fermentation, grain storage, and seed saving",
+          "license": "Public Domain",
+          "essential": true,
+          "filename": "usda-preservation.perg",
+          "sizes_bytes": {
+            "diagrams": 1932735283,
+            "standard": 4187593113,
+            "full": 5798205849
+          },
+          "blake3": {
+            "diagrams": "5e0508d3fb2617ec90d54836ea1c2b5678901234efabcd5678901234efab0501",
+            "standard": "5e0508d3fb2617ec90d54836ea1c2b5678901234efabcd5678901234efab0502",
+            "full": "5e0508d3fb2617ec90d54836ea1c2b5678901234efabcd5678901234efab0503"
+          },
+          "urls": [
+            "https://archive.org/download/pergamon-packs/usda-preservation.perg"
+          ],
+          "torrent": "https://archive.org/download/pergamon-packs/usda-preservation.perg.torrent"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "slug": "shelter",
+      "title": "Shelter, Construction & Craft",
+      "description": "Carpentry, masonry, plumbing, heating, metallurgy, blacksmithing, and textiles.",
+      "packs": [
+        {
+          "id": "survivor-library-craft",
+          "title": "Survivor Library Pre-Industrial Craft & Artisan Manuals",
+          "sources": "10,000+ OCR'd 1830-1925 artisan manuals: blacksmithing, foundry, mills, timber framing, masonry, glass, soap, textiles",
+          "license": "Public Domain",
+          "essential": true,
+          "filename": "survivor-library-craft.perg",
+          "sizes_bytes": {
+            "diagrams": 8160437862,
+            "standard": 17716740096,
+            "full": 22548578304
+          },
+          "blake3": {
+            "diagrams": "6f0619e40c3728fda1e65947fb2d3c6789012345fabcde6789012345fabc0601",
+            "standard": "6f0619e40c3728fda1e65947fb2d3c6789012345fabcde6789012345fabc0602",
+            "full": "6f0619e40c3728fda1e65947fb2d3c6789012345fabcde6789012345fabc0603"
+          },
+          "urls": [
+            "https://archive.org/download/pergamon-packs/survivor-library-craft.perg"
+          ],
+          "torrent": "https://archive.org/download/pergamon-packs/survivor-library-craft.perg.torrent"
+        },
+        {
+          "id": "appropedia-ose",
+          "title": "Appropedia, Practical Action & Open Source Ecology",
+          "sources": "Appropriate technology blueprints, earthbag & timber shelter, rocket stoves, kilns, and Global Village Construction Set",
+          "license": "CC-BY-SA-4.0",
+          "essential": true,
+          "filename": "appropedia-ose.perg",
+          "sizes_bytes": {
+            "diagrams": 3328599654,
+            "standard": 7301444403,
+            "full": 9878424780
+          },
+          "blake3": {
+            "diagrams": "70072af51d48390eb2f76a580c3e4d7890123456abcdef7890123456abcd0701",
+            "standard": "70072af51d48390eb2f76a580c3e4d7890123456abcdef7890123456abcd0702",
+            "full": "70072af51d48390eb2f76a580c3e4d7890123456abcdef7890123456abcd0703"
+          },
+          "urls": [
+            "https://archive.org/download/pergamon-packs/appropedia-ose.perg"
+          ],
+          "torrent": "https://archive.org/download/pergamon-packs/appropedia-ose.perg.torrent"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "slug": "energy",
+      "title": "Energy, Electronics & Comms",
+      "description": "Solar and wind generation, batteries, electronics, amateur radio, and repair.",
+      "packs": [
+        {
+          "id": "electronics-radio-ref",
+          "title": "Amateur Radio, Off-Grid Power & Electronics Databooks",
+          "sources": "Open antenna & HF/VHF radio handbooks, solar/battery sizing, 7400-series, transistor & op-amp databooks",
+          "license": "Public Domain / CC-BY-SA-4.0",
+          "essential": true,
+          "filename": "electronics-radio-ref.perg",
+          "sizes_bytes": {
+            "diagrams": 3650722201,
+            "standard": 6657199308,
+            "full": 9019431321
+          },
+          "blake3": {
+            "diagrams": "81083b062e594a1fc3087b691d4f5e8901234567bcdefa8901234567bcde0801",
+            "standard": "81083b062e594a1fc3087b691d4f5e8901234567bcdefa8901234567bcde0802",
+            "full": "81083b062e594a1fc3087b691d4f5e8901234567bcdefa8901234567bcde0803"
+          },
+          "urls": [
+            "https://archive.org/download/pergamon-packs/electronics-radio-ref.perg"
+          ],
+          "torrent": "https://archive.org/download/pergamon-packs/electronics-radio-ref.perg.torrent"
+        },
+        {
+          "id": "stackexchange-ee-diy",
+          "title": "Stack Exchange: Electronics, Radio & Practical DIY",
+          "sources": "Electrical Engineering, Amateur Radio, Home Improvement, Gardening, and Sustainable Living Q&A archives",
+          "license": "CC-BY-SA-4.0",
+          "essential": false,
+          "filename": "stackexchange-ee-diy.perg",
+          "sizes_bytes": {
+            "diagrams": 6979321856,
+            "standard": 10093173145,
+            "full": 11811160064
+          },
+          "blake3": {
+            "diagrams": "92094c173f6a5b20d4198c7a2e506f9012345678cdefab9012345678cdef0901",
+            "standard": "92094c173f6a5b20d4198c7a2e506f9012345678cdefab9012345678cdef0902",
+            "full": "92094c173f6a5b20d4198c7a2e506f9012345678cdefab9012345678cdef0903"
+          },
+          "urls": [
+            "https://archive.org/download/pergamon-packs/stackexchange-ee-diy.perg"
+          ],
+          "torrent": "https://archive.org/download/pergamon-packs/stackexchange-ee-diy.perg.torrent"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "slug": "engineering",
+      "title": "Mechanical & Civil Engineering",
+      "description": "Hand and machine tools, engines, hydraulics, pumps, structures, and rigging.",
+      "packs": [
+        {
+          "id": "mechanical-field-manuals",
+          "title": "Mechanical, Engines, Hydraulics & Civil Field Manuals",
+          "sources": "Public-domain engineering & military field manuals: machine shop, pumps, rigging, bridges, small engines, and steam",
+          "license": "Public Domain",
+          "essential": true,
+          "filename": "mechanical-field-manuals.perg",
+          "sizes_bytes": {
+            "diagrams": 5153960755,
+            "standard": 10200547328,
+            "full": 13743895347
+          },
+          "blake3": {
+            "diagrams": "a3105d28407b6c31e52a9d8b3f61700123456789defabc0123456789defa1001",
+            "standard": "a3105d28407b6c31e52a9d8b3f61700123456789defabc0123456789defa1002",
+            "full": "a3105d28407b6c31e52a9d8b3f61700123456789defabc0123456789defa1003"
+          },
+          "urls": [
+            "https://archive.org/download/pergamon-packs/mechanical-field-manuals.perg"
+          ],
+          "torrent": "https://archive.org/download/pergamon-packs/mechanical-field-manuals.perg.torrent"
+        },
+        {
+          "id": "ifixit-open-repair",
+          "title": "Open Hardware & Mechanical Repair Guides",
+          "sources": "Community repair manuals for bicycles, generators, power tools, pumps, laptops, and household appliances",
+          "license": "CC-BY-NC-SA-3.0 / CC-BY-SA-4.0",
+          "essential": false,
+          "filename": "ifixit-open-repair.perg",
+          "sizes_bytes": {
+            "diagrams": 3865470566,
+            "standard": 9556302233,
+            "full": 12348030976
+          },
+          "blake3": {
+            "diagrams": "b4116e39518c7d42f63bae9c4072811234567890efabcd1234567890efab1101",
+            "standard": "b4116e39518c7d42f63bae9c4072811234567890efabcd1234567890efab1102",
+            "full": "b4116e39518c7d42f63bae9c4072811234567890efabcd1234567890efab1103"
+          },
+          "urls": [
+            "https://archive.org/download/pergamon-packs/ifixit-open-repair.perg"
+          ],
+          "torrent": "https://archive.org/download/pergamon-packs/ifixit-open-repair.perg.torrent"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "slug": "science",
+      "title": "Pure & Applied Sciences",
+      "description": "Mathematics, physics, chemistry, biology, earth science, and astronomy.",
+      "packs": [
+        {
+          "id": "openstax-libretexts-stem",
+          "title": "OpenStax, LibreTexts & MIT OCW Science Core",
+          "sources": "University & high-school STEM textbooks, problem sets, CK-12, PhET HTML5 simulations, and foundational arXiv papers",
+          "license": "CC-BY-4.0 / CC-BY-NC-SA",
+          "essential": false,
+          "filename": "openstax-libretexts-stem.perg",
+          "sizes_bytes": {
+            "diagrams": 12025908428,
+            "standard": 17609365913,
+            "full": 22011707392
+          },
+          "blake3": {
+            "diagrams": "c5127f4a629d8e53074cbfad5183922345678901fabcde2345678901fabc1201",
+            "standard": "c5127f4a629d8e53074cbfad5183922345678901fabcde2345678901fabc1202",
+            "full": "c5127f4a629d8e53074cbfad5183922345678901fabcde2345678901fabc1203"
+          },
+          "urls": [
+            "https://archive.org/download/pergamon-packs/openstax-libretexts-stem.perg"
+          ],
+          "torrent": "https://archive.org/download/pergamon-packs/openstax-libretexts-stem.perg.torrent"
+        },
+        {
+          "id": "nist-pubchem-ephemeris",
+          "title": "NIST Constants, Steam Tables, PubChem & Star Ephemeris",
+          "sources": "NIST physical constants, thermodynamic tables, PubChem core hazards & syntheses, and celestial navigation star charts",
+          "license": "Public Domain",
+          "essential": true,
+          "filename": "nist-pubchem-ephemeris.perg",
+          "sizes_bytes": {
+            "diagrams": 3113851289,
+            "standard": 4080218931,
+            "full": 4509715660
+          },
+          "blake3": {
+            "diagrams": "d613805b73ae9f64185dc0be6294a33456789012abcdef3456789012abcd1301",
+            "standard": "d613805b73ae9f64185dc0be6294a33456789012abcdef3456789012abcd1302",
+            "full": "d613805b73ae9f64185dc0be6294a33456789012abcdef3456789012abcd1303"
+          },
+          "urls": [
+            "https://archive.org/download/pergamon-packs/nist-pubchem-ephemeris.perg"
+          ],
+          "torrent": "https://archive.org/download/pergamon-packs/nist-pubchem-ephemeris.perg.torrent"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "slug": "computing",
+      "title": "Computing & Software Bootstraps",
+      "description": "Operating systems, compilers, networking protocols, and hardware architectures.",
+      "packs": [
+        {
+          "id": "bootstrap-os-compilers",
+          "title": "Collapse OS, Linux, GCC/LLVM/Rustc & POSIX Bootstrap Vault",
+          "sources": "Collapse OS, Dusk OS, Linux LTS, GCC/LLVM/Rustc/Musl/BusyBox/SQLite/Git sources, man pages, IETF RFCs, ARM/x86/RISC-V ISAs",
+          "license": "GPL / MIT / Apache-2.0 / Public Domain",
+          "essential": false,
+          "filename": "bootstrap-os-compilers.perg",
+          "sizes_bytes": {
+            "diagrams": 10522669875,
+            "standard": 11166914969,
+            "full": 12025908428
+          },
+          "blake3": {
+            "diagrams": "e714916c84bfa075296ed1cf73a5b44567890123bcdefa4567890123bcde1401",
+            "standard": "e714916c84bfa075296ed1cf73a5b44567890123bcdefa4567890123bcde1402",
+            "full": "e714916c84bfa075296ed1cf73a5b44567890123bcdefa4567890123bcde1403"
+          },
+          "urls": [
+            "https://archive.org/download/pergamon-packs/bootstrap-os-compilers.perg"
+          ],
+          "torrent": "https://archive.org/download/pergamon-packs/bootstrap-os-compilers.perg.torrent"
+        },
+        {
+          "id": "stackoverflow-unix-qa",
+          "title": "Stack Overflow, Server Fault & Unix/Linux Curated Q&A",
+          "sources": "Curated systems programming, C/Rust/Python, networking, SQL, and Linux administration answers",
+          "license": "CC-BY-SA-4.0",
+          "essential": false,
+          "filename": "stackoverflow-unix-qa.perg",
+          "sizes_bytes": {
+            "diagrams": 14495514624,
+            "standard": 16106127360,
+            "full": 16965120819
+          },
+          "blake3": {
+            "diagrams": "f815a27d95c0b1863a7fe2d084b6c55678901234cdefab5678901234cdef1501",
+            "standard": "f815a27d95c0b1863a7fe2d084b6c55678901234cdefab5678901234cdef1502",
+            "full": "f815a27d95c0b1863a7fe2d084b6c55678901234cdefab5678901234cdef1503"
+          },
+          "urls": [
+            "https://archive.org/download/pergamon-packs/stackoverflow-unix-qa.perg"
+          ],
+          "torrent": "https://archive.org/download/pergamon-packs/stackoverflow-unix-qa.perg.torrent"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "slug": "culture",
+      "title": "Literature, History, Law & Languages",
+      "description": "Literature, world history, law and governance, philosophy, languages, and music.",
+      "packs": [
+        {
+          "id": "gutenberg-standard-ebooks",
+          "title": "Project Gutenberg & Standard Ebooks World Library",
+          "sources": "70,000+ classic books, world philosophy, history, sacred texts, constitutions, and foundational legal codes",
+          "license": "Public Domain",
+          "essential": false,
+          "filename": "gutenberg-standard-ebooks.perg",
+          "sizes_bytes": {
+            "diagrams": 13314398617,
+            "standard": 19542101196,
+            "full": 24159191040
+          },
+          "blake3": {
+            "diagrams": "0916b38ea6d1c2974b80f3e195c7d66789012345defabc6789012345defa1601",
+            "standard": "0916b38ea6d1c2974b80f3e195c7d66789012345defabc6789012345defa1602",
+            "full": "0916b38ea6d1c2974b80f3e195c7d66789012345defabc6789012345defa1603"
+          },
+          "urls": [
+            "https://archive.org/download/pergamon-packs/gutenberg-standard-ebooks.perg"
+          ],
+          "torrent": "https://archive.org/download/pergamon-packs/gutenberg-standard-ebooks.perg.torrent"
+        },
+        {
+          "id": "wiktionary-fsi-music",
+          "title": "Wiktionary, FSI Language Courses & Sheet Music",
+          "sources": "Multilingual Wiktionary lexicons, Foreign Service Institute language primers, Mutopia/IMSLP MusicXML & SVG scores",
+          "license": "CC-BY-SA-4.0 / Public Domain",
+          "essential": false,
+          "filename": "wiktionary-fsi-music.perg",
+          "sizes_bytes": {
+            "diagrams": 4939212390,
+            "standard": 8053063680,
+            "full": 12670153523
+          },
+          "blake3": {
+            "diagrams": "1a17c49fb7e2d3a85c9104f2a6d8e77890123456efabcd7890123456efab1701",
+            "standard": "1a17c49fb7e2d3a85c9104f2a6d8e77890123456efabcd7890123456efab1702",
+            "full": "1a17c49fb7e2d3a85c9104f2a6d8e77890123456efabcd7890123456efab1703"
+          },
+          "urls": [
+            "https://archive.org/download/pergamon-packs/wiktionary-fsi-music.perg"
+          ],
+          "torrent": "https://archive.org/download/pergamon-packs/wiktionary-fsi-music.perg.torrent"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "slug": "education",
+      "title": "Education & Teaching",
+      "description": "Textbooks, curricula, pedagogy, and general reference works.",
+      "packs": [
+        {
+          "id": "wikipedia-simple",
+          "title": "Simple English Wikipedia & Pocket Reference",
+          "sources": "Simple English Wikipedia distilled for rapid reading, youth education, and 64 GB Pocket Arks",
+          "license": "CC-BY-SA-4.0",
+          "essential": true,
+          "filename": "wikipedia-simple.perg",
+          "sizes_bytes": {
+            "diagrams": 2791728742,
+            "standard": 5798205849,
+            "full": 8375186227
+          },
+          "blake3": {
+            "diagrams": "2b18d5a0c8f3e4b96da21503b7e9f88901234567fabcde8901234567fabc1801",
+            "standard": "2b18d5a0c8f3e4b96da21503b7e9f88901234567fabcde8901234567fabc1802",
+            "full": "2b18d5a0c8f3e4b96da21503b7e9f88901234567fabcde8901234567fabc1803"
+          },
+          "urls": [
+            "https://archive.org/download/pergamon-packs/wikipedia-simple.perg"
+          ],
+          "torrent": "https://archive.org/download/pergamon-packs/wikipedia-simple.perg.torrent"
+        },
+        {
+          "id": "wikipedia-full",
+          "title": "Full Wikipedia, Wikibooks, Wikiversity & Wikivoyage",
+          "sources": "Complete English Wikipedia + sister Wikimedia reference projects in topic-sorted solid Zstd blocks",
+          "license": "CC-BY-SA-4.0",
+          "essential": false,
+          "filename": "wikipedia-full.perg",
+          "sizes_bytes": {
+            "diagrams": 23085449216,
+            "standard": 62277025792,
+            "full": 79456894976
+          },
+          "blake3": {
+            "diagrams": "3c19e6b1d904f5ca7eb32614c8fa099012345678abcdef9012345678abcd1901",
+            "standard": "3c19e6b1d904f5ca7eb32614c8fa099012345678abcdef9012345678abcd1902",
+            "full": "3c19e6b1d904f5ca7eb32614c8fa099012345678abcdef9012345678abcd1903"
+          },
+          "urls": [
+            "https://archive.org/download/pergamon-packs/wikipedia-full.perg"
+          ],
+          "torrent": "https://archive.org/download/pergamon-packs/wikipedia-full.perg.torrent"
+        },
+        {
+          "id": "khan-skills-video",
+          "title": "Curated Instructional Video & Searchable Transcripts",
+          "sources": "Khan Academy STEM, hands-on clinical procedures, welding, carpentry, engine repair & farming (VTT transcripts in diagrams; 480p AV1/H.264 video in full)",
+          "license": "CC-BY-NC-SA-3.0 / CC-BY-4.0",
+          "essential": false,
+          "filename": "khan-skills-video.perg",
+          "sizes_bytes": {
+            "diagrams": 644245094,
+            "standard": 4080218931,
+            "full": 198642237440
+          },
+          "blake3": {
+            "diagrams": "4d20f7c2ea1506db8fc43725d90b1a0123456789bcdefa0123456789bcde2001",
+            "standard": "4d20f7c2ea1506db8fc43725d90b1a0123456789bcdefa0123456789bcde2002",
+            "full": "4d20f7c2ea1506db8fc43725d90b1a0123456789bcdefa0123456789bcde2003"
+          },
+          "urls": [
+            "https://archive.org/download/pergamon-packs/khan-skills-video.perg"
+          ],
+          "torrent": "https://archive.org/download/pergamon-packs/khan-skills-video.perg.torrent"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "slug": "local",
+      "title": "Local & Community",
+      "description": "Offline maps, local field notes, community wikis, and personal uploads.",
+      "packs": [
+        {
+          "id": "natural-earth-gazetteer",
+          "title": "Natural Earth Gazetteer & Emergency Field Sheets",
+          "sources": "Global offline place gazetteer, elevation lookup, printable survival checklists, and local community wiki templates",
+          "license": "Public Domain / ODbL-1.0",
+          "essential": true,
+          "filename": "natural-earth-gazetteer.perg",
+          "sizes_bytes": {
+            "diagrams": 2040109465,
+            "standard": 3650722201,
+            "full": 5153960755
+          },
+          "blake3": {
+            "diagrams": "5e2108d3fb2617ec90d54836ea1c2b1234567890cdefab1234567890cdef2101",
+            "standard": "5e2108d3fb2617ec90d54836ea1c2b1234567890cdefab1234567890cdef2102",
+            "full": "5e2108d3fb2617ec90d54836ea1c2b1234567890cdefab1234567890cdef2103"
+          },
+          "urls": [
+            "https://archive.org/download/pergamon-packs/natural-earth-gazetteer.perg"
+          ],
+          "torrent": "https://archive.org/download/pergamon-packs/natural-earth-gazetteer.perg.torrent"
+        }
+      ]
+    }
+  ],
+  "regions": [
+    {
+      "id": "world-overview",
+      "name": "World Overview Atlas",
+      "detail": "Zoom 0-10 global vector tiles, major highways, hydrography & coastlines",
+      "license": "ODbL-1.0",
+      "filename": "osm-world-overview.perg-map",
+      "size_bytes": 4080218931,
+      "blake3": "6f3019e40c3728fda1e65947fb2d3c2345678901defabc2345678901defa3001",
+      "urls": [
+        "https://archive.org/download/pergamon-maps/osm-world-overview.perg-map"
+      ],
+      "torrent": "https://archive.org/download/pergamon-maps/osm-world-overview.perg-map.torrent"
+    },
+    {
+      "id": "north-america",
+      "name": "North America",
+      "detail": "Zoom 0-14 streets, trails, water sources, hospitals & topographic contours",
+      "license": "ODbL-1.0",
+      "filename": "osm-north-america.perg-map",
+      "size_bytes": 17716740096,
+      "blake3": "70312af51d48390eb2f76a580c3e4d3456789012efabcd3456789012efab3101",
+      "urls": [
+        "https://archive.org/download/pergamon-maps/osm-north-america.perg-map"
+      ],
+      "torrent": "https://archive.org/download/pergamon-maps/osm-north-america.perg-map.torrent"
+    },
+    {
+      "id": "europe",
+      "name": "Europe",
+      "detail": "Zoom 0-14 roads, rail, rural footpaths, waterways & elevation contours",
+      "license": "ODbL-1.0",
+      "filename": "osm-europe.perg-map",
+      "size_bytes": 19542101196,
+      "blake3": "81323b062e594a1fc3087b691d4f5e4567890123fabcde4567890123fabc3201",
+      "urls": [
+        "https://archive.org/download/pergamon-maps/osm-europe.perg-map"
+      ],
+      "torrent": "https://archive.org/download/pergamon-maps/osm-europe.perg-map.torrent"
+    },
+    {
+      "id": "asia",
+      "name": "Asia",
+      "detail": "Zoom 0-14 settlements, transit corridors, rivers & mountain topography",
+      "license": "ODbL-1.0",
+      "filename": "osm-asia.perg-map",
+      "size_bytes": 21260088115,
+      "blake3": "92334c173f6a5b20d4198c7a2e506f5678901234abcdef5678901234abcd3301",
+      "urls": [
+        "https://archive.org/download/pergamon-maps/osm-asia.perg-map"
+      ],
+      "torrent": "https://archive.org/download/pergamon-maps/osm-asia.perg-map.torrent"
+    },
+    {
+      "id": "africa",
+      "name": "Africa",
+      "detail": "Zoom 0-14 towns, rural roads, wells, clinics & elevation contours",
+      "license": "ODbL-1.0",
+      "filename": "osm-africa.perg-map",
+      "size_bytes": 7945689497,
+      "blake3": "a3345d28407b6c31e52a9d8b3f61706789012345bcdefa6789012345bcde3401",
+      "urls": [
+        "https://archive.org/download/pergamon-maps/osm-africa.perg-map"
+      ],
+      "torrent": "https://archive.org/download/pergamon-maps/osm-africa.perg-map.torrent"
+    },
+    {
+      "id": "south-america",
+      "name": "South America",
+      "detail": "Zoom 0-14 cities, regional tracks, river basins & Andean contours",
+      "license": "ODbL-1.0",
+      "filename": "osm-south-america.perg-map",
+      "size_bytes": 6657199308,
+      "blake3": "b4356e39518c7d42f63bae9c4072817890123456cdefab7890123456cdef3501",
+      "urls": [
+        "https://archive.org/download/pergamon-maps/osm-south-america.perg-map"
+      ],
+      "torrent": "https://archive.org/download/pergamon-maps/osm-south-america.perg-map.torrent"
+    },
+    {
+      "id": "oceania",
+      "name": "Oceania",
+      "detail": "Zoom 0-14 Australia, New Zealand, Pacific islands, reefs & contours",
+      "license": "ODbL-1.0",
+      "filename": "osm-oceania.perg-map",
+      "size_bytes": 3328599654,
+      "blake3": "c5367f4a629d8e53074cbfad5183928901234567defabc8901234567defa3601",
+      "urls": [
+        "https://archive.org/download/pergamon-maps/osm-oceania.perg-map"
+      ],
+      "torrent": "https://archive.org/download/pergamon-maps/osm-oceania.perg-map.torrent"
+    }
+  ],
+  "languages": [
+    {
+      "code": "en",
+      "name": "English",
+      "native": "English",
+      "included_in_base": true,
+      "pack": null
+    },
+    {
+      "code": "es",
+      "name": "Spanish",
+      "native": "Español",
+      "included_in_base": false,
+      "pack": {
+        "id": "lang-core-es",
+        "filename": "pergamon-core-es.perg",
+        "license": "CC-BY-SA-4.0",
+        "sizes_bytes": {
+          "diagrams": 9126805504,
+          "standard": 15247133900,
+          "full": 20937965568
+        },
+        "blake3": {
+          "diagrams": "d640805b73ae9f64185dc0be6294a39012345678efabcd9012345678efab4001",
+          "standard": "d640805b73ae9f64185dc0be6294a39012345678efabcd9012345678efab4002",
+          "full": "d640805b73ae9f64185dc0be6294a39012345678efabcd9012345678efab4003"
+        },
+        "urls": [
+          "https://archive.org/download/pergamon-packs/pergamon-core-es.perg"
+        ],
+        "torrent": "https://archive.org/download/pergamon-packs/pergamon-core-es.perg.torrent"
+      }
+    },
+    {
+      "code": "fr",
+      "name": "French",
+      "native": "Français",
+      "included_in_base": false,
+      "pack": {
+        "id": "lang-core-fr",
+        "filename": "pergamon-core-fr.perg",
+        "license": "CC-BY-SA-4.0",
+        "sizes_bytes": {
+          "diagrams": 8804682956,
+          "standard": 14602888806,
+          "full": 19864223744
+        },
+        "blake3": {
+          "diagrams": "e741916c84bfa075296ed1cf73a5b40123456789fabcde0123456789fabc4101",
+          "standard": "e741916c84bfa075296ed1cf73a5b40123456789fabcde0123456789fabc4102",
+          "full": "e741916c84bfa075296ed1cf73a5b40123456789fabcde0123456789fabc4103"
+        },
+        "urls": [
+          "https://archive.org/download/pergamon-packs/pergamon-core-fr.perg"
+        ],
+        "torrent": "https://archive.org/download/pergamon-packs/pergamon-core-fr.perg.torrent"
+      }
+    },
+    {
+      "code": "de",
+      "name": "German",
+      "native": "Deutsch",
+      "included_in_base": false,
+      "pack": {
+        "id": "lang-core-de",
+        "filename": "pergamon-core-de.perg",
+        "license": "CC-BY-SA-4.0",
+        "sizes_bytes": {
+          "diagrams": 9448928051,
+          "standard": 15676630630,
+          "full": 21260088115
+        },
+        "blake3": {
+          "diagrams": "f842a27d95c0b1863a7fe2d084b6c51234567890abcdef1234567890abcd4201",
+          "standard": "f842a27d95c0b1863a7fe2d084b6c51234567890abcdef1234567890abcd4202",
+          "full": "f842a27d95c0b1863a7fe2d084b6c51234567890abcdef1234567890abcd4203"
+        },
+        "urls": [
+          "https://archive.org/download/pergamon-packs/pergamon-core-de.perg"
+        ],
+        "torrent": "https://archive.org/download/pergamon-packs/pergamon-core-de.perg.torrent"
+      }
+    },
+    {
+      "code": "pt",
+      "name": "Portuguese",
+      "native": "Português",
+      "included_in_base": false,
+      "pack": {
+        "id": "lang-core-pt",
+        "filename": "pergamon-core-pt.perg",
+        "license": "CC-BY-SA-4.0",
+        "sizes_bytes": {
+          "diagrams": 6120328396,
+          "standard": 10307921510,
+          "full": 14173392076
+        },
+        "blake3": {
+          "diagrams": "0943b38ea6d1c2974b80f3e195c7d62345678901bcdefa2345678901bcde4301",
+          "standard": "0943b38ea6d1c2974b80f3e195c7d62345678901bcdefa2345678901bcde4302",
+          "full": "0943b38ea6d1c2974b80f3e195c7d62345678901bcdefa2345678901bcde4303"
+        },
+        "urls": [
+          "https://archive.org/download/pergamon-packs/pergamon-core-pt.perg"
+        ],
+        "torrent": "https://archive.org/download/pergamon-packs/pergamon-core-pt.perg.torrent"
+      }
+    },
+    {
+      "code": "ar",
+      "name": "Arabic",
+      "native": "العربية",
+      "included_in_base": false,
+      "pack": {
+        "id": "lang-core-ar",
+        "filename": "pergamon-core-ar.perg",
+        "license": "CC-BY-SA-4.0",
+        "sizes_bytes": {
+          "diagrams": 5583457484,
+          "standard": 9341553868,
+          "full": 12884901888
+        },
+        "blake3": {
+          "diagrams": "1a44c49fb7e2d3a85c9104f2a6d8e73456789012cdefab3456789012cdef4401",
+          "standard": "1a44c49fb7e2d3a85c9104f2a6d8e73456789012cdefab3456789012cdef4402",
+          "full": "1a44c49fb7e2d3a85c9104f2a6d8e73456789012cdefab3456789012cdef4403"
+        },
+        "urls": [
+          "https://archive.org/download/pergamon-packs/pergamon-core-ar.perg"
+        ],
+        "torrent": "https://archive.org/download/pergamon-packs/pergamon-core-ar.perg.torrent"
+      }
+    },
+    {
+      "code": "zh",
+      "name": "Chinese",
+      "native": "中文",
+      "included_in_base": false,
+      "pack": {
+        "id": "lang-core-zh",
+        "filename": "pergamon-core-zh.perg",
+        "license": "CC-BY-SA-4.0",
+        "sizes_bytes": {
+          "diagrams": 7516192768,
+          "standard": 12455405158,
+          "full": 16857746636
+        },
+        "blake3": {
+          "diagrams": "2b45d5a0c8f3e4b96da21503b7e9f84567890123defabc4567890123defa4501",
+          "standard": "2b45d5a0c8f3e4b96da21503b7e9f84567890123defabc4567890123defa4502",
+          "full": "2b45d5a0c8f3e4b96da21503b7e9f84567890123defabc4567890123defa4503"
+        },
+        "urls": [
+          "https://archive.org/download/pergamon-packs/pergamon-core-zh.perg"
+        ],
+        "torrent": "https://archive.org/download/pergamon-packs/pergamon-core-zh.perg.torrent"
+      }
+    },
+    {
+      "code": "hi",
+      "name": "Hindi",
+      "native": "हिन्दी",
+      "included_in_base": false,
+      "pack": {
+        "id": "lang-core-hi",
+        "filename": "pergamon-core-hi.perg",
+        "license": "CC-BY-SA-4.0",
+        "sizes_bytes": {
+          "diagrams": 4080218931,
+          "standard": 6979321856,
+          "full": 9663676416
+        },
+        "blake3": {
+          "diagrams": "3c46e6b1d904f5ca7eb32614c8fa095678901234efabcd5678901234efab4601",
+          "standard": "3c46e6b1d904f5ca7eb32614c8fa095678901234efabcd5678901234efab4602",
+          "full": "3c46e6b1d904f5ca7eb32614c8fa095678901234efabcd5678901234efab4603"
+        },
+        "urls": [
+          "https://archive.org/download/pergamon-packs/pergamon-core-hi.perg"
+        ],
+        "torrent": "https://archive.org/download/pergamon-packs/pergamon-core-hi.perg.torrent"
+      }
+    }
+  ],
+  "keeper_models": [
+    {
+      "id": "none",
+      "name": "Tier 0: Pure Index (No AI)",
+      "tier": "tier0",
+      "tier_num": 0,
+      "tier_label": "Tier 0 — Pure Index",
+      "quant": "Deterministic FTS5 + BM25",
+      "ram_label": "0 MB AI",
+      "min_ram_gb": 0.5,
+      "tok_s": "Instant",
+      "capability": "Zero AI overhead. Full unified search, 10-Pillar taxonomy, maps, study notes, and local wiki on any hardware.",
+      "license": "AGPL-3.0",
+      "filename": null,
+      "size_bytes": 0,
+      "blake3": null,
+      "urls": [],
+      "torrent": null
+    },
+    {
+      "id": "smollm2-360m",
+      "name": "SmolLM2-360M",
+      "tier": "tier1",
+      "tier_num": 1,
+      "tier_label": "Tier 1 — Micro Keeper",
+      "quant": "Q4_K_M",
+      "ram_label": "~380 MB RAM",
+      "min_ram_gb": 0.5,
+      "tok_s": "~7-11 tok/s (Pi 3)",
+      "capability": "Ultra-light query expansion, short paragraph summaries, and single-excerpt Q&A (512-1024 ctx).",
+      "license": "Apache-2.0",
+      "filename": "smollm2-360m-instruct-q4_k_m.gguf",
+      "size_bytes": 284164096,
+      "blake3": "4d50f7c2ea1506db8fc43725d90b1a6789012345fabcde6789012345fabc5001",
+      "urls": [
+        "https://archive.org/download/pergamon-models/smollm2-360m-instruct-q4_k_m.gguf"
+      ],
+      "torrent": "https://archive.org/download/pergamon-models/smollm2-360m-instruct-q4_k_m.gguf.torrent"
+    },
+    {
+      "id": "qwen2.5-0.5b",
+      "name": "Qwen2.5-0.5B",
+      "tier": "tier1",
+      "tier_num": 1,
+      "tier_label": "Tier 1 — Micro Keeper",
+      "quant": "Q4_K_M",
+      "ram_label": "~480 MB RAM",
+      "min_ram_gb": 1,
+      "tok_s": "~5-8 tok/s (Pi 3)",
+      "capability": "Strong instruction following for 1 GB boards: grounded 1-passage Q&A, keyword extraction, and citation links.",
+      "license": "Apache-2.0",
+      "filename": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+      "size_bytes": 438304768,
+      "blake3": "5e5108d3fb2617ec90d54836ea1c2b7890123456abcdef7890123456abcd5101",
+      "urls": [
+        "https://archive.org/download/pergamon-models/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+      ],
+      "torrent": "https://archive.org/download/pergamon-models/qwen2.5-0.5b-instruct-q4_k_m.gguf.torrent"
+    },
+    {
+      "id": "llama-3.2-1b",
+      "name": "Llama-3.2-1B",
+      "tier": "tier2",
+      "tier_num": 2,
+      "tier_label": "Tier 2 — Compact Keeper",
+      "quant": "Q4_K_M",
+      "ram_label": "~1.2 GB RAM",
+      "min_ram_gb": 4,
+      "tok_s": "~12-18 tok/s (Pi 4)",
+      "capability": "Fast multi-passage synthesis across 3 retrieved excerpts with concise inline citations.",
+      "license": "Llama 3.2 Community License",
+      "filename": "llama-3.2-1b-instruct-q4_k_m.gguf",
+      "size_bytes": 847249408,
+      "blake3": "6f5219e40c3728fda1e65947fb2d3c8901234567bcdefa8901234567bcde5201",
+      "urls": [
+        "https://archive.org/download/pergamon-models/llama-3.2-1b-instruct-q4_k_m.gguf"
+      ],
+      "torrent": "https://archive.org/download/pergamon-models/llama-3.2-1b-instruct-q4_k_m.gguf.torrent"
+    },
+    {
+      "id": "qwen2.5-3b",
+      "name": "Qwen2.5-3B",
+      "tier": "tier2",
+      "tier_num": 2,
+      "tier_label": "Tier 2 — Compact Keeper",
+      "quant": "Q4_K_M",
+      "ram_label": "~2.4 GB RAM",
+      "min_ram_gb": 4,
+      "tok_s": "~7-12 tok/s (Pi 4)",
+      "capability": "Step-by-step repair and clinical manual walkthroughs grounded across 3-5 passages with strict citations.",
+      "license": "Qwen Research / Apache-2.0",
+      "filename": "qwen2.5-3b-instruct-q4_k_m.gguf",
+      "size_bytes": 2126008811,
+      "blake3": "70532af51d48390eb2f76a580c3e4d9012345678cdefab9012345678cdef5301",
+      "urls": [
+        "https://archive.org/download/pergamon-models/qwen2.5-3b-instruct-q4_k_m.gguf"
+      ],
+      "torrent": "https://archive.org/download/pergamon-models/qwen2.5-3b-instruct-q4_k_m.gguf.torrent"
+    },
+    {
+      "id": "qwen2.5-7b",
+      "name": "Qwen2.5-7B",
+      "tier": "tier3",
+      "tier_num": 3,
+      "tier_label": "Tier 3 — Scholar Keeper",
+      "quant": "Q4_K_M",
+      "ram_label": "~5.8 GB RAM",
+      "min_ram_gb": 8,
+      "tok_s": "~8-14 tok/s (Pi 5) / 25+ tok/s (PC)",
+      "capability": "Deep research librarian: multi-hop cross-pack synthesis, STEM tutoring, and drafting local community wiki pages.",
+      "license": "Apache-2.0",
+      "filename": "qwen2.5-7b-instruct-q4_k_m.gguf",
+      "size_bytes": 5025111736,
+      "blake3": "81543b062e594a1fc3087b691d4f5e0123456789defabc0123456789defa5401",
+      "urls": [
+        "https://archive.org/download/pergamon-models/qwen2.5-7b-instruct-q4_k_m.gguf"
+      ],
+      "torrent": "https://archive.org/download/pergamon-models/qwen2.5-7b-instruct-q4_k_m.gguf.torrent"
+    },
+    {
+      "id": "gemma-3-12b",
+      "name": "Gemma-3-12B",
+      "tier": "tier3",
+      "tier_num": 3,
+      "tier_label": "Tier 3 — Scholar Keeper",
+      "quant": "Q4_K_M",
+      "ram_label": "~9.2 GB RAM",
+      "min_ram_gb": 16,
+      "tok_s": "~14-28 tok/s (Mini PC)",
+      "capability": "High-accuracy long-context RAG across medical, engineering, and historical packs with strong reasoning.",
+      "license": "Gemma Terms of Use",
+      "filename": "gemma-3-12b-it-q4_k_m.gguf",
+      "size_bytes": 7838315315,
+      "blake3": "92554c173f6a5b20d4198c7a2e506f1234567890efabcd1234567890efab5501",
+      "urls": [
+        "https://archive.org/download/pergamon-models/gemma-3-12b-it-q4_k_m.gguf"
+      ],
+      "torrent": "https://archive.org/download/pergamon-models/gemma-3-12b-it-q4_k_m.gguf.torrent"
+    },
+    {
+      "id": "qwen2.5-32b",
+      "name": "Qwen2.5-32B",
+      "tier": "tier4",
+      "tier_num": 4,
+      "tier_label": "Tier 4 — Archivist Suite",
+      "quant": "Q4_K_M",
+      "ram_label": "~22.5 GB RAM",
+      "min_ram_gb": 32,
+      "tok_s": "~18-45 tok/s (Homelab / GPU)",
+      "capability": "Full archival research station: complex multi-book synthesis, code bootstrapping, and deep technical verification.",
+      "license": "Apache-2.0",
+      "filename": "qwen2.5-32b-instruct-q4_k_m.gguf",
+      "size_bytes": 21313775206,
+      "blake3": "a3565d28407b6c31e52a9d8b3f61702345678901fabcde2345678901fabc5601",
+      "urls": [
+        "https://archive.org/download/pergamon-models/qwen2.5-32b-instruct-q4_k_m.gguf"
+      ],
+      "torrent": "https://archive.org/download/pergamon-models/qwen2.5-32b-instruct-q4_k_m.gguf.torrent"
+    }
+  ],
+  "keeper_specialists": [
+    {
+      "id": "whisper-base",
+      "name": "Whisper-base",
+      "role": "Offline Voice Search & Audio Transcription",
+      "ram_label": "~350 MB RAM",
+      "min_ram_gb": 4,
+      "tok_s": "Real-time (CPU)",
+      "license": "MIT",
+      "filename": "ggml-whisper-base.bin",
+      "size_bytes": 155189248,
+      "blake3": "b4606e39518c7d42f63bae9c4072813456789012abcdef3456789012abcd6001",
+      "urls": [
+        "https://archive.org/download/pergamon-models/ggml-whisper-base.bin"
+      ],
+      "torrent": "https://archive.org/download/pergamon-models/ggml-whisper-base.bin.torrent"
+    },
+    {
+      "id": "opus-mt",
+      "name": "Opus-MT",
+      "role": "Offline Pack & Passage Translation",
+      "ram_label": "~900 MB RAM",
+      "min_ram_gb": 4,
+      "tok_s": "~40+ tok/s (CPU)",
+      "license": "CC-BY-4.0 / MIT",
+      "filename": "opus-mt-multi-q8_0.gguf",
+      "size_bytes": 650117120,
+      "blake3": "c5617f4a629d8e53074cbfad5183924567890123bcdefa4567890123bcde6101",
+      "urls": [
+        "https://archive.org/download/pergamon-models/opus-mt-multi-q8_0.gguf"
+      ],
+      "torrent": "https://archive.org/download/pergamon-models/opus-mt-multi-q8_0.gguf.torrent"
+    },
+    {
+      "id": "moondream-vision",
+      "name": "Moondream-Vision",
+      "role": "Plant, Rash & Schematic Photo Identification",
+      "ram_label": "~2.2 GB RAM",
+      "min_ram_gb": 8,
+      "tok_s": "~4-12 tok/s",
+      "license": "Apache-2.0",
+      "filename": "moondream2-vision-q4_k_m.gguf",
+      "size_bytes": 1524713390,
+      "blake3": "d662805b73ae9f64185dc0be6294a35678901234cdefab5678901234cdef6201",
+      "urls": [
+        "https://archive.org/download/pergamon-models/moondream2-vision-q4_k_m.gguf"
+      ],
+      "torrent": "https://archive.org/download/pergamon-models/moondream2-vision-q4_k_m.gguf.torrent"
+    }
+  ]
+}

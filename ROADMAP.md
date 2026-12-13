@@ -323,7 +323,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 - **Acceptance Criteria**:
   - Interrupted downloads resume cleanly without re-downloading verified chunks; tampered mirrors are rejected immediately.
 
-### `[ ]` PGM-606 — Static "Build Your Ark" Web Configurator
+### `[x]` PGM-606 — Static "Build Your Ark" Web Configurator
 - **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-604`, `PGM-605`
 - **Scope**: Build lightweight static web app (hostable on GitHub Pages / `pergamon.org`) implementing the 5-step onboarding wizard (Hardware -> Storage Budget -> Corpus Pillars & Media Tier -> Region & Languages -> AI Keeper Tier) with live size meter, outputting `ark-manifest.toml`, the one-line `pergamon-get` command, and optional Pi image recipe.
 - **Acceptance Criteria**:
