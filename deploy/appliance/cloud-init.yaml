@@ -1,0 +1,511 @@
+#cloud-config
+# Pergamon Dedicated Appliance & Off-Grid "Ark Hotspot" Recipe
+#
+# Drop this file into Raspberry Pi Imager (or boot partition `user-data`) to
+# provision a turnkey offline survival & reference library appliance:
+#   - Auto-mounts USB/SSD drive labeled PERGAMON at /mnt/pergamon
+#   - Runs pergamon.service on boot (serving LAN + mDNS at http://pergamon.local:8080)
+#   - Launches full-screen offline Chromium kiosk on HDMI/touchscreen
+#   - Optionally falls back to the open PERGAMON-LIBRARY Wi-Fi AP + captive portal
+#     if no router/LAN IPv4 route is detected within 30 seconds of boot.
+
+hostname: pergamon
+manage_etc_hosts: true
+
+users:
+  - default
+  - name: pergamon
+    gecos: Pergamon Appliance Service
+    system: true
+    no_create_home: false
+    homedir: /var/lib/pergamon
+    shell: /usr/sbin/nologin
+    groups: [video, render, input, tty]
+
+package_update: true
+package_upgrade: false
+
+packages:
+  - avahi-daemon
+  - curl
+  - chromium
+  - cage
+  - xinit
+  # Optional off-grid Ark Hotspot dependencies (only started if no LAN is found)
+  - hostapd
+  - dnsmasq
+  - iptables
+  - rfkill
+
+mounts:
+  - [LABEL=PERGAMON, /mnt/pergamon, auto, "defaults,nofail,noatime,x-systemd.device-timeout=10s", "0", "2"]
+
+write_files:
+  - path: /etc/pergamon/appliance.env
+    permissions: "0644"
+    content: |
+      PERGAMON_PROFILE=pi3
+      PERGAMON_BIND=0.0.0.0
+      PERGAMON_PORT=8080
+      PERGAMON_PACKS_DIR=/mnt/pergamon/packs
+      PERGAMON_DATA_DIR=/mnt/pergamon/data
+      PERGAMON_MODELS_DIR=/mnt/pergamon/models
+      ARK_WAIT_SECS=30
+      ARK_HOSTAPD_CONF=/etc/pergamon/hostapd.conf
+      ARK_DNSMASQ_CONF=/etc/pergamon/dnsmasq-captive.conf
+
+  - path: /etc/pergamon/pergamon.toml
+    permissions: "0644"
+    content: |
+      profile = "pi3"
+
+      [server]
+      bind = "0.0.0.0"
+      port = 8080
+
+      [storage]
+      packs_dir = "/mnt/pergamon/packs"
+      data_dir = "/mnt/pergamon/data"
+      models_dir = "/mnt/pergamon/models"
+
+      [keeper]
+      enabled = false
+      timeout_secs = 60
+
+  - path: /etc/avahi/services/pergamon.service
+    permissions: "0644"
+    content: |
+      <?xml version="1.0" standalone='no'?>
+      <!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+      <service-group>
+        <name replace-wildcards="yes">Pergamon Offline Library on %h</name>
+        <service>
+          <type>_http._tcp</type>
+          <port>8080</port>
+          <txt-record>path=/</txt-record>
+        </service>
+      </service-group>
+
+  - path: /etc/pergamon/hostapd.conf
+    permissions: "0644"
+    content: |
+      interface=wlan0
+      driver=nl80211
+      ssid=PERGAMON-LIBRARY
+      hw_mode=g
+      channel=6
+      country_code=US
+      ieee80211d=1
+      ieee80211n=1
+      wmm_enabled=1
+      auth_algs=1
+      wpa=0
+      macaddr_acl=0
+      ignore_broadcast_ssid=0
+      max_num_sta=32
+      ctrl_interface=/var/run/hostapd
+      ctrl_interface_group=0
+
+  - path: /etc/pergamon/dnsmasq-captive.conf
+    permissions: "0644"
+    content: |
+      interface=wlan0
+      except-interface=lo
+      bind-interfaces
+      no-resolv
+      no-poll
+      domain-needed
+      bogus-priv
+      dhcp-range=10.42.0.10,10.42.0.250,255.255.255.0,12h
+      dhcp-authoritative
+      dhcp-option=option:router,10.42.0.1
+      dhcp-option=option:dns-server,10.42.0.1
+      dhcp-option=114,http://10.42.0.1/
+      address=/#/10.42.0.1
+      cache-size=256
+      pid-file=/run/pergamon-ark-dnsmasq.pid
+      dhcp-leasefile=/run/pergamon-ark-dnsmasq.leases
+
+  - path: /usr/local/libexec/pergamon/kiosk-launch.sh
+    permissions: "0755"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+
+      PERGAMON_PORT="${PERGAMON_PORT:-8080}"
+      PERGAMON_HEALTH_TIMEOUT="${PERGAMON_HEALTH_TIMEOUT:-60}"
+      PERGAMON_HEALTH_URL="http://127.0.0.1:${PERGAMON_PORT}/health"
+      PERGAMON_APP_URL="http://127.0.0.1:${PERGAMON_PORT}/"
+      PERGAMON_KIOSK_DATA_DIR="${PERGAMON_KIOSK_DATA_DIR:-${XDG_RUNTIME_DIR:-/tmp}/pergamon-kiosk-profile}"
+
+      log() {
+        printf '[pergamon-kiosk] %s\n' "$*" >&2
+      }
+
+      probe_health() {
+        if command -v curl >/dev/null 2>&1; then
+          local code
+          code="$(curl -fsS -o /dev/null -w '%{http_code}' --max-time 2 "${PERGAMON_HEALTH_URL}" 2>/dev/null || true)"
+          [[ "${code}" == "200" ]]
+          return
+        fi
+
+        if command -v wget >/dev/null 2>&1; then
+          wget -q --spider --timeout=2 "${PERGAMON_HEALTH_URL}" >/dev/null 2>&1
+          return
+        fi
+
+        log "Error: neither curl nor wget is installed to probe ${PERGAMON_HEALTH_URL}"
+        return 1
+      }
+
+      find_chromium() {
+        local bin
+        for bin in chromium chromium-browser google-chrome; do
+          if command -v "${bin}" >/dev/null 2>&1; then
+            printf '%s\n' "${bin}"
+            return 0
+          fi
+        done
+        return 1
+      }
+
+      wait_for_pergamon() {
+        local elapsed=0
+        log "Waiting for Pergamon at ${PERGAMON_HEALTH_URL} (timeout: ${PERGAMON_HEALTH_TIMEOUT}s)..."
+        while (( elapsed < PERGAMON_HEALTH_TIMEOUT )); do
+          if probe_health; then
+            log "Pergamon is healthy (HTTP 200)."
+            return 0
+          fi
+          sleep 1
+          elapsed=$((elapsed + 1))
+        done
+
+        log "Timed out after ${PERGAMON_HEALTH_TIMEOUT}s waiting for ${PERGAMON_HEALTH_URL}."
+        return 1
+      }
+
+      main() {
+        wait_for_pergamon
+
+        local chromium_bin
+        if ! chromium_bin="$(find_chromium)"; then
+          log "Error: Chromium binary not found (tried: chromium, chromium-browser, google-chrome)."
+          exit 1
+        fi
+
+        mkdir -p "${PERGAMON_KIOSK_DATA_DIR}"
+
+        local prefs="${PERGAMON_KIOSK_DATA_DIR}/Default/Preferences"
+        if [[ -f "${prefs}" ]]; then
+          sed -i 's/"exited_cleanly":false/"exited_cleanly":true/g; s/"exit_type":"Crashed"/"exit_type":"Normal"/g' "${prefs}" || true
+        fi
+
+        log "Launching ${chromium_bin} in kiosk mode -> ${PERGAMON_APP_URL}"
+        exec "${chromium_bin}" \
+          --kiosk \
+          --noerrdialogs \
+          --disable-infobars \
+          --disable-translate \
+          --no-first-run \
+          --disable-session-crashed-bubble \
+          --disable-features=TranslateUI \
+          --check-for-update-interval=31536000 \
+          --password-store=basic \
+          --ozone-platform-hint=auto \
+          --user-data-dir="${PERGAMON_KIOSK_DATA_DIR}" \
+          "${PERGAMON_APP_URL}"
+      }
+
+      main "$@"
+
+  - path: /usr/local/libexec/pergamon/ark-hotspot-fallback.sh
+    permissions: "0755"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+
+      ARK_WAIT_SECS="${ARK_WAIT_SECS:-30}"
+      ARK_WLAN_IFACE="${ARK_WLAN_IFACE:-wlan0}"
+      ARK_AP_IP="${ARK_AP_IP:-10.42.0.1}"
+      ARK_AP_CIDR="${ARK_AP_CIDR:-10.42.0.1/24}"
+      ARK_HOSTAPD_CONF="${ARK_HOSTAPD_CONF:-/etc/pergamon/hostapd.conf}"
+      ARK_DNSMASQ_CONF="${ARK_DNSMASQ_CONF:-/etc/pergamon/dnsmasq-captive.conf}"
+      PERGAMON_PORT="${PERGAMON_PORT:-8080}"
+
+      DNSMASQ_PID=""
+      HOSTAPD_PID=""
+      IPTABLES_REDIRECT_ADDED=0
+      NM_UNMANAGED_SET=0
+      SHUTTING_DOWN=0
+
+      log() {
+        printf '[pergamon-ark-hotspot] %s\n' "$*" >&2
+      }
+
+      has_active_network() {
+        if ip -4 route show default 2>/dev/null | grep -Fqv "${ARK_AP_IP}"; then
+          return 0
+        fi
+
+        local line iface addr
+        while read -r line; do
+          iface="$(awk '{print $2}' <<<"${line}")"
+          addr="$(awk '{print $4}' <<<"${line}" | cut -d/ -f1)"
+          case "${iface}" in
+            eth*|en*|wl*|usb*|br*|bond*)
+              if [[ -n "${addr}" && "${addr}" != "${ARK_AP_IP}" && "${addr}" != 169.254.* ]]; then
+                if ip link show dev "${iface}" 2>/dev/null | grep -Eq '<[^>]*LOWER_UP[^>]*>'; then
+                  return 0
+                fi
+              fi
+              ;;
+          esac
+        done < <(ip -o -4 addr show scope global 2>/dev/null || true)
+
+        return 1
+      }
+
+      wait_for_lan_or_timeout() {
+        local elapsed=0
+        log "Checking for active Ethernet or Wi-Fi IPv4 route (waiting up to ${ARK_WAIT_SECS}s)..."
+        while (( elapsed < ARK_WAIT_SECS )); do
+          if has_active_network; then
+            log "Active LAN/router network detected after ${elapsed}s; skipping Ark Hotspot (zero interference)."
+            return 0
+          fi
+          sleep 1
+          elapsed=$((elapsed + 1))
+        done
+
+        if has_active_network; then
+          log "Active LAN/router network detected at ${ARK_WAIT_SECS}s; skipping Ark Hotspot."
+          return 0
+        fi
+
+        return 1
+      }
+
+      on_signal() {
+        SHUTTING_DOWN=1
+        exit 0
+      }
+
+      cleanup() {
+        local exit_code=$?
+        trap - EXIT INT TERM
+
+        if [[ -n "${HOSTAPD_PID}" ]] && kill -0 "${HOSTAPD_PID}" 2>/dev/null; then
+          log "Stopping hostapd (PID ${HOSTAPD_PID})..."
+          kill "${HOSTAPD_PID}" 2>/dev/null || true
+          wait "${HOSTAPD_PID}" 2>/dev/null || true
+        fi
+
+        if [[ -n "${DNSMASQ_PID}" ]] && kill -0 "${DNSMASQ_PID}" 2>/dev/null; then
+          log "Stopping dnsmasq (PID ${DNSMASQ_PID})..."
+          kill "${DNSMASQ_PID}" 2>/dev/null || true
+          wait "${DNSMASQ_PID}" 2>/dev/null || true
+        fi
+
+        if (( IPTABLES_REDIRECT_ADDED == 1 )) && command -v iptables >/dev/null 2>&1; then
+          iptables -t nat -D PREROUTING -i "${ARK_WLAN_IFACE}" -p tcp --dport 80 \
+            -j REDIRECT --to-port "${PERGAMON_PORT}" 2>/dev/null || true
+        fi
+
+        ip addr del "${ARK_AP_CIDR}" dev "${ARK_WLAN_IFACE}" 2>/dev/null || true
+
+        if (( NM_UNMANAGED_SET == 1 )) && command -v nmcli >/dev/null 2>&1; then
+          nmcli device set "${ARK_WLAN_IFACE}" managed yes 2>/dev/null || true
+        fi
+
+        if (( SHUTTING_DOWN == 1 )); then
+          exit 0
+        fi
+        exit "${exit_code}"
+      }
+
+      release_wlan_clients() {
+        if command -v rfkill >/dev/null 2>&1; then
+          rfkill unblock wifi 2>/dev/null || true
+        fi
+
+        if command -v nmcli >/dev/null 2>&1 && systemctl is-active --quiet NetworkManager 2>/dev/null; then
+          if nmcli device set "${ARK_WLAN_IFACE}" managed no 2>/dev/null; then
+            NM_UNMANAGED_SET=1
+          fi
+        fi
+
+        if command -v wpa_cli >/dev/null 2>&1; then
+          wpa_cli -i "${ARK_WLAN_IFACE}" terminate 2>/dev/null || true
+        fi
+      }
+
+      setup_port_80_redirect() {
+        if [[ "${PERGAMON_PORT}" == "80" ]]; then
+          return 0
+        fi
+        if ! command -v iptables >/dev/null 2>&1; then
+          log "Note: iptables not installed; captive portal clients should open http://${ARK_AP_IP}:${PERGAMON_PORT}/"
+          return 0
+        fi
+
+        if ! iptables -t nat -C PREROUTING -i "${ARK_WLAN_IFACE}" -p tcp --dport 80 \
+          -j REDIRECT --to-port "${PERGAMON_PORT}" 2>/dev/null; then
+          iptables -t nat -A PREROUTING -i "${ARK_WLAN_IFACE}" -p tcp --dport 80 \
+            -j REDIRECT --to-port "${PERGAMON_PORT}"
+        fi
+        IPTABLES_REDIRECT_ADDED=1
+      }
+
+      main() {
+        if (( EUID != 0 )); then
+          log "Error: must be run as root."
+          exit 1
+        fi
+
+        if wait_for_lan_or_timeout; then
+          exit 0
+        fi
+
+        log "No active IPv4 network found after ${ARK_WAIT_SECS}s. Starting off-grid Ark Hotspot on ${ARK_WLAN_IFACE}..."
+
+        if ! ip link show dev "${ARK_WLAN_IFACE}" >/dev/null 2>&1; then
+          log "Error: wireless interface ${ARK_WLAN_IFACE} not found."
+          exit 1
+        fi
+
+        if [[ ! -f "${ARK_HOSTAPD_CONF}" ]]; then
+          log "Error: hostapd config not found at ${ARK_HOSTAPD_CONF}."
+          exit 1
+        fi
+
+        if [[ ! -f "${ARK_DNSMASQ_CONF}" ]]; then
+          log "Error: dnsmasq config not found at ${ARK_DNSMASQ_CONF}."
+          exit 1
+        fi
+
+        command -v hostapd >/dev/null 2>&1 || { log "Error: hostapd is not installed."; exit 1; }
+        command -v dnsmasq >/dev/null 2>&1 || { log "Error: dnsmasq is not installed."; exit 1; }
+
+        trap cleanup EXIT
+        trap on_signal INT TERM
+
+        release_wlan_clients
+
+        ip link set dev "${ARK_WLAN_IFACE}" down 2>/dev/null || true
+        ip addr flush dev "${ARK_WLAN_IFACE}" 2>/dev/null || true
+        ip addr add "${ARK_AP_CIDR}" dev "${ARK_WLAN_IFACE}"
+        ip link set dev "${ARK_WLAN_IFACE}" up
+
+        setup_port_80_redirect
+
+        log "Starting dnsmasq captive portal (${ARK_DNSMASQ_CONF})..."
+        dnsmasq --no-daemon --conf-file="${ARK_DNSMASQ_CONF}" &
+        DNSMASQ_PID=$!
+
+        log "Starting hostapd AP PERGAMON-LIBRARY (${ARK_HOSTAPD_CONF})..."
+        hostapd "${ARK_HOSTAPD_CONF}" &
+        HOSTAPD_PID=$!
+
+        log "Ark Hotspot active: SSID=PERGAMON-LIBRARY IP=${ARK_AP_IP} -> Pergamon port ${PERGAMON_PORT}"
+
+        local rc=0
+        wait -n "${HOSTAPD_PID}" "${DNSMASQ_PID}" || rc=$?
+        if (( SHUTTING_DOWN == 0 )); then
+          log "A hotspot daemon exited unexpectedly (status ${rc}); shutting down Ark Hotspot."
+          exit "${rc:-1}"
+        fi
+      }
+
+      main "$@"
+
+  - path: /etc/systemd/system/pergamon.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Pergamon Offline Survival & Reference Library Server
+      After=local-fs.target network.target mnt-pergamon.mount
+
+      [Service]
+      Type=simple
+      User=pergamon
+      Group=pergamon
+      EnvironmentFile=-/etc/pergamon/appliance.env
+      ExecStartPre=+/usr/bin/install -d -m 0755 -o pergamon -g pergamon /mnt/pergamon/packs /mnt/pergamon/data /mnt/pergamon/models
+      ExecStart=/usr/local/bin/pergamon serve --config /etc/pergamon/pergamon.toml
+      Restart=on-failure
+      RestartSec=3
+      Nice=10
+      MemoryMax=128M
+      NoNewPrivileges=true
+      ProtectSystem=strict
+      ReadWritePaths=-/mnt/pergamon/data
+      PrivateTmp=true
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/systemd/system/pergamon-kiosk.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Pergamon Dedicated Full-Screen Kiosk Browser
+      After=pergamon.service systemd-user-sessions.service getty@tty1.service
+      Wants=pergamon.service
+      Conflicts=getty@tty1.service
+
+      [Service]
+      Type=simple
+      User=pergamon
+      Group=pergamon
+      PAMName=login
+      TTYPath=/dev/tty1
+      TTYReset=yes
+      TTYVHangup=yes
+      TTYVTDisallocate=yes
+      StandardInput=tty
+      StandardOutput=journal
+      StandardError=journal
+      RuntimeDirectory=pergamon-kiosk
+      RuntimeDirectoryMode=0700
+      EnvironmentFile=-/etc/pergamon/appliance.env
+      Environment=XDG_RUNTIME_DIR=/run/pergamon-kiosk
+      ExecStart=/bin/sh -c 'if command -v cage >/dev/null 2>&1; then exec cage -s -- /usr/local/libexec/pergamon/kiosk-launch.sh; else exec xinit /usr/local/libexec/pergamon/kiosk-launch.sh -- :0 vt1 -nocursor; fi'
+      Restart=on-failure
+      RestartSec=5
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/systemd/system/pergamon-ark-hotspot.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Pergamon Off-Grid Ark Hotspot Fallback (PERGAMON-LIBRARY)
+      After=network.target pergamon.service
+      Wants=pergamon.service
+
+      [Service]
+      Type=simple
+      EnvironmentFile=-/etc/pergamon/appliance.env
+      ExecStart=/usr/local/libexec/pergamon/ark-hotspot-fallback.sh
+      KillMode=mixed
+      KillSignal=SIGTERM
+      TimeoutStopSec=15
+      Restart=no
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - [install, -d, -m, "0750", -o, pergamon, -g, pergamon, /var/lib/pergamon]
+  - [install, -d, -m, "0755", -o, pergamon, -g, pergamon, /mnt/pergamon/packs, /mnt/pergamon/data, /mnt/pergamon/models]
+  - [systemctl, disable, --now, hostapd.service, dnsmasq.service]
+  - [systemctl, daemon-reload]
+  - [systemctl, enable, --now, avahi-daemon.service]
+  - [systemctl, enable, pergamon.service]
+  - [systemctl, enable, pergamon-kiosk.service]
+  # Optional: comment out the next line to disable the 30s off-grid Ark Hotspot fallback
+  - [systemctl, enable, pergamon-ark-hotspot.service]
+  - [sh, -c, "if [ -x /usr/local/bin/pergamon ]; then systemctl start pergamon.service; fi"]

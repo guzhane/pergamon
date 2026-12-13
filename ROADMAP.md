@@ -299,7 +299,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 - **Acceptance Criteria**:
   - `pergamon.service` starts reliably on boot, auto-waits for external USB mount, and advertises `http://pergamon.local:<port>`.
 
-### `[ ]` PGM-602 — Dedicated Appliance / Kiosk Mode & Off-Grid "Ark Hotspot" Recipe
+### `[x]` PGM-602 — Dedicated Appliance / Kiosk Mode & Off-Grid "Ark Hotspot" Recipe
 - **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-601`
 - **Scope**: Provide turnkey Pi appliance setup script / `cloud-init` recipe that (a) launches full-screen kiosk Pergamon on local HDMI/touchscreen while serving LAN, and (b) optionally falls back to an open `PERGAMON-LIBRARY` Wi-Fi AP + captive portal if no router is found within 30 seconds of boot.
 - **Acceptance Criteria**:
