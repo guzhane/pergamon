@@ -1,55 +1,85 @@
 {% extends "base.html" %}
 
 {% block title %}Search · Pergamon{% endblock %}
+{% block top_search_value %}{{ query }}{% endblock %}
 
 {% block content %}
-<div class="search-header">
-  <h1>Search results</h1>
-  <p class="muted">{{ hits.len() }} result{% if hits.len() != 1 %}s{% endif %}{% if !query.is_empty() %} for &ldquo;{{ query }}&rdquo;{% endif %}</p>
-</div>
+<div class="ws-shell">
+  <aside class="ws-sidebar" aria-label="Search Filters">
+    <div class="sb-head">
+      <span class="sb-title">Search Filters</span>
+    </div>
 
-<div class="search-layout">
-  <aside class="facets">
-    <h2>Filter results</h2>
     <form action="/search" method="get">
       <input type="hidden" name="q" value="{{ query }}">
       <input type="hidden" name="taxon" value="{{ selected_taxon }}">
-      <input type="hidden" name="doc_type" value="{{ selected_type }}">
 
-      <fieldset>
-        <legend>Pack</legend>
-        <label for="facet-pack">Mounted pack</label>
-        <select id="facet-pack" name="pack">
-          <option value="">All packs</option>
+      <div class="sb-section">
+        <label class="sb-label" for="facet-pack">Mounted Pack</label>
+        <select class="sb-select" id="facet-pack" name="pack">
+          <option value="">All mounted packs</option>
           {% for p in packs %}
           <option value="{{ p.pack_id }}"{% if p.pack_id == selected_pack %} selected{% endif %}>{{ p.title }}</option>
           {% endfor %}
         </select>
-      </fieldset>
+      </div>
 
-      <button type="submit" class="btn btn-primary">Apply filters</button>
-    </form>
-    <p class="muted"><a href="/search?q={{ query|urlencode }}">Clear pack filter</a></p>
-  </aside>
+      <div class="sb-section">
+        <label class="sb-label" for="facet-type">Document Type</label>
+        <select class="sb-select" id="facet-type" name="doc_type">
+          <option value="">All types</option>
+          <option value="article"{% if selected_type == "article" %} selected{% endif %}>Article</option>
+          <option value="book"{% if selected_type == "book" %} selected{% endif %}>Book</option>
+          <option value="chapter"{% if selected_type == "chapter" %} selected{% endif %}>Chapter</option>
+          <option value="manual"{% if selected_type == "manual" %} selected{% endif %}>Manual</option>
+          <option value="qa"{% if selected_type == "qa" %} selected{% endif %}>Q&amp;A</option>
+          <option value="video"{% if selected_type == "video" %} selected{% endif %}>Video</option>
+          <option value="place"{% if selected_type == "place" %} selected{% endif %}>Place</option>
+        </select>
+      </div>
 
-  <section class="results">
-    {% if hits.is_empty() %}
-    <p class="empty-state">No documents match this search. Try different words or clear the filters.</p>
-    {% endif %}
-
-    {% for hit in hits %}
-    <article class="result-card">
-      <div class="result-card-meta">
-        <span class="badge">{{ hit.pack_title }}</span>
-        <span class="badge badge-doctype">{{ hit.doc_type }}</span>
-        {% if !hit.author.is_empty() %}
-        <span>{{ hit.author }}</span>
+      <div class="sb-filter-actions">
+        <button type="submit" class="btn btn-primary btn-sm">Apply filters</button>
+        {% if !selected_pack.is_empty() || !selected_type.is_empty() || !selected_taxon.is_empty() %}
+        <a class="btn btn-sm" href="/search?q={{ query|urlencode }}">Clear filters</a>
         {% endif %}
       </div>
-      <h2><a href="/read/{{ hit.pack_id }}/{{ hit.slug }}">{{ hit.title }}</a></h2>
-      <p class="summary">{{ hit.summary }}</p>
-    </article>
-    {% endfor %}
-  </section>
+    </form>
+  </aside>
+
+  <div class="ws-main">
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">Search Results</h1>
+        <p class="page-sub">{{ hits.len() }} result{% if hits.len() != 1 %}s{% endif %}{% if !query.is_empty() %} for &ldquo;{{ query }}&rdquo;{% endif %}</p>
+      </div>
+    </div>
+
+    {% if hits.is_empty() %}
+    <div class="catalog-list">
+      <p class="empty-state">No documents match this search. Try different words or clear the filters.</p>
+    </div>
+    {% else %}
+    <div class="catalog-list">
+      {% for hit in hits %}
+      <article class="catalog-item">
+        <div class="catalog-meta">
+          <span>{{ hit.pack_title }}</span>
+          <span>&middot;</span>
+          <span>{{ hit.doc_type }}</span>
+          {% if !hit.author.is_empty() %}
+          <span>&middot;</span>
+          <span>{{ hit.author }}</span>
+          {% endif %}
+        </div>
+        <h2 class="catalog-title"><a href="/read/{{ hit.pack_id }}/{{ hit.slug }}">{{ hit.title }}</a></h2>
+        {% if !hit.summary.is_empty() %}
+        <p class="catalog-excerpt">{{ hit.summary }}</p>
+        {% endif %}
+      </article>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </div>
 </div>
 {% endblock %}

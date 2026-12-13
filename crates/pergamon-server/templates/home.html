@@ -1,36 +1,81 @@
 {% extends "base.html" %}
 
-{% block title %}Pergamon · Home{% endblock %}
+{% block title %}Pergamon — Offline Knowledge Library{% endblock %}
+{% block body_extra_class %}is-home{% endblock %}
+{% block nav_library_current %}aria-current="page"{% endblock %}
 
 {% block content %}
-<section class="hero">
-  <h1>Your offline library</h1>
-  <form class="hero-search" action="/search" method="get" role="search">
-    <input type="search" name="q" placeholder="Search every mounted pack" aria-label="Search every mounted pack">
-    <button type="submit" class="btn btn-primary">Search</button>
-  </form>
-  <p class="mounted-summary">{{ total_documents }} documents across {{ pack_count }} mounted packs</p>
-</section>
-
-{% if !emergency_links.is_empty() %}
-<nav class="emergency-strip" aria-label="Emergency quick access">
-  <span class="emergency-strip-label">Quick access</span>
-  {% for link in emergency_links %}
-  <a class="emergency-link" href="{{ link.href }}">{{ link.label }}</a>
-  {% endfor %}
-</nav>
-{% endif %}
-
-<h2 class="section-title">Civilization Pillars</h2>
-<ul class="pillar-grid">
-  {% for p in pillars %}
-  <li class="pillar-card">
-    <div class="pillar-card-header">
-      <h3 class="pillar-title"><a href="/topic/{{ p.slug }}">{{ p.title }}</a></h3>
-      <span class="badge" title="Documents in this pillar">{{ p.doc_count }}</span>
+<div class="wrap">
+  <section class="home-hero">
+    <div class="hero-eyebrow">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span>{{ pack_count }} Pack{% if pack_count != 1 %}s{% endif %} Mounted &middot; {{ total_documents }} Document{% if total_documents != 1 %}s{% endif %} &middot; 100% Offline</span>
     </div>
-    <p class="pillar-desc">{{ p.description }}</p>
-  </li>
-  {% endfor %}
-</ul>
+    <h1 class="hero-title">What do you need to know?</h1>
+    <p class="hero-sub">Encyclopedias, medical guides, pre-industrial manuals, textbooks, Q&amp;A, maps, and reference works.</p>
+
+    <form class="hero-search" action="/search" method="get" role="search">
+      <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+        <circle cx="9" cy="9" r="6"/><path d="M13.5 13.5L17.5 17.5"/>
+      </svg>
+      <label for="hero-search-input" class="sr-only">Search across the offline library</label>
+      <input id="hero-search-input" type="search" name="q" placeholder="Water filtration, trauma care, blacksmithing, solar wiring..." autocomplete="off">
+      <button class="btn btn-primary" type="submit">Search</button>
+    </form>
+
+    {% if !emergency_links.is_empty() %}
+    <nav class="emergency-strip" aria-label="Emergency Quick Guides">
+      <span class="emergency-tag">
+        <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M8 2v12M2 8h12"/></svg>
+        Emergency:
+      </span>
+      {% for link in emergency_links %}
+      <a class="emergency-pill" href="{{ link.href }}">{{ link.label }}</a>
+      {% endfor %}
+    </nav>
+    {% endif %}
+  </section>
+
+  <hr class="home-divider">
+
+  <div class="section-label">Explore by Pillar &mdash; 10 Civilization Pillars</div>
+  <div class="catalog-grid">
+    {% for p in pillars %}
+    <a class="pillar-row" href="/topic/{{ p.slug }}">
+      <span class="pillar-icon" aria-hidden="true">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+          {% if p.slug == "medicine" %}
+          <path d="M8 2.5v11M2.5 8h11"/>
+          {% elif p.slug == "agriculture" %}
+          <path d="M8 2.2C5.2 6 3.5 8 3.5 10.2a4.5 4.5 0 0 0 9 0C12.5 8 10.8 6 8 2.2z"/>
+          {% elif p.slug == "shelter" %}
+          <path d="M2.5 7.5L8 2.5l5.5 5v6h-11v-6z"/>
+          {% elif p.slug == "energy" %}
+          <path d="M9 2L4 9h4l-1 5 5-7H8l1-5z"/>
+          {% elif p.slug == "engineering" %}
+          <circle cx="8" cy="8" r="2.8"/><path d="M8 2v2M8 12v2M2 8h2M12 8h2"/>
+          {% elif p.slug == "science" %}
+          <circle cx="8" cy="8" r="5.5"/><path d="M2.5 8h11M8 2.5a8 8 0 0 1 0 11M8 2.5a8 8 0 0 0 0 11"/>
+          {% elif p.slug == "computing" %}
+          <path d="M5.5 5L2.5 8l3 3M10.5 5l3 3-3 3M9 3.5l-2 9"/>
+          {% elif p.slug == "culture" %}
+          <path d="M3 3h4.5a1.5 1.5 0 0 1 1.5 1.5v8.5a1.5 1.5 0 0 0-1.5-1.5H3V3zM13 3H8.5A1.5 1.5 0 0 0 7 4.5v8.5a1.5 1.5 0 0 1 1.5-1.5H13V3z"/>
+          {% elif p.slug == "education" %}
+          <path d="M2 6.5L8 3.5l6 3-6 3-6-3zM4.5 8v3.5c0 1 1.6 1.8 3.5 1.8s3.5-.8 3.5-1.8V8"/>
+          {% else %}
+          <path d="M8 14s4.5-3.8 4.5-7.2A4.5 4.5 0 0 0 3.5 6.8C3.5 10.2 8 14 8 14z"/><circle cx="8" cy="6.8" r="1.4"/>
+          {% endif %}
+        </svg>
+      </span>
+      <span class="pillar-row-body">
+        <span class="pillar-row-head">
+          <span class="pillar-row-title">{{ p.title }}</span>
+          <span class="pillar-row-count">{{ p.doc_count }}</span>
+        </span>
+        <span class="pillar-row-sub">{{ p.description }}</span>
+      </span>
+    </a>
+    {% endfor %}
+  </div>
+</div>
 {% endblock %}
