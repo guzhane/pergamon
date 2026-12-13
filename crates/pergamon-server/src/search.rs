@@ -47,9 +47,16 @@ pub struct FederatedHit {
     pub href: String,
 }
 
+fn pack_doc_href(pack_id: &str, slug: &str, doc_type: DocType) -> String {
+    match doc_type {
+        DocType::Video => format!("/video/{pack_id}/{slug}"),
+        _ => format!("/read/{pack_id}/{slug}"),
+    }
+}
+
 impl FederatedHit {
     fn from_search_hit(pack: &MountedPack, hit: SearchHit) -> Self {
-        let href = format!("/read/{}/{}", pack.pack_id, hit.slug);
+        let href = pack_doc_href(&pack.pack_id, &hit.slug, hit.doc_type);
         Self {
             pack_id: pack.pack_id.clone(),
             pack_title: pack.reader.meta().title.clone(),
@@ -65,7 +72,7 @@ impl FederatedHit {
     }
 
     fn from_document(pack: &MountedPack, doc: DocumentRecord, score: f64) -> Self {
-        let href = format!("/read/{}/{}", pack.pack_id, doc.slug);
+        let href = pack_doc_href(&pack.pack_id, &doc.slug, doc.doc_type);
         Self {
             pack_id: pack.pack_id.clone(),
             pack_title: pack.reader.meta().title.clone(),
@@ -859,5 +866,53 @@ mod tests {
         let agri_hrefs: HashSet<&str> = agri_only.iter().map(|h| h.href.as_str()).collect();
         assert!(agri_hrefs.contains("/read/water-pack/biosand-manual"));
         assert!(agri_hrefs.contains(format!("/wiki/{}", wiki.article.slug).as_str()));
+    }
+
+    #[test]
+    fn video_hits_link_to_video_player_and_place_hits_link_to_reader() {
+        let guard = TempDirGuard::new("video_place_hrefs");
+        write_test_pack(
+            &guard.path.join("01-media.perg"),
+            "media-pack",
+            "Media & Places",
+            vec![
+                TestDoc {
+                    slug: "water-knot-video",
+                    title: "Water Knot Video Guide",
+                    doc_type: DocType::Video,
+                    body_text: "Spoken transcript showing how to tie a water knot.",
+                    taxa: &["engineering"],
+                },
+                TestDoc {
+                    slug: "spring-valley",
+                    title: "Spring Valley Water Source",
+                    doc_type: DocType::Place,
+                    body_text: "Fresh water spring located in Spring Valley.",
+                    taxa: &["water"],
+                },
+            ],
+        );
+
+        let registry = build_registry(&guard.path);
+        let hits = federated_search(
+            &registry,
+            &SearchParams {
+                q: "water".to_owned(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(hits.len(), 2);
+
+        let video_hit = hits
+            .iter()
+            .find(|h| h.slug == "water-knot-video")
+            .expect("video hit");
+        assert_eq!(video_hit.href, "/video/media-pack/water-knot-video");
+
+        let place_hit = hits
+            .iter()
+            .find(|h| h.slug == "spring-valley")
+            .expect("place hit");
+        assert_eq!(place_hit.href, "/read/media-pack/spring-valley");
     }
 }

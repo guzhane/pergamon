@@ -193,7 +193,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 - **Acceptance Criteria**:
   - Adds `< 30ms` overhead (or lazy-loads cleanly / server-renders within budget) and never links back to the same document.
 
-### `[ ]` PGM-307 — HTTP Range Media Streaming & Transcript-Synced Video Player
+### `[x]` PGM-307 — HTTP Range Media Streaming & Transcript-Synced Video Player
 - **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-301`, `PGM-207`
 - **Scope**: Implement zero-copy HTTP `206 Partial Content` streaming for companion `.media/` video files and a native HTML5 `<video>` viewer with clickable, search-highlighted VTT transcript sidebar (gracefully degrades to plain video + text transcript without JS).
 - **Acceptance Criteria**:
