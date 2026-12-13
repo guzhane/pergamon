@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod error;
+pub mod library;
 pub mod pack;
 pub mod taxonomy;
 

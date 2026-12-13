@@ -215,7 +215,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 
 ## Section 4 — Local State, Study Tools, Post-Collapse Authoring & Sneakernet Sync
 
-### `[ ]` PGM-401 — `library.db` WAL Schema & Optional Lightweight Local Profiles
+### `[x]` PGM-401 — `library.db` WAL Schema & Optional Lightweight Local Profiles
 - **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-301`
 - **Scope**: Implement `/data/library.db` (SQLite WAL) with schema for local profiles (username + optional Argon2id PIN/passphrase, HTTP-only session cookie), ensuring full open reading when signed out.
 - **Acceptance Criteria**:

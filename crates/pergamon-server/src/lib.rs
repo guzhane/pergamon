@@ -4,8 +4,10 @@ use std::sync::Arc;
 
 use pergamon_core::config::Config;
 use pergamon_core::error::Result;
+use pergamon_core::library::LibraryDb;
 use tokio::net::TcpListener;
 
+pub mod profiles_routes;
 pub mod registry;
 pub mod routes;
 pub mod search;
@@ -14,12 +16,14 @@ pub mod theme;
 /// Starts the Pergamon HTTP server with the given configuration and runs until `Ctrl+C`.
 pub async fn serve(cfg: Config) -> Result<()> {
     let registry = registry::PackRegistry::new(&cfg)?;
+    let library = Arc::new(LibraryDb::open(&cfg.storage.data_dir.join("library.db"))?);
     let bind_addr = cfg.server.bind.clone();
     let bind_port = cfg.server.port;
 
     let state = Arc::new(routes::AppState {
         config: cfg,
         registry,
+        library,
     });
     let router = routes::build_router(state);
 

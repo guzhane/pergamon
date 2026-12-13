@@ -15,9 +15,11 @@ use serde_json::json;
 
 use pergamon_core::config::Config;
 use pergamon_core::error::PergamonError;
+use pergamon_core::library::LibraryDb;
 use pergamon_core::pack::types::DocumentRecord;
 use pergamon_core::taxonomy::{CIVILIZATION_PILLARS, find_pillar};
 
+use crate::profiles_routes;
 use crate::registry::{MountedPack, PackRegistry};
 use crate::search::{self, FederatedHit, SearchParams};
 use crate::theme::{ARCHIVAL_CSS, LOGO_SVG, MANROPE_700_WOFF2, Theme};
@@ -29,6 +31,7 @@ const RELATED_LIMIT: usize = 6;
 pub struct AppState {
     pub config: Config,
     pub registry: PackRegistry,
+    pub library: Arc<LibraryDb>,
 }
 
 /// Builds the complete Pergamon HTTP router.
@@ -50,6 +53,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/admin", get(admin_handler))
         .route("/admin/rescan", post(admin_rescan_handler))
         .route("/health", get(health_handler))
+        .merge(profiles_routes::router())
         .with_state(state)
 }
 
@@ -57,6 +61,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 #[template(path = "home.html")]
 struct HomeTemplate {
     theme: Theme,
+    active_profile: Option<String>,
     total_documents: u64,
     pack_count: usize,
     emergency_links: Vec<EmergencyLinkView>,
@@ -79,6 +84,7 @@ struct PillarView {
 #[template(path = "search.html")]
 struct SearchTemplate {
     theme: Theme,
+    active_profile: Option<String>,
     query: String,
     selected_pack: String,
     selected_taxon: String,
@@ -134,6 +140,7 @@ impl DocCardView {
 #[template(path = "topic.html")]
 struct TopicTemplate {
     theme: Theme,
+    active_profile: Option<String>,
     title: String,
     description: String,
     subtopics: Vec<SubtopicView>,
@@ -154,6 +161,7 @@ struct SubtopicView {
 #[template(path = "read.html")]
 struct ReadTemplate {
     theme: Theme,
+    active_profile: Option<String>,
     pack_id: String,
     pack_title: String,
     pack_license: String,
@@ -197,6 +205,7 @@ impl ChapterLinkView {
 #[template(path = "admin.html")]
 struct AdminTemplate {
     theme: Theme,
+    active_profile: Option<String>,
     pack_count: usize,
     total_documents: u64,
     profile: String,
@@ -240,6 +249,7 @@ struct ThemeQueryParams {
 
 async fn home_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let theme = theme_from_headers(&headers);
+    let active_profile = profiles_routes::active_profile_name(&state, &headers);
     let packs = state.registry.list_packs();
     let total_documents = state.registry.total_documents();
 
@@ -272,6 +282,7 @@ async fn home_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
 
     render_template(&HomeTemplate {
         theme,
+        active_profile,
         total_documents,
         pack_count: packs.len(),
         emergency_links,
@@ -285,6 +296,7 @@ async fn search_handler(
     Query(params): Query<SearchQueryParams>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
+    let active_profile = profiles_routes::active_profile_name(&state, &headers);
     let pack_opt = non_empty(&params.pack);
     let taxon_opt = non_empty(&params.taxon);
     let doc_type_opt = non_empty(&params.doc_type)
@@ -316,6 +328,7 @@ async fn search_handler(
 
     render_template(&SearchTemplate {
         theme,
+        active_profile,
         query: params.q,
         selected_pack: params.pack,
         selected_taxon: params.taxon,
@@ -332,6 +345,7 @@ async fn topic_handler(
     Query(query): Query<TopicQueryParams>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
+    let active_profile = profiles_routes::active_profile_name(&state, &headers);
     let slug = raw_slug.trim_matches('/');
     let page = query.page.unwrap_or(1).max(1);
     let offset = (page - 1).saturating_mul(TOPIC_PAGE_SIZE);
@@ -382,6 +396,7 @@ async fn topic_handler(
 
     render_template(&TopicTemplate {
         theme,
+        active_profile,
         title,
         description,
         subtopics,
@@ -400,6 +415,7 @@ async fn read_handler(
     Path((pack_id, slug)): Path<(String, String)>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
+    let active_profile = profiles_routes::active_profile_name(&state, &headers);
     let Some(pack) = state.registry.get(&pack_id) else {
         return not_found_response("Pack not found");
     };
@@ -440,6 +456,7 @@ async fn read_handler(
 
     render_template(&ReadTemplate {
         theme,
+        active_profile,
         pack_id: pack.pack_id,
         pack_title: meta.title.clone(),
         pack_license: meta.license.clone(),
@@ -600,6 +617,7 @@ async fn theme_handler(headers: HeaderMap, Query(params): Query<ThemeQueryParams
 
 async fn admin_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let theme = theme_from_headers(&headers);
+    let active_profile = profiles_routes::active_profile_name(&state, &headers);
     let mounted = state.registry.list_packs();
     let total_documents = state.registry.total_documents();
 
@@ -621,6 +639,7 @@ async fn admin_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -
 
     render_template(&AdminTemplate {
         theme,
+        active_profile,
         pack_count: mounted.len(),
         total_documents,
         profile: state.config.profile.to_string(),
@@ -666,9 +685,18 @@ fn internal_error_response(err: &PergamonError) -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
 }
 
-fn theme_from_headers(headers: &HeaderMap) -> Theme {
-    let cookie_header = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
-    Theme::from_cookie_header(cookie_header)
+pub(crate) fn theme_from_headers(headers: &HeaderMap) -> Theme {
+    let combined = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect::<Vec<_>>()
+        .join("; ");
+    if combined.is_empty() {
+        Theme::default()
+    } else {
+        Theme::from_cookie_header(Some(&combined))
+    }
 }
 
 fn non_empty(s: &str) -> Option<String> {
@@ -1023,11 +1051,15 @@ mod tests {
 
     async fn send_http(addr: std::net::SocketAddr, request: &str) -> HttpResponse {
         let mut stream = TcpStream::connect(addr).await.expect("connect to server");
+        let wire_request = if request.to_ascii_lowercase().contains("\r\nconnection:") {
+            request.to_owned()
+        } else {
+            request.replacen("\r\n\r\n", "\r\nConnection: close\r\n\r\n", 1)
+        };
         stream
-            .write_all(request.as_bytes())
+            .write_all(wire_request.as_bytes())
             .await
             .expect("write request");
-        stream.shutdown().await.expect("shutdown write half");
 
         let mut buf = Vec::new();
         stream.read_to_end(&mut buf).await.expect("read response");
@@ -1157,14 +1189,19 @@ mod tests {
     async fn spawn_test_server(dir: &Path) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
         let mut cfg = Config::default();
         cfg.storage.packs_dir = dir.to_path_buf();
+        cfg.storage.data_dir = dir.join("data");
         cfg.storage.sqlite_cache_kb = Some(512);
         cfg.storage.block_lru_mb = Some(1);
         cfg.storage.max_open_packs = Some(10);
 
         let registry = PackRegistry::new(&cfg).expect("create registry");
+        let library = Arc::new(
+            LibraryDb::open(&cfg.storage.data_dir.join("library.db")).expect("open library.db"),
+        );
         let state = Arc::new(AppState {
             config: cfg,
             registry,
+            library,
         });
         let router = build_router(state);
 
@@ -1330,5 +1367,223 @@ mod tests {
 
         let no_h1 = "<h2>Section</h2><p>Body</p>";
         assert_eq!(strip_leading_matching_h1(no_h1, "Section"), no_h1);
+    }
+
+    fn extract_cookie_pair(set_cookie: &str) -> String {
+        set_cookie
+            .split(';')
+            .next()
+            .expect("cookie pair")
+            .trim()
+            .to_owned()
+    }
+
+    async fn post_form(
+        addr: std::net::SocketAddr,
+        path: &str,
+        body: &str,
+        cookie: Option<&str>,
+    ) -> HttpResponse {
+        let mut req = format!(
+            "POST {path} HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\n\
+             Content-Length: {}\r\n",
+            body.len()
+        );
+        if let Some(c) = cookie {
+            req.push_str(&format!("Cookie: {c}\r\n"));
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        send_http(addr, &req).await
+    }
+
+    #[tokio::test]
+    async fn local_profiles_flow_and_open_reading_when_signed_out() {
+        let guard = TempDirGuard::new("profiles");
+        build_two_test_packs(&guard.path);
+        let (addr, server_task) = spawn_test_server(&guard.path).await;
+
+        // 1. Open reading works completely when signed out.
+        let read = send_http(
+            addr,
+            "GET /read/med-pack/wound-irrigation HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(read.status, 200);
+        assert!(
+            read.body_str()
+                .contains("Use clean boiled water for wound irrigation.")
+        );
+        assert!(read.body_str().contains("href=\"/profiles\""));
+
+        let profiles_anon =
+            send_http(addr, "GET /profiles HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert_eq!(profiles_anon.status, 200);
+        assert!(
+            profiles_anon
+                .body_str()
+                .contains("Anonymous / Open Reading")
+        );
+        assert!(!profiles_anon.body_str().contains("<script"));
+
+        // 2. Create PIN-protected profile -> sets HttpOnly SameSite=Lax cookie and redirects.
+        let create = post_form(
+            addr,
+            "/profiles/create",
+            "username=Ada&display_name=Ada+Lovelace&pin=secret42",
+            None,
+        )
+        .await;
+        assert_eq!(create.status, 303);
+        assert_eq!(create.header("location"), Some("/profiles"));
+        let set_cookie = create.header("set-cookie").expect("session set-cookie");
+        assert!(set_cookie.starts_with("pergamon_session="));
+        assert!(set_cookie.contains("Path=/"));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Lax"));
+        assert!(set_cookie.contains("Max-Age=2592000"));
+        let cookie_pair = extract_cookie_pair(set_cookie);
+
+        // 3. Follow redirect with cookie -> signed in as Ada Lovelace.
+        let profiles_signed = send_http(
+            addr,
+            &format!("GET /profiles HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie_pair}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(profiles_signed.status, 200);
+        assert!(profiles_signed.body_str().contains("Ada Lovelace"));
+        assert!(profiles_signed.body_str().contains("@ada"));
+        assert!(profiles_signed.body_str().contains("Signed in"));
+
+        // Home page also reflects active profile in Settings dropdown.
+        let home_signed = send_http(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie_pair}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(home_signed.status, 200);
+        assert!(home_signed.body_str().contains("Ada Lovelace"));
+
+        // 4. Duplicate username is rejected cleanly.
+        let dup = post_form(
+            addr,
+            "/profiles/create",
+            "username=ada&display_name=Other&pin=",
+            None,
+        )
+        .await;
+        assert_eq!(dup.status, 409);
+        assert!(dup.body_str().contains("already taken"));
+
+        // 5. Logout revokes session in DB and clears cookie.
+        let logout = post_form(addr, "/profiles/logout", "", Some(&cookie_pair)).await;
+        assert_eq!(logout.status, 303);
+        assert_eq!(logout.header("location"), Some("/profiles"));
+        let clear_cookie = logout.header("set-cookie").expect("clear set-cookie");
+        assert!(clear_cookie.contains("pergamon_session="));
+        assert!(clear_cookie.contains("Max-Age=0"));
+
+        // Even replaying the old cookie now sees Anonymous / Open Reading.
+        let after_logout = send_http(
+            addr,
+            &format!("GET /profiles HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie_pair}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(after_logout.status, 200);
+        assert!(after_logout.body_str().contains("Anonymous / Open Reading"));
+
+        // 6. Wrong PIN is rejected without setting a session cookie.
+        let bad_login = post_form(addr, "/profiles/login", "username=ada&pin=wrong", None).await;
+        assert_eq!(bad_login.status, 401);
+        assert!(bad_login.header("set-cookie").is_none());
+        assert!(bad_login.body_str().contains("Invalid username or PIN"));
+
+        // 7. Correct PIN logs in again.
+        let good_login =
+            post_form(addr, "/profiles/login", "username=ada&pin=secret42", None).await;
+        assert_eq!(good_login.status, 303);
+        assert_eq!(good_login.header("location"), Some("/profiles"));
+        let new_cookie = extract_cookie_pair(good_login.header("set-cookie").expect("new cookie"));
+        assert_ne!(new_cookie, cookie_pair);
+
+        let signed_again = send_http(
+            addr,
+            &format!("GET /profiles HTTP/1.1\r\nHost: localhost\r\nCookie: {new_cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(signed_again.status, 200);
+        assert!(signed_again.body_str().contains("Signed in"));
+        assert!(signed_again.body_str().contains("Ada Lovelace"));
+
+        // 8. PIN-less profile creation while signed in revokes the previous session.
+        let create_open = post_form(
+            addr,
+            "/profiles/create",
+            "username=guest_reader&display_name=Guest+Reader&pin=",
+            Some(&new_cookie),
+        )
+        .await;
+        assert_eq!(create_open.status, 303);
+        let created_guest_cookie = extract_cookie_pair(
+            create_open
+                .header("set-cookie")
+                .expect("created guest cookie"),
+        );
+
+        // Previous session (`new_cookie`) must now be revoked in DB.
+        let old_session_check = send_http(
+            addr,
+            &format!("GET /profiles HTTP/1.1\r\nHost: localhost\r\nCookie: {new_cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(old_session_check.status, 200);
+        assert!(
+            old_session_check
+                .body_str()
+                .contains("Anonymous / Open Reading")
+        );
+
+        // Switching via one-click login also revokes the prior session (`created_guest_cookie`).
+        let switch_open = post_form(
+            addr,
+            "/profiles/login",
+            "username=guest_reader",
+            Some(&created_guest_cookie),
+        )
+        .await;
+        assert_eq!(switch_open.status, 303);
+        let guest_cookie =
+            extract_cookie_pair(switch_open.header("set-cookie").expect("guest cookie"));
+
+        let revoked_guest_check = send_http(
+            addr,
+            &format!(
+                "GET /profiles HTTP/1.1\r\nHost: localhost\r\nCookie: {created_guest_cookie}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(revoked_guest_check.status, 200);
+        assert!(
+            revoked_guest_check
+                .body_str()
+                .contains("Anonymous / Open Reading")
+        );
+
+        // Multiple pergamon_session cookies: stale token first, active token second still resolves.
+        let guest_page = send_http(
+            addr,
+            &format!(
+                "GET /profiles HTTP/1.1\r\nHost: localhost\r\nCookie: pergamon_session=stale_tok\r\nCookie: {guest_cookie}; pergamon_theme=dark\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(guest_page.status, 200);
+        assert!(guest_page.body_str().contains("Guest Reader"));
+        assert!(guest_page.body_str().contains("Quick switch"));
+        assert!(guest_page.body_str().contains("theme-dark"));
+
+        server_task.abort();
     }
 }

@@ -48,6 +48,14 @@
               <a class="theme-opt{% if theme.as_str() == "eink" %} is-active{% endif %}" href="/theme?mode=eink"{% if theme.as_str() == "eink" %} aria-current="true"{% endif %}>E-Ink</a>
             </div>
             <hr class="dropdown-divider">
+            <a class="dropdown-item" href="/profiles">
+              <span>Profiles</span>
+              {% if let Some(name) = active_profile %}
+              <span class="dropdown-meta">{{ name }}</span>
+              {% else %}
+              <span class="dropdown-meta">Open</span>
+              {% endif %}
+            </a>
             <a class="dropdown-item" href="/admin">
               <span>System &amp; Mounted Packs</span>
             </a>

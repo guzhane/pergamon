@@ -356,6 +356,15 @@ body.is-home .top-search {
   text-decoration: none;
 }
 .dropdown-item:hover { background: var(--surface-subtle); color: var(--ink); }
+.dropdown-meta {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--ink-muted);
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 /* ==========================================================================
    LAYOUT SHELLS
@@ -869,6 +878,118 @@ a.pill:hover {
 .metric-sub { font-size: 0.8125rem; color: var(--ink-secondary); margin-top: 4px; }
 
 /* ==========================================================================
+   LOCAL PROFILES
+   ========================================================================== */
+.form-alert {
+  padding: 12px 16px;
+  margin-bottom: 18px;
+  background: var(--emergency-soft);
+  border: 1px solid var(--emergency-border);
+  border-radius: var(--radius-sm);
+  color: var(--emergency);
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+
+.profile-status-card {
+  margin-bottom: 20px;
+}
+
+.profile-status-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.profile-active-name {
+  font-size: 1.125rem;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.profile-active-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+  font-size: 0.8125rem;
+  color: var(--ink-secondary);
+}
+
+.profile-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+  align-items: start;
+}
+
+.profile-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+.profile-row:last-child { border-bottom: none; padding-bottom: 0; }
+.profile-row-info { min-width: 0; }
+.profile-row-title { font-weight: 600; color: var(--ink); font-size: 0.9375rem; }
+.profile-row-meta { font-size: 0.75rem; color: var(--ink-muted); margin-top: 2px; }
+
+.profile-login-inline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.profile-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.form-label {
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.form-hint {
+  font-size: 0.75rem;
+  color: var(--ink-muted);
+}
+
+.text-input {
+  width: 100%;
+  padding: 8px 11px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 0.875rem;
+}
+.text-input:focus {
+  background: var(--surface);
+  border-color: var(--accent);
+}
+.text-input-sm {
+  width: 112px;
+  padding: 5px 8px;
+  font-size: 0.8125rem;
+}
+
+/* ==========================================================================
    FOOTER & PRINT FOOTER
    ========================================================================== */
 .site-footer {
@@ -902,6 +1023,7 @@ a.pill:hover {
   .hero-title { font-size: 1.875rem; }
   .catalog-grid { grid-template-columns: minmax(0, 1fr); }
   .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .profile-grid { grid-template-columns: minmax(0, 1fr); }
   .reader-sheet { padding: 22px 18px 28px; }
 }
 

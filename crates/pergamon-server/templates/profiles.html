@@ -1,0 +1,134 @@
+{% extends "base.html" %}
+
+{% block title %}Local Profiles · Pergamon{% endblock %}
+
+{% block content %}
+<div class="wrap">
+  <div class="page-head">
+    <div>
+      <h1 class="page-title">Local Profiles</h1>
+      <p class="page-sub">Optional local accounts stored on this device. Reading, search, and topic browsing always stay open without signing in.</p>
+    </div>
+    <a class="btn btn-sm" href="/">&larr; Back to Library</a>
+  </div>
+
+  {% if let Some(err) = error %}
+  <div class="form-alert" role="alert">{{ err }}</div>
+  {% endif %}
+
+  <div class="card profile-status-card">
+    <div class="section-label">Current Session</div>
+    {% if let Some(profile) = current %}
+    <div class="profile-status-row">
+      <div>
+        <div class="profile-active-name">{{ profile.display_name }}</div>
+        <div class="profile-active-meta">
+          <span class="mono">@{{ profile.username }}</span>
+          {% if profile.has_pin %}
+          <span class="pill">PIN protected</span>
+          {% else %}
+          <span class="pill">Quick switch</span>
+          {% endif %}
+          <span class="pill pill-ok">Signed in</span>
+        </div>
+      </div>
+      <form action="/profiles/logout" method="post">
+        <button type="submit" class="btn btn-sm">Sign Out</button>
+      </form>
+    </div>
+    {% else %}
+    <div class="profile-status-row">
+      <div>
+        <div class="profile-active-name">Anonymous / Open Reading</div>
+        <p class="page-sub">You are browsing without a profile. Sign in or create a local profile below to save personal bookmarks, progress, and notes.</p>
+      </div>
+      <span class="pill">Open Access</span>
+    </div>
+    {% endif %}
+  </div>
+
+  <div class="profile-grid">
+    <section class="card" aria-labelledby="existing-profiles-heading">
+      <div class="section-label" id="existing-profiles-heading">Existing Local Profiles</div>
+      {% if profiles.is_empty() %}
+      <p class="empty-state" style="padding: 8px 0;">No local profiles yet. Create one to keep personal reading state on this device.</p>
+      {% else %}
+      {% for p in profiles %}
+      <div class="profile-row">
+        <div class="profile-row-info">
+          <div class="profile-row-title">{{ p.display_name }}</div>
+          <div class="profile-row-meta">
+            <span class="mono">@{{ p.username }}</span>
+            {% if p.has_pin %}
+            &middot; PIN protected
+            {% else %}
+            &middot; No PIN
+            {% endif %}
+          </div>
+        </div>
+
+        {% if let Some(cur) = current %}
+          {% if cur.profile_id == p.profile_id %}
+          <span class="pill pill-ok">Active</span>
+          {% else if p.has_pin %}
+          <form action="/profiles/login" method="post" class="profile-login-inline">
+            <input type="hidden" name="username" value="{{ p.username }}">
+            <label for="pin-{{ p.username }}" class="sr-only">PIN for {{ p.display_name }}</label>
+            <input id="pin-{{ p.username }}" type="password" name="pin" class="text-input text-input-sm" maxlength="256" placeholder="PIN" required autocomplete="current-password">
+            <button type="submit" class="btn btn-sm">Switch</button>
+          </form>
+          {% else %}
+          <form action="/profiles/login" method="post">
+            <input type="hidden" name="username" value="{{ p.username }}">
+            <button type="submit" class="btn btn-sm">Switch</button>
+          </form>
+          {% endif %}
+        {% else %}
+          {% if p.has_pin %}
+          <form action="/profiles/login" method="post" class="profile-login-inline">
+            <input type="hidden" name="username" value="{{ p.username }}">
+            <label for="pin-{{ p.username }}" class="sr-only">PIN for {{ p.display_name }}</label>
+            <input id="pin-{{ p.username }}" type="password" name="pin" class="text-input text-input-sm" maxlength="256" placeholder="PIN" required autocomplete="current-password">
+            <button type="submit" class="btn btn-sm">Sign In</button>
+          </form>
+          {% else %}
+          <form action="/profiles/login" method="post">
+            <input type="hidden" name="username" value="{{ p.username }}">
+            <button type="submit" class="btn btn-sm">Sign In</button>
+          </form>
+          {% endif %}
+        {% endif %}
+      </div>
+      {% endfor %}
+      {% endif %}
+    </section>
+
+    <section class="card" aria-labelledby="create-profile-heading">
+      <div class="section-label" id="create-profile-heading">Create Local Profile</div>
+      <form action="/profiles/create" method="post" class="profile-form">
+        <div class="form-field">
+          <label class="form-label" for="create-username">Username</label>
+          <input id="create-username" name="username" type="text" class="text-input" required maxlength="32" pattern="[A-Za-z0-9_-]{1,32}" placeholder="e.g. ada" autocomplete="username">
+          <span class="form-hint">1&ndash;32 ASCII letters, digits, hyphens, or underscores.</span>
+        </div>
+
+        <div class="form-field">
+          <label class="form-label" for="create-display-name">Display Name</label>
+          <input id="create-display-name" name="display_name" type="text" class="text-input" maxlength="80" placeholder="e.g. Ada Lovelace">
+          <span class="form-hint">Optional. Defaults to your username if left blank.</span>
+        </div>
+
+        <div class="form-field">
+          <label class="form-label" for="create-pin">PIN or Passphrase (optional)</label>
+          <input id="create-pin" name="pin" type="password" class="text-input" maxlength="256" autocomplete="new-password" placeholder="Leave blank for one-click switching">
+          <span class="form-hint">Hashed locally with Argon2id. Never leaves this device.</span>
+        </div>
+
+        <div>
+          <button type="submit" class="btn btn-primary">Create Profile</button>
+        </div>
+      </form>
+    </section>
+  </div>
+</div>
+{% endblock %}
