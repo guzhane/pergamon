@@ -1,28 +1,32 @@
 //! Stack Exchange XML dump Q&A builder (`build stackexchange`, PGM-206).
 //!
 //! Streams `Posts.xml` (and an optional sibling `Comments.xml`) from a Stack
-//! Exchange data dump, groups each question with its highest-ranked answers and
-//! top comments, distills the HTML bodies, and writes `DocType::Qa` documents
-//! into a `.perg` pack.
+//! Exchange data dump through a temporary RAII-cleaned on-disk partitioned
+//! staging directory, groups each question with its highest-ranked answers and
+//! top comments regardless of XML element ordering, distills the HTML bodies,
+//! and streams `DocType::Qa` documents one question at a time into `PackWriter`.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::BufReader;
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use pergamon_core::error::{PergamonError, Result};
-use pergamon_core::pack::types::{ContentFormat, DocType, DocumentInput, PackMetaInput};
+use pergamon_core::pack::types::{ContentFormat, DocType, DocumentInput, MediaTier, PackMetaInput};
 use pergamon_core::pack::writer::PackWriter;
 use pergamon_core::taxonomy::classify_taxonomy;
 
 use crate::builder::{
-    BuildOptions, BuildStats, extract_toc_from_html, slugify, summarize_plain_text, unique_slug,
+    BuildOptions, BuildStats, inject_heading_ids_and_extract_toc, slugify, summarize_plain_text,
+    unique_slug,
 };
-use crate::distill::distill_html;
+use crate::distill::distill_html_with_data_images;
 
 /// Maximum number of answers kept per question to keep packs compact.
 const MAX_ANSWERS_PER_QUESTION: usize = 8;
@@ -30,11 +34,52 @@ const MAX_ANSWERS_PER_QUESTION: usize = 8;
 /// Maximum number of highest-scored comments retained per post.
 const MAX_COMMENTS_PER_POST: usize = 5;
 
+/// Number of on-disk hash partitions used to bound memory during the question/answer/comment join.
+const NUM_PARTITIONS: usize = 32;
+
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard for the sibling on-disk staging directory. Always deleted on drop.
+struct StagingDirGuard {
+    path: PathBuf,
+}
+
+impl StagingDirGuard {
+    fn create_sibling(output_path: &Path) -> Result<Self> {
+        let pid = std::process::id();
+        let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut os = OsString::from(output_path.as_os_str());
+        os.push(format!(".se-staging-{pid}-{seq}.tmp"));
+        let path = PathBuf::from(os);
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    fn file_path(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn partition_for(id: i64) -> usize {
+    (id.unsigned_abs() % (NUM_PARTITIONS as u64)) as usize
+}
+
 /// Streams a Stack Exchange XML dump (`Posts.xml` + optional `Comments.xml`) into a `.perg` pack.
 ///
 /// `input_path` may be either a directory containing `Posts.xml` (and optionally
 /// `Comments.xml`) or a direct path to a `Posts.xml` file (in which case a sibling
 /// `Comments.xml` in the same directory is loaded if present).
+///
+/// Questions, answers, and comments are staged on disk in a sibling temporary directory
+/// (cleaned up via RAII on drop) so out-of-order and orphan answers never grow unbounded
+/// in RAM, and finished Q&A documents are streamed into `PackWriter` one question at a time.
 ///
 /// # Errors
 ///
@@ -48,65 +93,65 @@ pub fn build_stackexchange_pack(
 ) -> Result<BuildStats> {
     let BuildOptions {
         solid_block,
+        media_tier,
         default_taxonomy,
         max_documents,
-        ..
     } = options;
+    let allow_data_images = media_tier != MediaTier::Text;
     let language = meta.language.clone();
 
     let (posts_path, comments_path) = resolve_dump_paths(input_path)?;
-    let ParsedPosts {
-        questions,
-        mut answers_by_parent,
-        skipped_rows,
-    } = parse_posts_xml(&posts_path, max_documents)?;
+    let staging = StagingDirGuard::create_sibling(output_path)?;
 
-    let mut kept_answers_by_question: HashMap<i64, (usize, Vec<Answer>)> =
-        HashMap::with_capacity(questions.len());
-    let mut relevant_post_ids: HashSet<i64> = HashSet::with_capacity(questions.len() * 2);
+    // Phase 1: stream Posts.xml into on-disk hash partitions (1 XML row in RAM at a time).
+    let skipped_rows = stage_posts_xml(&posts_path, &staging, max_documents)?;
 
-    for question in &questions {
-        relevant_post_ids.insert(question.id);
-        let ParentAnswers {
-            total_count,
-            mut answers,
-        } = answers_by_parent.remove(&question.id).unwrap_or_default();
-        sort_answers(&mut answers, question.accepted_answer_id);
-        answers.truncate(MAX_ANSWERS_PER_QUESTION);
-        for answer in &answers {
-            relevant_post_ids.insert(answer.id);
-        }
-        kept_answers_by_question.insert(question.id, (total_count, answers));
+    // Phase 2: join answers per partition on disk, discarding orphans without allocating bodies
+    // and retaining only top-MAX_ANSWERS_PER_QUESTION per question.
+    let track_comments = comments_path.is_some();
+    let mut relevant_post_to_bucket: HashMap<i64, u8> = HashMap::new();
+    for bucket in 0..NUM_PARTITIONS {
+        join_partition_answers(
+            &staging,
+            bucket,
+            track_comments.then_some(&mut relevant_post_to_bucket),
+        )?;
     }
-    drop(answers_by_parent);
 
-    let comments_by_post = match comments_path {
-        Some(path) if !relevant_post_ids.is_empty() => {
-            parse_comments_xml(&path, &relevant_post_ids)?
-        }
-        _ => HashMap::new(),
-    };
+    // Phase 3: stream Comments.xml into per-question-bucket files, dropping irrelevant posts.
+    if let Some(ref cpath) = comments_path
+        && !relevant_post_to_bucket.is_empty()
+    {
+        stage_comments_xml(cpath, &staging, &relevant_post_to_bucket)?;
+    }
+    drop(relevant_post_to_bucket);
 
+    // Phase 4: stream joined questions into PackWriter one question at a time.
     let mut writer = PackWriter::create(output_path, meta, solid_block)?;
-    let mut seen_slugs = HashSet::new();
-
-    for question in questions {
-        let (total_answer_count, answers) = kept_answers_by_question
-            .remove(&question.id)
-            .unwrap_or_else(|| (0, Vec::new()));
-        let doc = build_qa_document(
-            &question,
-            &answers,
-            total_answer_count,
-            &comments_by_post,
-            &language,
-            &default_taxonomy,
-            &mut seen_slugs,
-        );
-        writer.add_document(doc);
+    for bucket in 0..NUM_PARTITIONS {
+        let joined_path = staging.file_path(&format!("joined_{bucket}.bin"));
+        if !joined_path.is_file() {
+            continue;
+        }
+        let comments_by_post = load_partition_comments(&staging, bucket)?;
+        let mut reader = BufReader::new(File::open(&joined_path)?);
+        while let Some(joined) = read_framed_json::<JoinedQuestion, _>(&mut reader)? {
+            let doc = build_qa_document(
+                &joined.question,
+                &joined.answers,
+                joined.total_answer_count,
+                &comments_by_post,
+                &language,
+                &default_taxonomy,
+                allow_data_images,
+            );
+            writer.add_document(doc);
+        }
+        let _ = fs::remove_file(&joined_path);
     }
 
     let meta = writer.finish()?;
+    drop(staging);
     Ok(BuildStats {
         meta,
         blobs_stored: 0,
@@ -149,11 +194,13 @@ fn find_xml_file(dir: &Path, candidates: &[&str]) -> Option<PathBuf> {
 }
 
 // ---------------------------------------------------------------------------
-// Streaming XML parsing
+// Streaming XML parsing & on-disk partitioned staging
 // ---------------------------------------------------------------------------
 
+#[derive(Serialize, Deserialize)]
 struct Question {
     id: i64,
+    slug: String,
     title: String,
     body: String,
     tags: Vec<String>,
@@ -163,10 +210,18 @@ struct Question {
     published_year: Option<i64>,
 }
 
+#[derive(Serialize, Deserialize)]
 struct Answer {
     id: i64,
     body: String,
     score: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct JoinedQuestion {
+    question: Question,
+    total_answer_count: usize,
+    answers: Vec<Answer>,
 }
 
 struct Comment {
@@ -175,26 +230,72 @@ struct Comment {
     text: String,
 }
 
-#[derive(Default)]
-struct ParentAnswers {
-    total_count: usize,
-    answers: Vec<Answer>,
+struct AnswerRef {
+    id: i64,
+    score: i64,
+    body_offset: u64,
+    body_len: u32,
 }
 
-struct ParsedPosts {
-    questions: Vec<Question>,
-    answers_by_parent: HashMap<i64, ParentAnswers>,
-    skipped_rows: usize,
+struct QuestionSlot {
+    payload_offset: u64,
+    payload_len: u32,
+    accepted_answer_id: Option<i64>,
+    total_answer_count: usize,
+    top_answers: Vec<AnswerRef>,
 }
 
-fn parse_posts_xml(posts_path: &Path, max_documents: Option<usize>) -> Result<ParsedPosts> {
+fn open_partition_writer<'a>(
+    writers: &'a mut [Option<BufWriter<File>>],
+    staging: &StagingDirGuard,
+    prefix: &str,
+    bucket: usize,
+) -> Result<&'a mut BufWriter<File>> {
+    if writers[bucket].is_none() {
+        let path = staging.file_path(&format!("{prefix}_{bucket}.bin"));
+        writers[bucket] = Some(BufWriter::new(File::create(path)?));
+    }
+    Ok(writers[bucket].as_mut().expect("just initialized"))
+}
+
+fn write_framed_json<T: Serialize, W: Write>(writer: &mut W, value: &T) -> Result<()> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|err| PergamonError::InvalidPack(format!("staging serialize error: {err}")))?;
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| PergamonError::InvalidPack("staged record exceeds 4 GiB".into()))?;
+    writer.write_all(&len.to_le_bytes())?;
+    writer.write_all(&bytes)?;
+    Ok(())
+}
+
+fn read_framed_json<T: for<'de> Deserialize<'de>, R: Read>(reader: &mut R) -> Result<Option<T>> {
+    let mut len_buf = [0u8; 4];
+    match reader.read_exact(&mut len_buf) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(err) => return Err(err.into()),
+    }
+    let len = u32::from_le_bytes(len_buf) as usize;
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload)?;
+    let item = serde_json::from_slice(&payload)
+        .map_err(|err| PergamonError::InvalidPack(format!("staging deserialize error: {err}")))?;
+    Ok(Some(item))
+}
+
+fn stage_posts_xml(
+    posts_path: &Path,
+    staging: &StagingDirGuard,
+    max_documents: Option<usize>,
+) -> Result<usize> {
     let mut xml = Reader::from_reader(BufReader::new(File::open(posts_path)?));
     let mut buf = Vec::new();
-    let mut questions = Vec::new();
-    let mut kept_questions: HashMap<i64, Option<i64>> = HashMap::new();
-    let mut answers_by_parent: HashMap<i64, ParentAnswers> = HashMap::new();
+    let mut q_writers: Vec<Option<BufWriter<File>>> = (0..NUM_PARTITIONS).map(|_| None).collect();
+    let mut a_writers: Vec<Option<BufWriter<File>>> = (0..NUM_PARTITIONS).map(|_| None).collect();
+    let mut seen_slugs: HashSet<String> = HashSet::new();
+    let mut questions_staged = 0usize;
     let mut skipped_rows = 0usize;
-    let mut limit_reached = max_documents == Some(0);
+    let limit_is_zero = max_documents == Some(0);
 
     loop {
         match xml.read_event_into(&mut buf).map_err(xml_error)? {
@@ -202,32 +303,63 @@ fn parse_posts_xml(posts_path: &Path, max_documents: Option<usize>) -> Result<Pa
                 if start.name().as_ref() == b"row" =>
             {
                 match parse_post_row(start)? {
-                    ParsedRow::Question(q) => {
-                        if !limit_reached {
-                            let q_id = q.id;
-                            let accepted_id = q.accepted_answer_id;
-                            kept_questions.insert(q_id, accepted_id);
-                            if let Some(entry) = answers_by_parent.get_mut(&q_id) {
-                                sort_answers(&mut entry.answers, accepted_id);
-                                entry.answers.truncate(MAX_ANSWERS_PER_QUESTION);
+                    ParsedRow::Question(mut q) => {
+                        if max_documents.is_none_or(|limit| questions_staged < limit) {
+                            let base_slug = if q.title.chars().any(|c| c.is_ascii_alphanumeric()) {
+                                let s = slugify(&q.title);
+                                if s.is_empty() {
+                                    format!("question-{}", q.id)
+                                } else {
+                                    s
+                                }
+                            } else {
+                                format!("question-{}", q.id)
+                            };
+                            q.slug = unique_slug(&base_slug, &mut seen_slugs);
+
+                            let bucket = partition_for(q.id);
+                            let writer =
+                                open_partition_writer(&mut q_writers, staging, "q", bucket)?;
+                            let payload = serde_json::to_vec(&q).map_err(|err| {
+                                PergamonError::InvalidPack(format!(
+                                    "staging question encode: {err}"
+                                ))
+                            })?;
+                            let payload_len = u32::try_from(payload.len()).map_err(|_| {
+                                PergamonError::InvalidPack("staged question exceeds 4 GiB".into())
+                            })?;
+                            // Header: [q_id: i64][has_accepted: u8][accepted_id: i64][payload_len: u32]
+                            writer.write_all(&q.id.to_le_bytes())?;
+                            match q.accepted_answer_id {
+                                Some(aid) => {
+                                    writer.write_all(&[1u8])?;
+                                    writer.write_all(&aid.to_le_bytes())?;
+                                }
+                                None => {
+                                    writer.write_all(&[0u8])?;
+                                    writer.write_all(&0i64.to_le_bytes())?;
+                                }
                             }
-                            questions.push(q);
-                            if max_documents.is_some_and(|limit| questions.len() >= limit) {
-                                limit_reached = true;
-                                answers_by_parent
-                                    .retain(|parent_id, _| kept_questions.contains_key(parent_id));
-                            }
+                            writer.write_all(&payload_len.to_le_bytes())?;
+                            writer.write_all(&payload)?;
+                            questions_staged += 1;
                         }
                     }
                     ParsedRow::Answer { parent_id, answer } => {
-                        if !limit_reached || kept_questions.contains_key(&parent_id) {
-                            let entry = answers_by_parent.entry(parent_id).or_default();
-                            entry.total_count += 1;
-                            if let Some(&accepted_id) = kept_questions.get(&parent_id) {
-                                insert_bounded_answer(&mut entry.answers, answer, accepted_id);
-                            } else {
-                                entry.answers.push(answer);
-                            }
+                        if !limit_is_zero {
+                            let bucket = partition_for(parent_id);
+                            let writer =
+                                open_partition_writer(&mut a_writers, staging, "a", bucket)?;
+                            let body_bytes = answer.body.as_bytes();
+                            let body_len = u32::try_from(body_bytes.len()).map_err(|_| {
+                                PergamonError::InvalidPack("staged answer exceeds 4 GiB".into())
+                            })?;
+                            // Header: [parent_id: i64][answer_id: i64][score: i64][body_len: u32]
+                            writer.write_all(&parent_id.to_le_bytes())?;
+                            writer.write_all(&answer.id.to_le_bytes())?;
+                            writer.write_all(&answer.score.to_le_bytes())?;
+                            writer.write_all(&body_len.to_le_bytes())?;
+                            writer.write_all(body_bytes)?;
                         }
                     }
                     ParsedRow::Skipped => skipped_rows += 1,
@@ -239,33 +371,287 @@ fn parse_posts_xml(posts_path: &Path, max_documents: Option<usize>) -> Result<Pa
         buf.clear();
     }
 
-    Ok(ParsedPosts {
-        questions,
-        answers_by_parent,
-        skipped_rows,
-    })
+    for mut w in q_writers.into_iter().flatten() {
+        w.flush()?;
+    }
+    for mut w in a_writers.into_iter().flatten() {
+        w.flush()?;
+    }
+
+    Ok(skipped_rows)
 }
 
-fn insert_bounded_answer(
-    list: &mut Vec<Answer>,
-    candidate: Answer,
-    accepted_answer_id: Option<i64>,
-) {
-    let candidate_accepted = accepted_answer_id == Some(candidate.id);
-    if list.len() >= MAX_ANSWERS_PER_QUESTION && !candidate_accepted {
-        if let Some(worst) = list.last() {
-            let worst_accepted = accepted_answer_id == Some(worst.id);
-            if worst_accepted
-                || candidate.score < worst.score
-                || (candidate.score == worst.score && candidate.id >= worst.id)
-            {
-                return;
+fn join_partition_answers(
+    staging: &StagingDirGuard,
+    bucket: usize,
+    mut relevant_post_to_bucket: Option<&mut HashMap<i64, u8>>,
+) -> Result<()> {
+    let q_path = staging.file_path(&format!("q_{bucket}.bin"));
+    let a_path = staging.file_path(&format!("a_{bucket}.bin"));
+
+    if !q_path.is_file() {
+        let _ = fs::remove_file(&a_path);
+        return Ok(());
+    }
+
+    // 1. Index kept question headers in this partition (bodies stay on disk).
+    let mut q_index: HashMap<i64, QuestionSlot> = HashMap::new();
+    let mut q_order: Vec<i64> = Vec::new();
+    {
+        let mut q_reader = BufReader::new(File::open(&q_path)?);
+        let mut hdr = [0u8; 21];
+        loop {
+            match q_reader.read_exact(&mut hdr) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(err) => return Err(err.into()),
+            }
+            let q_id = i64::from_le_bytes(hdr[0..8].try_into().expect("8 bytes"));
+            let has_accepted = hdr[8] != 0;
+            let accepted_id =
+                has_accepted.then(|| i64::from_le_bytes(hdr[9..17].try_into().expect("8 bytes")));
+            let payload_len = u32::from_le_bytes(hdr[17..21].try_into().expect("4 bytes"));
+            let payload_offset = q_reader.stream_position()?;
+            q_reader.seek(SeekFrom::Current(i64::from(payload_len)))?;
+
+            q_order.push(q_id);
+            q_index.insert(
+                q_id,
+                QuestionSlot {
+                    payload_offset,
+                    payload_len,
+                    accepted_answer_id: accepted_id,
+                    total_answer_count: 0,
+                    top_answers: Vec::new(),
+                },
+            );
+        }
+    }
+
+    // 2. Stream answer headers in this partition; skip orphan answer bodies without allocating.
+    if a_path.is_file() {
+        let mut a_reader = BufReader::new(File::open(&a_path)?);
+        let mut hdr = [0u8; 28];
+        loop {
+            match a_reader.read_exact(&mut hdr) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(err) => return Err(err.into()),
+            }
+            let parent_id = i64::from_le_bytes(hdr[0..8].try_into().expect("8 bytes"));
+            let answer_id = i64::from_le_bytes(hdr[8..16].try_into().expect("8 bytes"));
+            let score = i64::from_le_bytes(hdr[16..24].try_into().expect("8 bytes"));
+            let body_len = u32::from_le_bytes(hdr[24..28].try_into().expect("4 bytes"));
+            let body_offset = a_reader.stream_position()?;
+            a_reader.seek(SeekFrom::Current(i64::from(body_len)))?;
+
+            if let Some(slot) = q_index.get_mut(&parent_id) {
+                slot.total_answer_count += 1;
+                insert_bounded_answer_ref(
+                    &mut slot.top_answers,
+                    AnswerRef {
+                        id: answer_id,
+                        score,
+                        body_offset,
+                        body_len,
+                    },
+                    slot.accepted_answer_id,
+                );
             }
         }
     }
+
+    // 3. Materialize joined questions sequentially onto disk, one question at a time.
+    let joined_path = staging.file_path(&format!("joined_{bucket}.bin"));
+    let mut joined_writer = BufWriter::new(File::create(&joined_path)?);
+    let mut q_file = File::open(&q_path)?;
+    let mut a_file = a_path.is_file().then(|| File::open(&a_path)).transpose()?;
+    let bucket_u8 = bucket as u8;
+
+    for q_id in q_order {
+        let Some(slot) = q_index.remove(&q_id) else {
+            continue;
+        };
+        q_file.seek(SeekFrom::Start(slot.payload_offset))?;
+        let mut q_buf = vec![0u8; slot.payload_len as usize];
+        q_file.read_exact(&mut q_buf)?;
+        let question: Question = serde_json::from_slice(&q_buf)
+            .map_err(|err| PergamonError::InvalidPack(format!("staging question decode: {err}")))?;
+
+        let mut answers = Vec::with_capacity(slot.top_answers.len());
+        if let Some(ref mut af) = a_file {
+            for aref in &slot.top_answers {
+                af.seek(SeekFrom::Start(aref.body_offset))?;
+                let mut a_buf = vec![0u8; aref.body_len as usize];
+                af.read_exact(&mut a_buf)?;
+                let body = String::from_utf8(a_buf)
+                    .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+                answers.push(Answer {
+                    id: aref.id,
+                    body,
+                    score: aref.score,
+                });
+            }
+        }
+
+        if let Some(ref mut map) = relevant_post_to_bucket {
+            map.insert(question.id, bucket_u8);
+            for answer in &answers {
+                map.insert(answer.id, bucket_u8);
+            }
+        }
+
+        write_framed_json(
+            &mut joined_writer,
+            &JoinedQuestion {
+                question,
+                total_answer_count: slot.total_answer_count,
+                answers,
+            },
+        )?;
+    }
+    joined_writer.flush()?;
+
+    drop(q_file);
+    drop(a_file);
+    let _ = fs::remove_file(&q_path);
+    let _ = fs::remove_file(&a_path);
+    Ok(())
+}
+
+fn insert_bounded_answer_ref(
+    list: &mut Vec<AnswerRef>,
+    candidate: AnswerRef,
+    accepted_answer_id: Option<i64>,
+) {
+    let candidate_accepted = accepted_answer_id == Some(candidate.id);
+    if list.len() >= MAX_ANSWERS_PER_QUESTION
+        && !candidate_accepted
+        && let Some(worst) = list.last()
+    {
+        let worst_accepted = accepted_answer_id == Some(worst.id);
+        if worst_accepted
+            || candidate.score < worst.score
+            || (candidate.score == worst.score && candidate.id >= worst.id)
+        {
+            return;
+        }
+    }
     list.push(candidate);
-    sort_answers(list, accepted_answer_id);
+    list.sort_by(|a, b| {
+        let a_accepted = accepted_answer_id == Some(a.id);
+        let b_accepted = accepted_answer_id == Some(b.id);
+        b_accepted
+            .cmp(&a_accepted)
+            .then_with(|| b.score.cmp(&a.score))
+            .then_with(|| a.id.cmp(&b.id))
+    });
     list.truncate(MAX_ANSWERS_PER_QUESTION);
+}
+
+fn stage_comments_xml(
+    comments_path: &Path,
+    staging: &StagingDirGuard,
+    relevant_post_to_bucket: &HashMap<i64, u8>,
+) -> Result<()> {
+    let mut xml = Reader::from_reader(BufReader::new(File::open(comments_path)?));
+    let mut buf = Vec::new();
+    let mut c_writers: Vec<Option<BufWriter<File>>> = (0..NUM_PARTITIONS).map(|_| None).collect();
+
+    loop {
+        match xml.read_event_into(&mut buf).map_err(xml_error)? {
+            Event::Empty(ref start) | Event::Start(ref start)
+                if start.name().as_ref() == b"row" =>
+            {
+                let mut comment_id: i64 = 0;
+                let mut post_id: Option<i64> = None;
+                let mut score: i64 = 0;
+                let mut text = String::new();
+
+                for attr in start.attributes() {
+                    let attr = attr.map_err(xml_error)?;
+                    let value = attr.unescape_value().map_err(xml_error)?;
+                    match attr.key.as_ref() {
+                        b"Id" => comment_id = value.trim().parse().unwrap_or(0),
+                        b"PostId" => post_id = value.trim().parse().ok(),
+                        b"Score" => score = value.trim().parse().unwrap_or(0),
+                        b"Text" => text = value.into_owned(),
+                        _ => {}
+                    }
+                }
+
+                let trimmed_text = text.trim();
+                if let Some(pid) = post_id
+                    && !trimmed_text.is_empty()
+                    && let Some(&q_bucket) = relevant_post_to_bucket.get(&pid)
+                {
+                    let writer =
+                        open_partition_writer(&mut c_writers, staging, "c", usize::from(q_bucket))?;
+                    let text_bytes = trimmed_text.as_bytes();
+                    let text_len = u32::try_from(text_bytes.len()).map_err(|_| {
+                        PergamonError::InvalidPack("staged comment exceeds 4 GiB".into())
+                    })?;
+                    writer.write_all(&pid.to_le_bytes())?;
+                    writer.write_all(&comment_id.to_le_bytes())?;
+                    writer.write_all(&score.to_le_bytes())?;
+                    writer.write_all(&text_len.to_le_bytes())?;
+                    writer.write_all(text_bytes)?;
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    for mut w in c_writers.into_iter().flatten() {
+        w.flush()?;
+    }
+    Ok(())
+}
+
+fn load_partition_comments(
+    staging: &StagingDirGuard,
+    bucket: usize,
+) -> Result<HashMap<i64, Vec<Comment>>> {
+    let c_path = staging.file_path(&format!("c_{bucket}.bin"));
+    if !c_path.is_file() {
+        return Ok(HashMap::new());
+    }
+
+    let mut comments_by_post: HashMap<i64, Vec<Comment>> = HashMap::new();
+    {
+        let mut reader = BufReader::new(File::open(&c_path)?);
+        let mut hdr = [0u8; 28];
+        loop {
+            match reader.read_exact(&mut hdr) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(err) => return Err(err.into()),
+            }
+            let post_id = i64::from_le_bytes(hdr[0..8].try_into().expect("8 bytes"));
+            let comment_id = i64::from_le_bytes(hdr[8..16].try_into().expect("8 bytes"));
+            let score = i64::from_le_bytes(hdr[16..24].try_into().expect("8 bytes"));
+            let text_len = u32::from_le_bytes(hdr[24..28].try_into().expect("4 bytes"));
+
+            let mut text_buf = vec![0u8; text_len as usize];
+            reader.read_exact(&mut text_buf)?;
+            let text = String::from_utf8(text_buf)
+                .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+
+            let entry = comments_by_post.entry(post_id).or_default();
+            insert_bounded_comment(
+                entry,
+                Comment {
+                    id: comment_id,
+                    score,
+                    text,
+                },
+            );
+        }
+    }
+    let _ = fs::remove_file(&c_path);
+    Ok(comments_by_post)
 }
 
 enum ParsedRow {
@@ -336,6 +722,7 @@ fn parse_post_row(start: &BytesStart<'_>) -> Result<ParsedRow> {
             let tags = parse_tags(&raw_tags);
             Ok(ParsedRow::Question(Question {
                 id,
+                slug: String::new(),
                 title,
                 body,
                 tags,
@@ -358,84 +745,17 @@ fn parse_post_row(start: &BytesStart<'_>) -> Result<ParsedRow> {
     }
 }
 
-fn parse_comments_xml(
-    comments_path: &Path,
-    relevant_post_ids: &HashSet<i64>,
-) -> Result<HashMap<i64, Vec<Comment>>> {
-    let mut xml = Reader::from_reader(BufReader::new(File::open(comments_path)?));
-    let mut buf = Vec::new();
-    let mut comments_by_post: HashMap<i64, Vec<Comment>> = HashMap::new();
-
-    loop {
-        match xml.read_event_into(&mut buf).map_err(xml_error)? {
-            Event::Empty(ref start) | Event::Start(ref start)
-                if start.name().as_ref() == b"row" =>
-            {
-                let mut comment_id: i64 = 0;
-                let mut post_id: Option<i64> = None;
-                let mut score: i64 = 0;
-                let mut text = String::new();
-
-                for attr in start.attributes() {
-                    let attr = attr.map_err(xml_error)?;
-                    let value = attr.unescape_value().map_err(xml_error)?;
-                    match attr.key.as_ref() {
-                        b"Id" => comment_id = value.trim().parse().unwrap_or(0),
-                        b"PostId" => post_id = value.trim().parse().ok(),
-                        b"Score" => score = value.trim().parse().unwrap_or(0),
-                        b"Text" => text = value.into_owned(),
-                        _ => {}
-                    }
-                }
-
-                let trimmed_text = text.trim();
-                if let Some(pid) = post_id {
-                    if !trimmed_text.is_empty() && relevant_post_ids.contains(&pid) {
-                        let entry = comments_by_post.entry(pid).or_default();
-                        insert_bounded_comment(
-                            entry,
-                            Comment {
-                                id: comment_id,
-                                score,
-                                text: trimmed_text.to_string(),
-                            },
-                        );
-                    }
-                }
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-        buf.clear();
-    }
-
-    Ok(comments_by_post)
-}
-
 fn insert_bounded_comment(list: &mut Vec<Comment>, candidate: Comment) {
-    if list.len() >= MAX_COMMENTS_PER_POST {
-        if let Some(worst) = list.last() {
-            if candidate.score < worst.score
-                || (candidate.score == worst.score && candidate.id >= worst.id)
-            {
-                return;
-            }
-        }
+    if list.len() >= MAX_COMMENTS_PER_POST
+        && let Some(worst) = list.last()
+        && (candidate.score < worst.score
+            || (candidate.score == worst.score && candidate.id >= worst.id))
+    {
+        return;
     }
     list.push(candidate);
     list.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
     list.truncate(MAX_COMMENTS_PER_POST);
-}
-
-fn sort_answers(answers: &mut [Answer], accepted_answer_id: Option<i64>) {
-    answers.sort_by(|a, b| {
-        let a_accepted = accepted_answer_id == Some(a.id);
-        let b_accepted = accepted_answer_id == Some(b.id);
-        b_accepted
-            .cmp(&a_accepted)
-            .then_with(|| b.score.cmp(&a.score))
-            .then_with(|| a.id.cmp(&b.id))
-    });
 }
 
 /// Parses Stack Exchange tag strings in `<tag1><tag2>` or `|tag1|tag2|` format.
@@ -504,9 +824,9 @@ fn build_qa_document(
     comments_by_post: &HashMap<i64, Vec<Comment>>,
     language: &str,
     default_taxonomy: &[String],
-    seen_slugs: &mut HashSet<String>,
+    allow_data_images: bool,
 ) -> DocumentInput {
-    let distilled_q = distill_html(&question.body);
+    let distilled_q = distill_html_with_data_images(&question.body, allow_data_images);
     let mut html = String::with_capacity(distilled_q.html.len() + 256);
     let mut plain_parts: Vec<String> = Vec::new();
 
@@ -526,7 +846,7 @@ fn build_qa_document(
 
     for answer in answers {
         let is_accepted = question.accepted_answer_id == Some(answer.id);
-        let distilled_a = distill_html(&answer.body);
+        let distilled_a = distill_html_with_data_images(&answer.body, allow_data_images);
         if !distilled_a.plain_text.is_empty() {
             plain_parts.push(distilled_a.plain_text);
         }
@@ -556,7 +876,7 @@ fn build_qa_document(
         .join(" ");
     let word_count = plain_text.split_whitespace().count() as u64;
 
-    let toc = extract_toc_from_html(&html);
+    let (html, toc) = inject_heading_ids_and_extract_toc(&html);
     let toc_json = if toc.is_empty() {
         None
     } else {
@@ -582,20 +902,8 @@ fn build_qa_document(
     })
     .ok();
 
-    let base_slug = if question.title.chars().any(|c| c.is_ascii_alphanumeric()) {
-        let s = slugify(&question.title);
-        if s.is_empty() {
-            format!("question-{}", question.id)
-        } else {
-            s
-        }
-    } else {
-        format!("question-{}", question.id)
-    };
-    let slug = unique_slug(&base_slug, seen_slugs);
-
     DocumentInput {
-        slug,
+        slug: question.slug.clone(),
         parent_slug: None,
         doc_type: DocType::Qa,
         title: question.title.clone(),
@@ -931,10 +1239,10 @@ mod tests {
 
         // Accepted answer (score 55) must appear before higher-voted non-accepted answer (score 99).
         let accepted_pos = body
-            .find("<section class=\"qa-answer is-accepted\" data-score=\"55\"><h2>Accepted Answer (Score: 55)</h2>")
+            .find("<section class=\"qa-answer is-accepted\" data-score=\"55\"><h2 id=\"accepted-answer-score-55\">Accepted Answer (Score: 55)</h2>")
             .expect("accepted answer section");
         let other_pos = body
-            .find("<section class=\"qa-answer\" data-score=\"99\"><h2>Answer (Score: 99)</h2>")
+            .find("<section class=\"qa-answer\" data-score=\"99\"><h2 id=\"answer-score-99\">Answer (Score: 99)</h2>")
             .expect("non-accepted answer section");
         assert!(
             accepted_pos < other_pos,
@@ -1140,5 +1448,100 @@ mod tests {
             matches!(err, PergamonError::InvalidPack(_)),
             "expected InvalidPack, got {err:?}"
         );
+    }
+
+    #[test]
+    fn out_of_order_and_orphan_answers_are_bounded_and_staging_is_cleaned() {
+        let dir = RemoveDirOnDrop(temp_dir("out-of-order-orphans"));
+        let mut posts = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?><posts>");
+
+        // 200 orphan answers for nonexistent questions before any real question.
+        for i in 0..200 {
+            let id = 10_000 + i;
+            let parent = 90_000 + (i % 50);
+            posts.push_str(&format!(
+                r#"<row Id="{id}" PostTypeId="2" ParentId="{parent}" Score="999" Body="&lt;p&gt;Orphan answer {id}&lt;/p&gt;" />"#
+            ));
+        }
+
+        // 15 answers for question 700 appearing BEFORE question 700 in the XML!
+        posts.push_str(
+            r#"<row Id="701" PostTypeId="2" ParentId="700" Score="1" Body="&lt;p&gt;Accepted out-of-order answer 701&lt;/p&gt;" />"#,
+        );
+        for i in 2..=15 {
+            let id = 700 + i;
+            let score = i * 5;
+            posts.push_str(&format!(
+                r#"<row Id="{id}" PostTypeId="2" ParentId="700" Score="{score}" Body="&lt;p&gt;Out-of-order answer {id}&lt;/p&gt;" />"#
+            ));
+        }
+
+        // Question 700 appears AFTER all its answers.
+        posts.push_str(
+            r#"<row Id="700" PostTypeId="1" AcceptedAnswerId="701" Score="30" Title="How to wire a solar charge controller?" Tags="&lt;solar&gt;&lt;electronics&gt;" Body="&lt;p&gt;Connect battery before panels.&lt;/p&gt;" />"#,
+        );
+        // 200 more orphan answers after the question.
+        for i in 200..400 {
+            let id = 10_000 + i;
+            let parent = 95_000 + (i % 50);
+            posts.push_str(&format!(
+                r#"<row Id="{id}" PostTypeId="2" ParentId="{parent}" Score="50" Body="&lt;p&gt;Trailing orphan {id}&lt;/p&gt;" />"#
+            ));
+        }
+        posts.push_str("</posts>");
+
+        let comments = r#"<?xml version="1.0" encoding="utf-8"?>
+<comments>
+  <row Id="1" PostId="90001" Score="99" Text="Orphan comment must be ignored" />
+  <row Id="2" PostId="700" Score="10" Text="Always fuse the battery lead." />
+  <row Id="3" PostId="701" Score="20" Text="Confirmed on MPPT controllers." />
+</comments>"#;
+
+        std::fs::write(dir.0.join("Posts.xml"), &posts).expect("write Posts.xml");
+        std::fs::write(dir.0.join("Comments.xml"), comments).expect("write Comments.xml");
+        let pack_path = dir.0.join("staged.perg");
+
+        let stats =
+            build_stackexchange_pack(&dir.0, &pack_path, meta_input(), BuildOptions::default())
+                .expect("build pack");
+        assert_eq!(stats.meta.document_count, 1);
+
+        // Verify no leftover staging directories remain next to output_path.
+        for entry in std::fs::read_dir(&dir.0).expect("read dir") {
+            let name = entry.expect("entry").file_name();
+            let name = name.to_string_lossy();
+            assert!(
+                !name.contains(".se-staging-"),
+                "leftover staging directory was not cleaned up: {name}"
+            );
+        }
+
+        let report = verify_pack(&pack_path).expect("verify pack");
+        assert!(report.is_ok(), "{:?}", report.errors);
+
+        let reader = PackReader::open(&pack_path, 4096, 4).expect("open pack");
+        let doc = reader
+            .get_document_by_slug("how-to-wire-a-solar-charge-controller")
+            .expect("question 700");
+        let meta_json: Value =
+            serde_json::from_str(doc.metadata_json.as_deref().expect("metadata_json"))
+                .expect("valid json");
+        assert_eq!(meta_json["answer_count"], 15);
+        assert_eq!(meta_json["accepted_answer_id"], 701);
+
+        let body =
+            String::from_utf8(reader.read_document_body(&doc).expect("read body")).expect("utf8");
+        assert_eq!(
+            body.matches("<section class=\"qa-answer").count(),
+            MAX_ANSWERS_PER_QUESTION
+        );
+        assert!(body.contains("Accepted out-of-order answer 701"), "{body}");
+        assert!(body.contains("Out-of-order answer 715"), "{body}");
+        assert!(body.contains("Out-of-order answer 709"), "{body}");
+        assert!(!body.contains("Out-of-order answer 708"), "{body}");
+        assert!(!body.contains("Orphan answer"), "{body}");
+        assert!(body.contains("Always fuse the battery lead."), "{body}");
+        assert!(body.contains("Confirmed on MPPT controllers."), "{body}");
+        assert!(!body.contains("Orphan comment"), "{body}");
     }
 }

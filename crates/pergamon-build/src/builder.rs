@@ -12,8 +12,8 @@ use pergamon_core::pack::types::{
 use pergamon_core::pack::writer::{PackWriter, SolidBlockConfig};
 use pergamon_core::taxonomy::classify_taxonomy;
 
-use crate::distill::distill_html;
-use crate::media::{MediaDecision, classify_asset, decide_media_for_asset, minify_svg};
+use crate::distill::distill_html_with_data_images;
+use crate::media::{MediaClass, MediaDecision, classify_asset, decide_media_for_asset, minify_svg};
 
 /// Options controlling pack compression, media filtering, and default taxonomy.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,10 +109,20 @@ pub fn unique_slug(base: &str, seen: &mut HashSet<String>) -> String {
 /// Extracts `<h1>` through `<h4>` headings from an HTML fragment into [`TocEntry`] items.
 #[must_use]
 pub fn extract_toc_from_html(html: &str) -> Vec<TocEntry> {
+    inject_heading_ids_and_extract_toc(html).1
+}
+
+/// Injects deterministic, deduplicated `id="<slug>"` attributes onto every non-empty
+/// `<h1>`–`<h4>` heading in `html` and returns the rewritten HTML together with matching
+/// [`TocEntry`] items.
+#[must_use]
+pub fn inject_heading_ids_and_extract_toc(html: &str) -> (String, Vec<TocEntry>) {
+    let mut out = String::with_capacity(html.len() + 64);
     let mut entries = Vec::new();
     let mut seen_ids = HashSet::new();
     let lower = html.to_ascii_lowercase();
     let mut pos = 0usize;
+    let mut copied = 0usize;
 
     while let Some(rel_start) = lower[pos..].find("<h") {
         let tag_start = pos + rel_start;
@@ -132,10 +142,10 @@ pub fn extract_toc_from_html(html: &str) -> Vec<TocEntry> {
             continue;
         }
 
-        let Some(rel_gt) = html[tag_start..].find('>') else {
+        let Some(gt) = find_tag_end(html, tag_start) else {
             break;
         };
-        let open_end = tag_start + rel_gt + 1;
+        let open_end = gt + 1;
         let level = level_byte - b'0';
         let close_tag = format!("</h{level}>");
         let Some(rel_close) = lower[open_end..].find(&close_tag) else {
@@ -144,38 +154,518 @@ pub fn extract_toc_from_html(html: &str) -> Vec<TocEntry> {
         };
         let close_start = open_end + rel_close;
 
-        let attrs_slice = &html[tag_start + 3..tag_start + rel_gt];
+        let attrs_slice = &html[tag_start + 3..gt];
         let inner_html = &html[open_end..close_start];
         let title = normalize_heading_text(inner_html);
 
         if !title.is_empty() {
             let raw_id = extract_id_attr(attrs_slice).unwrap_or_else(|| slugify(&title));
             let id = unique_slug(&raw_id, &mut seen_ids);
+
+            out.push_str(&html[copied..tag_start]);
+            out.push_str("<h");
+            out.push(char::from(level_byte));
+            out.push_str(" id=\"");
+            push_escaped_attr(&mut out, &id);
+            out.push('"');
+            let rest_attrs = strip_id_attr(attrs_slice);
+            if !rest_attrs.is_empty() {
+                if !rest_attrs.starts_with(char::is_whitespace) {
+                    out.push(' ');
+                }
+                out.push_str(&rest_attrs);
+            }
+            out.push('>');
+            out.push_str(inner_html);
+            out.push_str(&html[close_start..close_start + close_tag.len()]);
+            copied = close_start + close_tag.len();
+
             entries.push(TocEntry { level, id, title });
         }
 
         pos = close_start + close_tag.len();
     }
 
-    entries
+    out.push_str(&html[copied..]);
+    (out, entries)
+}
+
+fn strip_id_attr(attrs: &str) -> String {
+    let bytes = attrs.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut p = 0usize;
+    let mut copied = 0usize;
+
+    while p < len {
+        while p < len && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if p >= len {
+            break;
+        }
+        let attr_start = p;
+        while p < len && !bytes[p].is_ascii_whitespace() && bytes[p] != b'=' {
+            p += 1;
+        }
+        let attr_name = &attrs[attr_start..p];
+        let mut q = p;
+        while q < len && bytes[q].is_ascii_whitespace() {
+            q += 1;
+        }
+        if q < len && bytes[q] == b'=' {
+            q += 1;
+            while q < len && bytes[q].is_ascii_whitespace() {
+                q += 1;
+            }
+            if q < len && (bytes[q] == b'"' || bytes[q] == b'\'') {
+                let quote = bytes[q];
+                q += 1;
+                while q < len && bytes[q] != quote {
+                    q += 1;
+                }
+                q = (q + 1).min(len);
+            } else {
+                while q < len && !bytes[q].is_ascii_whitespace() {
+                    q += 1;
+                }
+            }
+            p = q;
+        }
+        if attr_name.eq_ignore_ascii_case("id") {
+            out.push_str(attrs[copied..attr_start].trim_end());
+            if p < len && !bytes[p].is_ascii_whitespace() && !out.is_empty() {
+                out.push(' ');
+            }
+            copied = p;
+        }
+    }
+    out.push_str(&attrs[copied..]);
+    out
+}
+
+/// Extracts a single HTML attribute value from an attribute slice (`attrs`) with exact
+/// case-insensitive attribute-name boundary matching, handling spaces around `=`,
+/// quoted and unquoted values, trailing `/` on self-closing tags, and basic HTML entities.
+pub(crate) fn extract_attr_from_slice(attrs: &str, target_attr: &str) -> Option<String> {
+    let bytes = attrs.as_bytes();
+    let len = bytes.len();
+    let mut p = 0usize;
+
+    while p < len {
+        while p < len && (bytes[p].is_ascii_whitespace() || bytes[p] == b'/') {
+            p += 1;
+        }
+        if p >= len {
+            break;
+        }
+        let attr_start = p;
+        while p < len && !bytes[p].is_ascii_whitespace() && !matches!(bytes[p], b'=' | b'/') {
+            p += 1;
+        }
+        if p == attr_start {
+            p += 1;
+            continue;
+        }
+        let attr_name = &attrs[attr_start..p];
+
+        let mut q = p;
+        while q < len && bytes[q].is_ascii_whitespace() {
+            q += 1;
+        }
+        let mut raw_val: Option<&str> = None;
+        if q < len && bytes[q] == b'=' {
+            q += 1;
+            while q < len && bytes[q].is_ascii_whitespace() {
+                q += 1;
+            }
+            if q < len && (bytes[q] == b'"' || bytes[q] == b'\'') {
+                let quote = bytes[q];
+                let vstart = q + 1;
+                let mut vend = vstart;
+                while vend < len && bytes[vend] != quote {
+                    vend += 1;
+                }
+                raw_val = Some(&attrs[vstart..vend]);
+                q = (vend + 1).min(len);
+            } else {
+                let vstart = q;
+                let mut vend = vstart;
+                while vend < len
+                    && !bytes[vend].is_ascii_whitespace()
+                    && !(vend + 1 == len && bytes[vend] == b'/')
+                {
+                    vend += 1;
+                }
+                raw_val = Some(&attrs[vstart..vend]);
+                q = vend;
+            }
+            p = q;
+        }
+
+        if attr_name.eq_ignore_ascii_case(target_attr)
+            && let Some(val) = raw_val
+        {
+            let decoded = decode_basic_entities(val);
+            let trimmed = decoded.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Extracts an attribute value from a complete `<tag ...>` slice using [`extract_attr_from_slice`].
+pub(crate) fn extract_html_tag_attr(tag: &str, target_attr: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    if bytes.len() < 3 || bytes[0] != b'<' || bytes[bytes.len() - 1] != b'>' {
+        return None;
+    }
+    let end = bytes.len() - 1;
+    let mut p = 1usize;
+    while p < end && !bytes[p].is_ascii_whitespace() && bytes[p] != b'/' {
+        p += 1;
+    }
+    extract_attr_from_slice(&tag[p..end], target_attr)
+}
+
+fn push_escaped_attr(out: &mut String, val: &str) {
+    for ch in val.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c => out.push(c),
+        }
+    }
+}
+
+/// Rewrites relative `<img src="...">` and `<a href="...">` URLs that match a stored
+/// `known_assets` entry to `/asset/{pack_id}/{normalized_asset_path}`.
+///
+/// Normalizes `./` and `..` segments relative to `base_rel_dir`, rejects any path
+/// traversal that would escape the pack root, and leaves absolute (`/`, `//`),
+/// external (`http://`, `https://`, `mailto:`, etc.), `data:`, fragment-only (`#`),
+/// and non-matching relative URLs untouched.
+#[must_use]
+pub fn rewrite_relative_asset_urls(
+    html: &str,
+    pack_id: &str,
+    base_rel_dir: &str,
+    known_assets: &HashSet<String>,
+) -> String {
+    if known_assets.is_empty() || html.is_empty() {
+        return html.to_string();
+    }
+
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len() + 64);
+    let mut pos = 0usize;
+
+    while let Some(rel_lt) = html[pos..].find('<') {
+        let lt = pos + rel_lt;
+        out.push_str(&html[pos..lt]);
+
+        // Skip HTML comments intact.
+        if html[lt..].starts_with("<!--") {
+            let end = html[lt + 4..]
+                .find("-->")
+                .map_or(html.len(), |i| lt + 4 + i + 3);
+            out.push_str(&html[lt..end]);
+            pos = end;
+            continue;
+        }
+
+        let name_start = lt + 1;
+        let mut name_end = name_start;
+        while name_end < bytes.len()
+            && (bytes[name_end].is_ascii_alphanumeric()
+                || matches!(bytes[name_end], b'-' | b':' | b'_'))
+        {
+            name_end += 1;
+        }
+        let tag_name = &html[name_start..name_end];
+        let target_attr = if tag_name.eq_ignore_ascii_case("img") {
+            Some("src")
+        } else if tag_name.eq_ignore_ascii_case("a") {
+            Some("href")
+        } else {
+            None
+        };
+
+        if let Some(attr_target) = target_attr
+            && bytes
+                .get(name_end)
+                .is_some_and(|&b| b.is_ascii_whitespace() || b == b'/' || b == b'>')
+            && let Some(gt) = find_tag_end(html, lt)
+        {
+            let tag = &html[lt..=gt];
+            let rewritten = rewrite_tag_attr_url(
+                tag,
+                attr_target,
+                pack_id,
+                base_rel_dir,
+                known_assets,
+                tag_name.eq_ignore_ascii_case("a"),
+            );
+            out.push_str(&rewritten);
+            pos = gt + 1;
+            continue;
+        }
+
+        out.push('<');
+        pos = lt + 1;
+    }
+
+    out.push_str(&html[pos..]);
+    out
+}
+
+pub(crate) fn find_tag_end(html: &str, lt: usize) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (offset, &b) in html.as_bytes()[lt..].iter().enumerate() {
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'>' => return Some(lt + offset),
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+fn rewrite_tag_attr_url(
+    tag: &str,
+    target_attr: &str,
+    pack_id: &str,
+    base_rel_dir: &str,
+    known_assets: &HashSet<String>,
+    preserve_fragment: bool,
+) -> String {
+    let bytes = tag.as_bytes();
+    let end = bytes.len() - 1; // index of closing '>'
+    let mut p = 1usize;
+
+    // Skip tag name.
+    while p < end && !bytes[p].is_ascii_whitespace() && bytes[p] != b'/' {
+        p += 1;
+    }
+
+    let mut out = String::with_capacity(tag.len() + 32);
+    let mut copied = 0usize;
+
+    loop {
+        while p < end && (bytes[p].is_ascii_whitespace() || bytes[p] == b'/') {
+            p += 1;
+        }
+        if p >= end {
+            break;
+        }
+
+        let attr_start = p;
+        while p < end && !bytes[p].is_ascii_whitespace() && !matches!(bytes[p], b'=' | b'/' | b'>')
+        {
+            p += 1;
+        }
+        if p == attr_start {
+            p += 1;
+            continue;
+        }
+        let attr_name = &tag[attr_start..p];
+
+        let mut q = p;
+        while q < end && bytes[q].is_ascii_whitespace() {
+            q += 1;
+        }
+        if q < end && bytes[q] == b'=' {
+            q += 1;
+            while q < end && bytes[q].is_ascii_whitespace() {
+                q += 1;
+            }
+            let (val_span_start, raw_val, val_span_end) =
+                if q < end && (bytes[q] == b'"' || bytes[q] == b'\'') {
+                    let quote = bytes[q];
+                    let vstart = q + 1;
+                    let mut vend = vstart;
+                    while vend < end && bytes[vend] != quote {
+                        vend += 1;
+                    }
+                    let span_end = (vend + 1).min(end);
+                    (q, &tag[vstart..vend], span_end)
+                } else {
+                    let vstart = q;
+                    let mut vend = vstart;
+                    while vend < end
+                        && !bytes[vend].is_ascii_whitespace()
+                        && !(vend + 1 == end && bytes[vend] == b'/')
+                    {
+                        vend += 1;
+                    }
+                    (q, &tag[vstart..vend], vend)
+                };
+
+            p = val_span_end;
+
+            if attr_name.eq_ignore_ascii_case(target_attr) {
+                let decoded_attr = decode_basic_entities(raw_val);
+                if let Some(rewritten_url) = resolve_known_asset_url(
+                    &decoded_attr,
+                    pack_id,
+                    base_rel_dir,
+                    known_assets,
+                    preserve_fragment,
+                ) {
+                    out.push_str(&tag[copied..val_span_start]);
+                    out.push('"');
+                    push_escaped_attr(&mut out, &rewritten_url);
+                    out.push('"');
+                    copied = val_span_end;
+                }
+            }
+        }
+    }
+
+    if copied == 0 {
+        return tag.to_string();
+    }
+    out.push_str(&tag[copied..]);
+    out
+}
+
+fn resolve_known_asset_url(
+    raw_url: &str,
+    pack_id: &str,
+    base_rel_dir: &str,
+    known_assets: &HashSet<String>,
+    preserve_fragment: bool,
+) -> Option<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.starts_with('#')
+        || trimmed.starts_with('?')
+    {
+        return None;
+    }
+
+    // Leave any URL with a scheme (http:, https:, data:, mailto:, javascript:, ...) untouched.
+    let before_delim = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+    if before_delim.contains(':') {
+        return None;
+    }
+
+    let (without_frag, frag) = match trimmed.split_once('#') {
+        Some((before, after)) => (before, Some(after)),
+        None => (trimmed, None),
+    };
+    let path_only = without_frag.split('?').next().unwrap_or(without_frag);
+    if path_only.is_empty() {
+        return None;
+    }
+
+    let decoded_path = percent_decode_path(path_only);
+    let matched = normalize_pack_relative_path(base_rel_dir, &decoded_path)
+        .filter(|candidate| known_assets.contains(candidate))
+        .or_else(|| {
+            normalize_pack_relative_path(base_rel_dir, path_only)
+                .filter(|candidate| known_assets.contains(candidate))
+        })?;
+
+    let mut rewritten = format!("/asset/{pack_id}/{matched}");
+    if preserve_fragment && let Some(fragment) = frag {
+        rewritten.push('#');
+        rewritten.push_str(fragment);
+    }
+    Some(rewritten)
+}
+
+/// Normalizes `rel_path` against `base_rel_dir`, returning `None` if `..` segments
+/// would traverse above the pack root.
+fn normalize_pack_relative_path(base_rel_dir: &str, rel_path: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    if !base_rel_dir.is_empty() {
+        for seg in base_rel_dir.split(['/', '\\']) {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    parts.pop()?;
+                }
+                s => parts.push(s),
+            }
+        }
+    }
+
+    for seg in rel_path.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s),
+        }
+    }
+
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn percent_decode_path(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_basic_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    input
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
 }
 
 fn extract_id_attr(attrs: &str) -> Option<String> {
-    let lower = attrs.to_ascii_lowercase();
-    let idx = lower.find("id=")?;
-    let rest = attrs[idx + 3..].trim_start();
-    let (quote, after_quote) = if let Some(s) = rest.strip_prefix('"') {
-        ('"', s)
-    } else if let Some(s) = rest.strip_prefix('\'') {
-        ('\'', s)
-    } else {
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        let val = rest[..end].trim();
-        return (!val.is_empty()).then(|| val.to_string());
-    };
-    let end = after_quote.find(quote)?;
-    let val = after_quote[..end].trim();
-    (!val.is_empty()).then(|| val.to_string())
+    extract_attr_from_slice(attrs, "id")
 }
 
 fn normalize_heading_text(inner_html: &str) -> String {
@@ -259,9 +749,46 @@ pub fn make_html_document(
     default_taxonomy: &[String],
     metadata_json: Option<String>,
 ) -> DocumentInput {
+    make_html_document_with_media_tier(
+        slug,
+        parent_slug,
+        doc_type,
+        title,
+        subtitle,
+        author,
+        published_year,
+        language,
+        raw_html,
+        taxonomy_hints,
+        default_taxonomy,
+        metadata_json,
+        MediaTier::Standard,
+    )
+}
+
+/// Distills raw HTML with media-tier awareness (`MediaTier::Text` strips inline `data:` image
+/// URIs), injects matching heading IDs, extracts TOC and summary, classifies taxonomy, and
+/// builds a [`DocumentInput`].
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn make_html_document_with_media_tier(
+    slug: impl Into<String>,
+    parent_slug: Option<String>,
+    doc_type: DocType,
+    title: impl Into<String>,
+    subtitle: Option<String>,
+    author: Option<String>,
+    published_year: Option<i64>,
+    language: impl Into<String>,
+    raw_html: &str,
+    taxonomy_hints: &[&str],
+    default_taxonomy: &[String],
+    metadata_json: Option<String>,
+    media_tier: MediaTier,
+) -> DocumentInput {
     let title = title.into();
-    let distilled = distill_html(raw_html);
-    let toc = extract_toc_from_html(&distilled.html);
+    let distilled = distill_html_with_data_images(raw_html, media_tier != MediaTier::Text);
+    let (html, toc) = inject_heading_ids_and_extract_toc(&distilled.html);
     let toc_json = if toc.is_empty() {
         None
     } else {
@@ -292,7 +819,7 @@ pub fn make_html_document(
         language: language.into(),
         summary,
         content_format: ContentFormat::Html,
-        body: distilled.html.into_bytes(),
+        body: html.into_bytes(),
         plain_text: distilled.plain_text,
         toc_json,
         metadata_json,
@@ -301,7 +828,8 @@ pub fn make_html_document(
     }
 }
 
-/// Evaluates an asset against `tier`, minifies SVGs if applicable, and stores kept blobs in `writer`.
+/// Evaluates an asset against `tier`, sanitizes/minifies SVGs if applicable, and stores kept
+/// blobs in `writer`.
 ///
 /// Returns `Ok(true)` if the asset was stored and mapped, or `Ok(false)` if dropped.
 pub fn ingest_asset(
@@ -313,27 +841,41 @@ pub fn ingest_asset(
     tier: MediaTier,
 ) -> Result<bool> {
     let class = classify_asset(rel_path, mime, alt);
+    ingest_asset_with_class(writer, rel_path, mime, raw_bytes, class, tier)
+}
+
+/// Evaluates an asset with an explicit [`MediaClass`] against `tier`, sanitizes/minifies SVGs,
+/// and stores kept blobs in `writer`.
+///
+/// Returns `Ok(true)` if the asset was stored and mapped, or `Ok(false)` if dropped.
+pub fn ingest_asset_with_class(
+    writer: &mut PackWriter,
+    rel_path: &str,
+    mime: &str,
+    raw_bytes: &[u8],
+    class: MediaClass,
+    tier: MediaTier,
+) -> Result<bool> {
     let decision = decide_media_for_asset(class, tier, rel_path, mime);
 
-    let (encoding, payload): (BlobEncoding, Cow<'_, [u8]>) = match decision {
+    let base_mime = mime.split(';').next().unwrap_or("").trim();
+    let is_svg = base_mime.eq_ignore_ascii_case("image/svg+xml")
+        || rel_path
+            .rsplit('.')
+            .next()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
+
+    let encoding = match decision {
         MediaDecision::DropToAltText => return Ok(false),
-        MediaDecision::KeepRaw => (BlobEncoding::Raw, Cow::Borrowed(raw_bytes)),
-        MediaDecision::CompressZstd => {
-            let is_svg = mime.trim().eq_ignore_ascii_case("image/svg+xml")
-                || rel_path
-                    .rsplit('.')
-                    .next()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
-            let data = if is_svg {
-                match std::str::from_utf8(raw_bytes) {
-                    Ok(svg_text) => Cow::Owned(minify_svg(svg_text).into_bytes()),
-                    Err(_) => Cow::Borrowed(raw_bytes),
-                }
-            } else {
-                Cow::Borrowed(raw_bytes)
-            };
-            (BlobEncoding::Zstd, data)
-        }
+        MediaDecision::KeepRaw => BlobEncoding::Raw,
+        MediaDecision::CompressZstd => BlobEncoding::Zstd,
+    };
+
+    let payload: Cow<'_, [u8]> = if is_svg {
+        let svg_text = String::from_utf8_lossy(raw_bytes);
+        Cow::Owned(minify_svg(&svg_text).into_bytes())
+    } else {
+        Cow::Borrowed(raw_bytes)
     };
 
     let blob_id = writer.add_blob(mime, encoding, &payload)?;
@@ -516,5 +1058,217 @@ mod tests {
         assert!(reader.get_asset_by_path("images/sunset.jpg").is_err());
 
         let _ = std::fs::remove_file(&pack_path);
+    }
+
+    #[test]
+    fn inject_heading_ids_matches_toc_and_deduplicates() {
+        let html = "<h1>Overview</h1><h2>Setup</h2><h2>Setup</h2><h3>Setup</h3><h5>Skip</h5>";
+        let (injected, toc) = inject_heading_ids_and_extract_toc(html);
+        assert_eq!(
+            injected,
+            "<h1 id=\"overview\">Overview</h1><h2 id=\"setup\">Setup</h2><h2 id=\"setup-2\">Setup</h2><h3 id=\"setup-3\">Setup</h3><h5>Skip</h5>"
+        );
+        let ids: Vec<&str> = toc.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["overview", "setup", "setup-2", "setup-3"]);
+
+        // make_html_document emits HTML whose heading ids match toc_json exactly.
+        let doc = make_html_document(
+            "guide",
+            None,
+            DocType::Article,
+            "Guide",
+            None,
+            None,
+            None,
+            "en",
+            "<h1>Overview</h1><h2>Setup</h2><h2>Setup</h2>",
+            &[],
+            &[],
+            None,
+        );
+        let body = String::from_utf8(doc.body).expect("utf8");
+        let parsed_toc: Vec<TocEntry> =
+            serde_json::from_str(doc.toc_json.as_deref().expect("toc_json")).expect("toc");
+        for entry in &parsed_toc {
+            assert!(
+                body.contains(&format!("id=\"{}\"", entry.id)),
+                "missing id {} in body: {body}",
+                entry.id
+            );
+        }
+    }
+
+    #[test]
+    fn rewrite_relative_asset_urls_normalizes_contains_traversal_and_preserves_externals() {
+        let known: HashSet<String> = [
+            "diagrams/circuit.svg".to_string(),
+            "guides/img/pump diagram.png".to_string(),
+            "manual.pdf".to_string(),
+        ]
+        .into_iter()
+        .collect();
+
+        let html = concat!(
+            r#"<img src="../diagrams/circuit.svg" alt="Circuit">"#,
+            r#"<img src="./img/pump%20diagram.png" alt="Pump">"#,
+            r#"<img src="../../etc/passwd" alt="Traversal">"#,
+            r#"<img src="/asset/other/x.png" alt="Abs">"#,
+            r#"<img src="https://example.org/ext.png" alt="Ext">"#,
+            r#"<img src="data:image/png;base64,AAAA" alt="Data">"#,
+            r#"<a href="../diagrams/circuit.svg#layer1">SVG</a>"#,
+            r#"<a href="../manual.pdf">PDF</a>"#,
+            r##"<a href="#section-1">Anchor</a>"##,
+            r#"<a href="other-page.html">Unknown</a>"#,
+        );
+
+        let rewritten = rewrite_relative_asset_urls(html, "my-pack", "guides", &known);
+        assert!(
+            rewritten.contains(r#"<img src="/asset/my-pack/diagrams/circuit.svg" alt="Circuit">"#),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten
+                .contains(r#"<img src="/asset/my-pack/guides/img/pump diagram.png" alt="Pump">"#),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten.contains(r#"<img src="../../etc/passwd" alt="Traversal">"#),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten.contains(r#"<img src="/asset/other/x.png" alt="Abs">"#),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten.contains(r#"<img src="https://example.org/ext.png" alt="Ext">"#),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten.contains(r#"<img src="data:image/png;base64,AAAA" alt="Data">"#),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten.contains(r#"<a href="/asset/my-pack/diagrams/circuit.svg#layer1">SVG</a>"#),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten.contains(r#"<a href="/asset/my-pack/manual.pdf">PDF</a>"#),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten.contains(r##"<a href="#section-1">Anchor</a>"##),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten.contains(r#"<a href="other-page.html">Unknown</a>"#),
+            "{rewritten}"
+        );
+    }
+
+    #[test]
+    fn heading_id_injection_handles_quoted_gt_data_id_entities_and_tight_spacing() {
+        let html = r#"<h2 data-id="wrong" title="a > b">Setup</h2><h3 class="a" id = "custom&amp;id"data-y="2">Custom</h3>"#;
+        let (injected, toc) = inject_heading_ids_and_extract_toc(html);
+        assert_eq!(toc.len(), 2);
+        assert_eq!(toc[0].id, "setup");
+        assert_eq!(toc[0].title, "Setup");
+        assert_eq!(toc[1].id, "custom&id");
+        assert_eq!(toc[1].title, "Custom");
+        assert!(
+            injected.contains(r#"<h2 id="setup" data-id="wrong" title="a > b">Setup</h2>"#),
+            "{injected}"
+        );
+        assert!(
+            injected.contains(r#"<h3 id="custom&amp;id" class="a" data-y="2">Custom</h3>"#),
+            "{injected}"
+        );
+    }
+
+    #[test]
+    fn ingest_asset_sanitizes_svg_with_mime_params_even_when_keep_raw() {
+        let pack_path = temp_pack_path("svg-mime-params");
+        let meta = PackMetaInput {
+            pack_id: "test-svg-mime".to_string(),
+            title: "SVG MIME".to_string(),
+            description: "Desc".to_string(),
+            source_url: "https://example.org".to_string(),
+            license: "CC0-1.0".to_string(),
+            language: "en".to_string(),
+            media_tier: MediaTier::Full,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+
+        let hostile_svg =
+            br#"<svg xmlns="http://www.w3.org/2000/svg" onload="evil()"><script>bad()</script><circle r="3"/></svg>"#;
+        let mut writer =
+            PackWriter::create(&pack_path, meta, SolidBlockConfig::default()).expect("create pack");
+
+        // Parameterized MIME + `.png` extension triggers KeepRaw if MIME params weren't stripped.
+        assert!(
+            ingest_asset(
+                &mut writer,
+                "weird/disguised.png",
+                "image/svg+xml; charset=utf-8",
+                "Diagram",
+                hostile_svg,
+                MediaTier::Full,
+            )
+            .expect("ingest")
+        );
+        writer.finish().expect("finish");
+
+        let reader = PackReader::open(&pack_path, 4096, 4).expect("open");
+        let (_, bytes) = reader
+            .get_asset_by_path("weird/disguised.png")
+            .expect("asset present");
+        let text = String::from_utf8(bytes).expect("utf8");
+        assert!(!text.contains("<script"), "{text}");
+        assert!(!text.contains("onload"), "{text}");
+        assert!(text.contains("<circle r=\"3\"/>"), "{text}");
+        let _ = std::fs::remove_file(&pack_path);
+    }
+
+    #[test]
+    fn make_html_document_with_media_tier_text_strips_inline_data_uris() {
+        let raw = r#"<p>Look: <img src="data:image/png;base64,iVBORw0KGgo=" alt="Inline"></p>"#;
+        let text_doc = make_html_document_with_media_tier(
+            "text-only",
+            None,
+            DocType::Article,
+            "Text Only",
+            None,
+            None,
+            None,
+            "en",
+            raw,
+            &[],
+            &[],
+            None,
+            MediaTier::Text,
+        );
+        let text_body = String::from_utf8(text_doc.body).expect("utf8");
+        assert!(!text_body.contains("data:image/png"), "{text_body}");
+        assert!(text_body.contains(r#"alt="Inline""#), "{text_body}");
+
+        let std_doc = make_html_document_with_media_tier(
+            "standard",
+            None,
+            DocType::Article,
+            "Standard",
+            None,
+            None,
+            None,
+            "en",
+            raw,
+            &[],
+            &[],
+            None,
+            MediaTier::Standard,
+        );
+        let std_body = String::from_utf8(std_doc.body).expect("utf8");
+        assert!(
+            std_body.contains(r#"src="data:image/png;base64,iVBORw0KGgo=""#),
+            "{std_body}"
+        );
     }
 }

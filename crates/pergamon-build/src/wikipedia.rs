@@ -1206,7 +1206,10 @@ Clear [[PET]] bottles filled with water are left in direct sunlight for six hour
             body.contains("href=\"/read/field-pack/penicillium\""),
             "{body}"
         );
-        assert!(body.contains("<h2>Discovery</h2>"), "{body}");
+        assert!(
+            body.contains("<h2 id=\"discovery\">Discovery</h2>"),
+            "{body}"
+        );
         assert!(!body.contains("Infobox"), "{body}");
         assert!(!body.contains("Fleming 1929"), "{body}");
         assert!(!body.contains("do not remove"), "{body}");

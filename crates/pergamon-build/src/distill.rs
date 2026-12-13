@@ -24,8 +24,48 @@ pub struct DistilledHtml {
 /// Elements removed together with everything they contain.
 const BLOCKED: &[&str] = &[
     "script", "style", "nav", "footer", "aside", "noscript", "iframe", "form", "head", "template",
-    "svg",
+    "svg", "title", "textarea",
 ];
+
+/// HTML5 raw-text / RCDATA elements whose bodies are scanned linearly for their
+/// closing tag and are never self-closing (`<script/>` still opens a script element).
+const RAW_TEXT: &[&str] = &["script", "style", "iframe", "title", "textarea"];
+
+/// Explicit MathML elements permitted inside `<math>`.
+const MATHML_ALLOWED: &[&str] = &[
+    "math",
+    "semantics",
+    "mrow",
+    "mi",
+    "mn",
+    "mo",
+    "mtext",
+    "mspace",
+    "ms",
+    "mfrac",
+    "msqrt",
+    "mroot",
+    "mstyle",
+    "merror",
+    "mpadded",
+    "mphantom",
+    "mfenced",
+    "menclose",
+    "msub",
+    "msup",
+    "msubsup",
+    "munder",
+    "mover",
+    "munderover",
+    "mmultiscripts",
+    "mtable",
+    "mtr",
+    "mtd",
+    "annotation",
+];
+
+/// Maximum permitted byte length of an inline raster `data:image/...;base64,` URI.
+const MAX_DATA_IMAGE_URI_BYTES: usize = 64 * 1024;
 
 /// Semantic elements kept in the output.
 const PRESERVED: &[&str] = &[
@@ -85,8 +125,15 @@ const INLINE: &[&str] = &[
 /// survive. Output is deterministic for a given input.
 #[must_use]
 pub fn distill_html(input: &str) -> DistilledHtml {
+    distill_html_with_data_images(input, true)
+}
+
+/// Distills `input` HTML like [`distill_html`], optionally stripping inline `data:` image URIs
+/// (e.g., when building a `MediaTier::Text` pack).
+#[must_use]
+pub fn distill_html_with_data_images(input: &str, allow_data_images: bool) -> DistilledHtml {
     let mut tokens = Tokenizer::new(input);
-    let mut emitter = Emitter::new();
+    let mut emitter = Emitter::new(allow_data_images);
 
     while let Some(token) = tokens.next_token() {
         match token {
@@ -98,7 +145,7 @@ pub fn distill_html(input: &str) -> DistilledHtml {
             } => {
                 if BLOCKED.contains(&name.as_str()) {
                     emitter.plain_break_for(&name);
-                    if !self_closing {
+                    if !self_closing || RAW_TEXT.contains(&name.as_str()) {
                         skip_element(&mut tokens, &name);
                     }
                 } else {
@@ -267,14 +314,11 @@ impl<'a> Tokenizer<'a> {
         }
 
         self.pos = p;
-        if !self_closing && (name == "script" || name == "style") {
-            // Raw-text elements: jump straight to their closing tag.
-            let close = if name == "script" {
-                "</script"
-            } else {
-                "</style"
-            };
-            self.pos = self.lower[p..].find(close).map_or(src.len(), |i| p + i);
+        if RAW_TEXT.contains(&name.as_str()) {
+            // HTML5 raw-text / RCDATA elements are never self-closing (`<script/>` does not close
+            // itself) and end only at `</name` followed by ASCII whitespace, `>`, or `/`.
+            self_closing = false;
+            self.pos = find_raw_text_end_tag(&self.lower, p, &name).unwrap_or(src.len());
         }
         Markup::Token(Token::Open {
             name,
@@ -282,6 +326,25 @@ impl<'a> Tokenizer<'a> {
             self_closing,
         })
     }
+}
+
+/// Scans `lower` from `from` for an HTML5 raw-text closing tag `</{name}` followed
+/// immediately by ASCII whitespace, `>`, or `/`.
+fn find_raw_text_end_tag(lower: &str, from: usize, name: &str) -> Option<usize> {
+    let needle = format!("</{name}");
+    let bytes = lower.as_bytes();
+    let mut cursor = from;
+    while let Some(rel) = lower[cursor..].find(&needle) {
+        let match_pos = cursor + rel;
+        let after = match_pos + needle.len();
+        if let Some(&next) = bytes.get(after)
+            && (is_ws(next) || next == b'>' || next == b'/')
+        {
+            return Some(match_pos);
+        }
+        cursor = match_pos + 2;
+    }
+    None
 }
 
 fn scan_name(bytes: &[u8], from: usize) -> usize {
@@ -393,16 +456,18 @@ struct Emitter {
     open: Vec<String>,
     pending_space: bool,
     at_boundary: bool,
+    allow_data_images: bool,
 }
 
 impl Emitter {
-    fn new() -> Self {
+    fn new(allow_data_images: bool) -> Self {
         Self {
             html: String::new(),
             plain: String::new(),
             open: Vec::new(),
             pending_space: false,
             at_boundary: true,
+            allow_data_images,
         }
     }
 
@@ -470,7 +535,11 @@ impl Emitter {
     fn open(&mut self, name: &str, attrs: &[(String, String)], self_closing: bool) {
         let block = !INLINE.contains(&name);
         let in_math = self.in_math();
-        let keep = in_math || PRESERVED.contains(&name);
+        let keep = if in_math {
+            MATHML_ALLOWED.contains(&name)
+        } else {
+            PRESERVED.contains(&name)
+        };
 
         if block {
             self.plain.push(' ');
@@ -486,7 +555,7 @@ impl Emitter {
         self.html.push('<');
         self.html.push_str(name);
         if !in_math {
-            write_attrs(&mut self.html, name, attrs);
+            write_attrs(&mut self.html, name, attrs, self.allow_data_images);
         }
         self.html.push('>');
 
@@ -549,7 +618,7 @@ fn push_escaped(out: &mut String, raw: &str) {
     }
 }
 
-fn write_attrs(out: &mut String, name: &str, attrs: &[(String, String)]) {
+fn write_attrs(out: &mut String, name: &str, attrs: &[(String, String)], allow_data_images: bool) {
     let mut written: Vec<&str> = Vec::new();
     for (key, value) in attrs {
         let key = key.as_str();
@@ -557,8 +626,8 @@ fn write_attrs(out: &mut String, name: &str, attrs: &[(String, String)]) {
             continue;
         }
         let keep = match (name, key) {
-            ("a", "href") => safe_url(value, false),
-            ("img", "src") => safe_url(value, true),
+            ("a", "href") => safe_href(value),
+            ("img", "src") => safe_img_src(value, allow_data_images),
             ("img", "alt" | "title") => true,
             ("td" | "th", "colspan" | "rowspan") => is_small_integer(value),
             _ => false,
@@ -582,18 +651,58 @@ fn write_attrs(out: &mut String, name: &str, attrs: &[(String, String)]) {
     }
 }
 
-/// Rejects script-capable schemes. Browsers ignore ASCII whitespace and control
+/// Rejects script-capable schemes on `<a href>`. Browsers ignore ASCII whitespace and control
 /// characters inside a scheme, so those are stripped before the check.
-fn safe_url(value: &str, allow_data: bool) -> bool {
+fn safe_href(value: &str) -> bool {
     let normalized: String = value
         .chars()
         .filter(|c| !c.is_ascii_control() && !c.is_whitespace())
         .collect::<String>()
         .to_ascii_lowercase();
-    if normalized.starts_with("javascript:") || normalized.starts_with("vbscript:") {
+    !(normalized.starts_with("javascript:")
+        || normalized.starts_with("vbscript:")
+        || normalized.starts_with("data:"))
+}
+
+/// Permits only local/relative image paths or bounded (`<= 64 KiB`) base64-encoded raster
+/// `data:image/{png,jpeg,gif,webp};base64,` URIs. Rejects external `http(s):`, protocol-relative
+/// `//`, script schemes, SVG data URIs, and oversized data URIs.
+fn safe_img_src(value: &str, allow_data_images: bool) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
         return false;
     }
-    allow_data || !normalized.starts_with("data:")
+    let normalized: String = trimmed
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized.starts_with("//")
+        || normalized.starts_with("/\\")
+        || normalized.starts_with('\\')
+    {
+        return false;
+    }
+    if normalized.starts_with("data:") {
+        if !allow_data_images
+            || value.len() > MAX_DATA_IMAGE_URI_BYTES
+            || normalized.len() > MAX_DATA_IMAGE_URI_BYTES
+        {
+            return false;
+        }
+        const ALLOWED_DATA_PREFIXES: &[&str] = &[
+            "data:image/png;base64,",
+            "data:image/jpeg;base64,",
+            "data:image/gif;base64,",
+            "data:image/webp;base64,",
+        ];
+        return ALLOWED_DATA_PREFIXES
+            .iter()
+            .any(|prefix| normalized.starts_with(prefix) && normalized.len() > prefix.len());
+    }
+    let before_delim = normalized.split(['/', '?', '#']).next().unwrap_or("");
+    !before_delim.contains(':')
 }
 
 fn is_small_integer(value: &str) -> bool {
@@ -881,5 +990,59 @@ mod tests {
                 .starts_with("Rust Rust Developer The Rust Project")
         );
         assert!(out.word_count > 40 * 5);
+    }
+
+    #[test]
+    fn mathml_allowlist_neutralizes_mxss_tags_inside_mtext() {
+        let out = html(
+            r#"<math><mtext><textarea><img src=x onerror=alert(1)></textarea><plaintext>plain</plaintext><title>evil</title><img src="a.png"></mtext></math><p>safe</p>"#,
+        );
+        assert!(!out.contains("<textarea"), "{out}");
+        assert!(!out.contains("<plaintext"), "{out}");
+        assert!(!out.contains("<title"), "{out}");
+        assert!(!out.contains("<img"), "{out}");
+        assert!(!out.contains("onerror"), "{out}");
+        assert!(out.contains("<p>safe</p>"), "{out}");
+    }
+
+    #[test]
+    fn raw_text_end_tag_scanning_handles_fake_closers_and_self_closing_syntax() {
+        let out = distill_html(
+            r#"<p>before</p><script>var s="</script_x>"; var t="<script>";</script><p>middle</p><script/>leaked()</script><style/>body{color:red}</style><iframe/>x</iframe><title/>t</title><textarea/>ta</textarea><p>after</p>"#,
+        );
+        assert_eq!(out.html, "<p>before</p><p>middle</p><p>after</p>");
+        assert_eq!(out.plain_text, "before middle after");
+    }
+
+    #[test]
+    fn img_src_restricts_external_urls_and_bounds_raster_data_uris() {
+        let tiny_png = "data:image/png;base64,iVBORw0KGgo=";
+        let huge_png = format!("data:image/png;base64,{}", "A".repeat(70 * 1024));
+        let input = format!(
+            concat!(
+                r#"<img src="https://tracker.example/pixel.gif" alt="ext">"#,
+                r#"<img src="http://tracker.example/a.png" alt="http">"#,
+                r#"<img src="//tracker.example/b.png" alt="proto-rel">"#,
+                r#"<img src="/\tracker.example/p.gif" alt="slash-backslash">"#,
+                r#"<img src="\\tracker.example/q.gif" alt="double-backslash">"#,
+                r#"<img src="data:image/svg+xml;base64,PHN2Zz4=" alt="svg-data">"#,
+                r#"<img src="{tiny_png}" alt="ok-data">"#,
+                r#"<img src="{huge_png}" alt="too-big">"#,
+                r#"<img src="images/diagram.svg" alt="rel">"#,
+            ),
+            tiny_png = tiny_png,
+            huge_png = huge_png,
+        );
+        let out = html(&input);
+        assert!(!out.contains("tracker.example"), "{out}");
+        assert!(!out.contains("data:image/svg+xml"), "{out}");
+        assert!(!out.contains("AAAA"), "{out}");
+        assert!(out.contains(&format!("src=\"{tiny_png}\"")), "{out}");
+        assert!(out.contains("src=\"images/diagram.svg\""), "{out}");
+
+        // Text-tier mode drops data: URIs too while keeping alt text.
+        let text_only = distill_html_with_data_images(&input, false).html;
+        assert!(!text_only.contains("data:image/png"), "{text_only}");
+        assert!(text_only.contains("alt=\"ok-data\""), "{text_only}");
     }
 }

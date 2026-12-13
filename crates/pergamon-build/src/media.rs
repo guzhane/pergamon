@@ -81,7 +81,8 @@ const ESSENTIAL_KEYWORDS: &[&str] = &[
 /// do not match `graph`. SVG files are always diagrams.
 #[must_use]
 pub fn classify_asset(path: &str, mime: &str, alt: &str) -> MediaClass {
-    let is_svg = mime.trim().eq_ignore_ascii_case("image/svg+xml")
+    let base_mime = mime.split(';').next().unwrap_or("").trim();
+    let is_svg = base_mime.eq_ignore_ascii_case("image/svg+xml")
         || extension(path).is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
     if is_svg {
         return MediaClass::Diagram;
@@ -121,18 +122,51 @@ pub fn decide_media_for_asset(
     decide_with_format(class, tier, detect_format(path, mime))
 }
 
-/// Minifies an SVG document without changing how it renders.
+/// Maximum number of sanitization passes run to reach a fixed point against tag-splitting.
+const MAX_SANITIZE_PASSES: usize = 8;
+
+/// Sanitizes an SVG document by removing executable/animation elements, inline event handlers,
+/// and dangerous URL schemes in `href` / `xlink:href` attributes.
 ///
-/// Removes XML comments, `<metadata>` blocks, Inkscape/Sodipodi editor elements
-/// and attributes (including their `xmlns` declarations), and collapses
-/// whitespace between tags. Whitespace inside `<text>` is collapsed to a single
-/// space rather than removed, because it separates `<tspan>` runs.
+/// Runs in a bounded fixed-point loop so nested tag-splitting payloads (such as
+/// `<scr<script/>ipt>`) cannot reconstruct blocked tags or attributes.
+///
+/// Strips `<script>`, `<foreignObject>`, `<iframe>`, `<object>`, `<embed>`, `<set>`,
+/// `<animate>`, `<animateMotion>`, `<animateTransform>`, `<handler>`, and `<listener>`
+/// elements (along with their contents), all `on*` attributes, and any `href` / `xlink:href`
+/// attribute whose decoded, control- and whitespace-stripped scheme is `javascript:`,
+/// `vbscript:`, or any `data:` URI other than raster `data:image/{png,jpeg,gif,webp}`.
+#[must_use]
+pub fn sanitize_svg(svg: &str) -> String {
+    let mut current = svg.to_string();
+    for _ in 0..MAX_SANITIZE_PASSES {
+        let without_elements = remove_elements(&current, is_dangerous_svg_element);
+        let next = strip_attributes(&without_elements, is_dangerous_svg_attribute);
+        if next == current {
+            return current;
+        }
+        current = next;
+    }
+    // Fail closed if nested tag-splitting did not converge within MAX_SANITIZE_PASSES.
+    String::new()
+}
+
+/// Minifies and sanitizes an SVG document without changing how safe shapes render.
+///
+/// Removes XML comments, `<metadata>` blocks, and Inkscape/Sodipodi editor elements and
+/// attributes *before* running [`sanitize_svg`] so editor-element tag splitting cannot
+/// reconstruct active script or event-handler markup, then collapses whitespace between tags.
+/// Whitespace inside `<text>` is collapsed to a single space rather than removed, because it
+/// separates `<tspan>` runs.
 #[must_use]
 pub fn minify_svg(svg: &str) -> String {
     let uncommented = strip_comments(svg);
-    let without_elements = remove_elements(&uncommented, is_editor_element);
-    let without_attrs = strip_editor_attributes(&without_elements);
-    collapse_inter_tag_whitespace(&without_attrs)
+    let without_editor_elements = remove_elements(&uncommented, is_editor_element);
+    let without_editor_attrs = strip_attributes(&without_editor_elements, |name, _| {
+        is_editor_attribute(name)
+    });
+    let sanitized = sanitize_svg(&without_editor_attrs);
+    collapse_inter_tag_whitespace(&sanitized)
 }
 
 // ---------------------------------------------------------------------------
@@ -195,7 +229,8 @@ impl Format {
 }
 
 fn detect_format(path: &str, mime: &str) -> Format {
-    let from_mime = match mime.trim().to_ascii_lowercase().as_str() {
+    let base_mime = mime.split(';').next().unwrap_or("").trim();
+    let from_mime = match base_mime.to_ascii_lowercase().as_str() {
         "image/svg+xml" => Some(Format::Svg),
         "image/bmp" | "image/x-ms-bmp" => Some(Format::Bmp),
         "image/tiff" => Some(Format::Tiff),
@@ -258,6 +293,151 @@ fn strip_comments(input: &str) -> String {
     out
 }
 
+fn local_tag_name(name: &str) -> &str {
+    name.rsplit_once(':').map_or(name, |(_, local)| local)
+}
+
+fn is_dangerous_svg_element(name: &str) -> bool {
+    let local = local_tag_name(name);
+    local.eq_ignore_ascii_case("script")
+        || local.eq_ignore_ascii_case("foreignobject")
+        || local.eq_ignore_ascii_case("iframe")
+        || local.eq_ignore_ascii_case("object")
+        || local.eq_ignore_ascii_case("embed")
+        || local.eq_ignore_ascii_case("set")
+        || local.eq_ignore_ascii_case("animate")
+        || local.eq_ignore_ascii_case("animatemotion")
+        || local.eq_ignore_ascii_case("animatetransform")
+        || local.eq_ignore_ascii_case("handler")
+        || local.eq_ignore_ascii_case("listener")
+}
+
+fn is_dangerous_svg_attribute(name: &str, raw_value: Option<&str>) -> bool {
+    let local = local_tag_name(name);
+    if local
+        .as_bytes()
+        .get(..2)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"on"))
+    {
+        return true;
+    }
+    if local.eq_ignore_ascii_case("href")
+        && let Some(val) = raw_value
+    {
+        return is_dangerous_svg_url(val);
+    }
+    false
+}
+
+fn is_dangerous_svg_url(raw_value: &str) -> bool {
+    let decoded = decode_xml_entities(raw_value);
+    let normalized: String = decoded
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if normalized.starts_with("javascript:") || normalized.starts_with("vbscript:") {
+        return true;
+    }
+    if normalized.starts_with("data:") {
+        return !is_safe_raster_data_uri(&normalized);
+    }
+    false
+}
+
+fn is_safe_raster_data_uri(normalized_lower: &str) -> bool {
+    const SAFE_RASTER_PREFIXES: &[&str] = &[
+        "data:image/png",
+        "data:image/jpeg",
+        "data:image/gif",
+        "data:image/webp",
+    ];
+    SAFE_RASTER_PREFIXES.iter().any(|prefix| {
+        normalized_lower
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(';') || rest.starts_with(','))
+    })
+}
+
+fn decode_xml_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let bytes = after.as_bytes();
+        // Scan ASCII entity characters (`#` / alphanumerics) until `;` without an
+        // arbitrary byte cap so arbitrarily zero-padded numeric entities still decode.
+        // Because `&` terminates the inner scan, each byte between `&`s is visited once (O(N)).
+        let mut semi_pos = None;
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b';' {
+                semi_pos = Some(idx);
+                break;
+            }
+            if b != b'#' && !b.is_ascii_alphanumeric() {
+                break;
+            }
+        }
+        if let Some(semi) = semi_pos
+            && let Some(ch) = decode_xml_entity(&after[..semi])
+        {
+            out.push(ch);
+            rest = &after[semi + 1..];
+            continue;
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_xml_entity(name: &str) -> Option<char> {
+    if name.eq_ignore_ascii_case("amp") {
+        return Some('&');
+    }
+    if name.eq_ignore_ascii_case("lt") {
+        return Some('<');
+    }
+    if name.eq_ignore_ascii_case("gt") {
+        return Some('>');
+    }
+    if name.eq_ignore_ascii_case("quot") {
+        return Some('"');
+    }
+    if name.eq_ignore_ascii_case("apos") {
+        return Some('\'');
+    }
+    if name.eq_ignore_ascii_case("colon") {
+        return Some(':');
+    }
+    if name.eq_ignore_ascii_case("tab") {
+        return Some('\t');
+    }
+    if name.eq_ignore_ascii_case("newline") {
+        return Some('\n');
+    }
+    let num = name.strip_prefix('#')?;
+    let (radix, digits) = match num.strip_prefix(['x', 'X']) {
+        Some(hex) => (16, hex),
+        None => (10, num),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let trimmed = digits.trim_start_matches('0');
+    let code = if trimmed.is_empty() {
+        0
+    } else {
+        u32::from_str_radix(trimmed, radix).ok()?
+    };
+    char::from_u32(code)
+}
+
 fn is_editor_element(name: &str) -> bool {
     name == "metadata" || name.starts_with("sodipodi:") || name.starts_with("inkscape:")
 }
@@ -312,6 +492,16 @@ fn remove_elements(input: &str, matches: fn(&str) -> bool) -> String {
         let lt = i + rel;
         out.push_str(&input[i..lt]);
 
+        // Skip XML comments intact so tags inside comments do not affect element matching.
+        if input[lt..].starts_with("<!--") {
+            let end = input[lt + 4..]
+                .find("-->")
+                .map_or(input.len(), |pos| lt + 4 + pos + 3);
+            out.push_str(&input[lt..end]);
+            i = end;
+            continue;
+        }
+
         let name = start_tag_name(input, lt);
         if name.is_empty() || !matches(name) {
             out.push('<');
@@ -334,15 +524,23 @@ fn remove_elements(input: &str, matches: fn(&str) -> bool) -> String {
 
 /// Returns the index just past the close tag matching an already-opened `name`.
 fn skip_element(input: &str, from: usize, name: &str) -> usize {
+    let is_script = local_tag_name(name).eq_ignore_ascii_case("script");
+    let name_bytes = name.as_bytes();
     let mut depth = 1usize;
     let mut i = from;
     while let Some(rel) = input[i..].find('<') {
         let lt = i + rel;
         let is_close = input[lt..].strip_prefix("</").is_some_and(|rest| {
-            rest.starts_with(name)
-                && rest[name.len()..].starts_with(|c: char| c == '>' || c.is_whitespace())
+            let rest_bytes = rest.as_bytes();
+            rest_bytes
+                .get(..name_bytes.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(name_bytes))
+                && rest_bytes
+                    .get(name_bytes.len())
+                    .is_some_and(|&b| b == b'>' || b == b'/' || b.is_ascii_whitespace())
         });
-        let is_open = !is_close && start_tag_name(input, lt) == name;
+        let is_open =
+            !is_script && !is_close && start_tag_name(input, lt).eq_ignore_ascii_case(name);
         if !is_close && !is_open {
             i = lt + 1;
             continue;
@@ -364,16 +562,24 @@ fn skip_element(input: &str, from: usize, name: &str) -> usize {
     input.len()
 }
 
-fn strip_editor_attributes(input: &str) -> String {
+fn strip_attributes(input: &str, should_strip: fn(&str, Option<&str>) -> bool) -> String {
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while let Some(rel) = input[i..].find('<') {
         let lt = i + rel;
         out.push_str(&input[i..lt]);
+        if input[lt..].starts_with("<!--") {
+            let end = input[lt + 4..]
+                .find("-->")
+                .map_or(input.len(), |pos| lt + 4 + pos + 3);
+            out.push_str(&input[lt..end]);
+            i = end;
+            continue;
+        }
         let name = start_tag_name(input, lt);
         match tag_end(input, lt) {
             Some(end) if !name.is_empty() => {
-                out.push_str(&strip_tag_attributes(&input[lt..=end]));
+                out.push_str(&strip_tag_attributes(&input[lt..=end], should_strip));
                 i = end + 1;
             }
             _ => {
@@ -386,8 +592,8 @@ fn strip_editor_attributes(input: &str) -> String {
     out
 }
 
-/// Removes editor attributes from a single start tag, leaving every other byte intact.
-fn strip_tag_attributes(tag: &str) -> String {
+/// Removes matching attributes from a single start tag, leaving every other byte intact.
+fn strip_tag_attributes(tag: &str, should_strip: fn(&str, Option<&str>) -> bool) -> String {
     let bytes = tag.as_bytes();
     let end = bytes.len() - 1; // index of the closing '>'
     let mut out = String::with_capacity(tag.len());
@@ -421,6 +627,7 @@ fn strip_tag_attributes(tag: &str) -> String {
         while q < end && is_ws(bytes[q]) {
             q += 1;
         }
+        let mut attr_value: Option<&str> = None;
         if q < end && bytes[q] == b'=' {
             q += 1;
             while q < end && is_ws(bytes[q]) {
@@ -428,21 +635,28 @@ fn strip_tag_attributes(tag: &str) -> String {
             }
             if q < end && (bytes[q] == b'"' || bytes[q] == b'\'') {
                 let quote = bytes[q];
-                q += 1;
+                let val_start = q + 1;
+                q = val_start;
                 while q < end && bytes[q] != quote {
                     q += 1;
                 }
+                attr_value = Some(&tag[val_start..q]);
                 q = (q + 1).min(end);
             } else {
-                while q < end && !is_ws(bytes[q]) {
+                let val_start = q;
+                while q < end && !is_ws(bytes[q]) && !(q + 1 == end && bytes[q] == b'/') {
                     q += 1;
                 }
+                attr_value = Some(&tag[val_start..q]);
             }
             p = q;
         }
 
-        if is_editor_attribute(attr_name) {
+        if should_strip(attr_name, attr_value) {
             out.push_str(tag[copied..attr_start].trim_end());
+            if p < end && !is_ws(bytes[p]) && bytes[p] != b'/' {
+                out.push(' ');
+            }
             copied = p;
         }
     }
@@ -833,5 +1047,157 @@ mod tests {
         let _ = minify_svg("<svg><!-- never closed");
         let _ = minify_svg("<svg attr=\"unterminated");
         assert_eq!(minify_svg(""), "");
+    }
+
+    #[test]
+    fn sanitize_svg_strips_scripts_foreign_objects_embeds_events_and_unsafe_hrefs() {
+        let hostile = r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" onload="alert(1)">
+            <script>var s = "<script>"; alert(1);</script>
+            <SCRIPT type="text/javascript">evil()</SCRIPT>
+            <foreignObject width="100" height="100"><body xmlns="http://www.w3.org/1999/xhtml"><script>x()</script></body></foreignObject>
+            <iframe src="https://evil.example">fallback</iframe>
+            <object data="evil.swf">bad</object>
+            <embed src="evil.swf"/>
+            <a href="javascript:alert(1)" ONCLICK="steal()"><rect width="10" height="10" onmouseover=evil()/></a>
+            <a xlink:href="  java&#x09;script:alert(2)"><circle r="5"/></a>
+            <a href="&#106;avascript:alert(3)"><line x1="0" y1="0" x2="1" y2="1"/></a>
+            <a href="vbscript:msgbox(1)"><path d="M0 0"/></a>
+            <a href="data:text/html,&lt;script&gt;alert(1)&lt;/script&gt;"><text>bad</text></a>
+            <image xlink:href="data:image/svg+xml;base64,PHN2Zz4=" width="10" height="10"/>
+            <use xlink:href="#safe-icon" href="#also-safe" id="ok"/>
+        </svg>"##;
+
+        let sanitized = sanitize_svg(hostile);
+        assert!(
+            !sanitized.to_ascii_lowercase().contains("<script"),
+            "{sanitized}"
+        );
+        assert!(
+            !sanitized.to_ascii_lowercase().contains("foreignobject"),
+            "{sanitized}"
+        );
+        assert!(
+            !sanitized.to_ascii_lowercase().contains("<iframe"),
+            "{sanitized}"
+        );
+        assert!(
+            !sanitized.to_ascii_lowercase().contains("<object"),
+            "{sanitized}"
+        );
+        assert!(
+            !sanitized.to_ascii_lowercase().contains("<embed"),
+            "{sanitized}"
+        );
+        assert!(
+            !sanitized.to_ascii_lowercase().contains("onload"),
+            "{sanitized}"
+        );
+        assert!(
+            !sanitized.to_ascii_lowercase().contains("onclick"),
+            "{sanitized}"
+        );
+        assert!(
+            !sanitized.to_ascii_lowercase().contains("onmouseover"),
+            "{sanitized}"
+        );
+        assert!(
+            !sanitized.to_ascii_lowercase().contains("javascript:"),
+            "{sanitized}"
+        );
+        assert!(
+            !sanitized.to_ascii_lowercase().contains("vbscript:"),
+            "{sanitized}"
+        );
+        assert!(
+            !sanitized.to_ascii_lowercase().contains("data:text/html"),
+            "{sanitized}"
+        );
+        assert!(
+            !sanitized
+                .to_ascii_lowercase()
+                .contains("data:image/svg+xml"),
+            "{sanitized}"
+        );
+        assert!(
+            sanitized.contains("xlink:href=\"#safe-icon\""),
+            "{sanitized}"
+        );
+        assert!(sanitized.contains("href=\"#also-safe\""), "{sanitized}");
+        assert!(
+            sanitized.contains("<rect width=\"10\" height=\"10\"/>"),
+            "{sanitized}"
+        );
+        assert!(sanitized.contains("<circle r=\"5\"/>"), "{sanitized}");
+
+        // minify_svg also enforces sanitization (including comment-splitting attempts).
+        let minified =
+            minify_svg("<svg onload='x()'><sc<!-- -->ript>bad()</script><circle r='3'/></svg>");
+        assert_eq!(minified, "<svg><circle r='3'/></svg>");
+    }
+
+    #[test]
+    fn sanitize_and_minify_svg_defeat_tag_splitting_padded_entities_animations_and_utf8() {
+        // Nested tag-splitting (<scr<script/>ipt>) and editor-element splitting (<scr<metadata/>ipt>).
+        let split_script = sanitize_svg("<svg><scr<script/>ipt>alert(1)</script><rect/></svg>");
+        assert_eq!(split_script, "<svg><rect/></svg>");
+
+        let split_meta = minify_svg(
+            "<svg on<metadata/>load=\"evil()\"><scr<metadata/>ipt>x()</script><circle r=\"2\"/></svg>",
+        );
+        assert_eq!(split_meta, "<svg><circle r=\"2\"/></svg>");
+
+        // Zero-padded numeric entities and HTML5 named entities (&Tab;, &NewLine;, &Colon;).
+        let padded = sanitize_svg(concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">"#,
+            r#"<a href="java&#00000000009;script:alert(1)"><rect/></a>"#,
+            r#"<a xlink:href="java&Tab;script&Colon;alert(2)"><circle/></a>"#,
+            r#"<a href="java&NewLine;script:alert(3)"><line/></a>"#,
+            r#"<a href="data:application/xhtml+xml,<html/>"><path/></a>"#,
+            r#"<a href="data:text/xml,<svg/>"><ellipse/></a>"#,
+            r#"<image href="data:image/png;base64,iVBORw0KGgo="/>"#,
+            r#"<set attributeName="href" to="javascript:alert(4)"/>"#,
+            r#"<animate attributeName="href" values="javascript:alert(5)">inner</animate>"#,
+            r#"<animateMotion path="M0 0"/>"#,
+            r#"<animateTransform type="rotate"/>"#,
+            r#"<handler>evil()</handler>"#,
+            r##"<listener event="load" handler="#x"/>"##,
+            r#"</svg>"#,
+        ));
+        assert!(!padded.contains("javascript:"), "{padded}");
+        assert!(!padded.contains("application/xhtml+xml"), "{padded}");
+        assert!(!padded.contains("text/xml"), "{padded}");
+        assert!(!padded.contains("<set"), "{padded}");
+        assert!(!padded.contains("<animate"), "{padded}");
+        assert!(!padded.contains("<handler"), "{padded}");
+        assert!(!padded.contains("<listener"), "{padded}");
+        assert!(
+            padded.contains(r#"<image href="data:image/png;base64,iVBORw0KGgo="/>"#),
+            "{padded}"
+        );
+
+        // Non-ASCII UTF-8 char-boundary safety (must never panic).
+        let utf8_attr = sanitize_svg("<svg><rect Ḁ=\"1\" width=\"5\"/></svg>");
+        assert!(utf8_attr.contains("width=\"5\""), "{utf8_attr}");
+
+        let utf8_script =
+            sanitize_svg("<svg><script>var s=\"</a漢字>\";</script><circle r=\"1\"/></svg>");
+        assert_eq!(utf8_script, "<svg><circle r=\"1\"/></svg>");
+
+        // 9-deep nested tag-splitting exceeds MAX_SANITIZE_PASSES and must fail closed.
+        let deep_split = format!(
+            "<svg><scr{}<script/>{}ipt>alert(1)</script></svg>",
+            "<scr".repeat(7),
+            "ipt/>".repeat(7),
+        );
+        let deep_sanitized = sanitize_svg(&deep_split);
+        assert!(deep_sanitized.is_empty(), "{deep_sanitized}");
+
+        // 80-zero-padded numeric entity (> 64 bytes) must still decode and be stripped.
+        let long_padded = format!(
+            r#"<svg><a href="java&#{}9;script:alert(1)"><rect/></a></svg>"#,
+            "0".repeat(80),
+        );
+        let long_sanitized = sanitize_svg(&long_padded);
+        assert!(!long_sanitized.contains("href="), "{long_sanitized}");
     }
 }

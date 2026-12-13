@@ -8,24 +8,25 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use flate2::read::{DeflateDecoder, ZlibDecoder};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use walkdir::WalkDir;
 
 use pergamon_core::error::Result;
-use pergamon_core::pack::types::{DocType, DocumentInput, PackMetaInput};
+use pergamon_core::pack::types::{DocType, DocumentInput, MediaTier, PackMetaInput};
 use pergamon_core::pack::writer::PackWriter;
 
 use crate::builder::{
-    BuildOptions, BuildStats, extract_toc_from_html, ingest_asset, make_html_document, slugify,
-    unique_slug,
+    BuildOptions, BuildStats, extract_toc_from_html, ingest_asset,
+    make_html_document_with_media_tier, slugify, unique_slug,
 };
-use crate::distill::distill_html;
+use crate::distill::distill_html_with_data_images;
 
 /// Minimum non-whitespace character count before a PDF is treated as sparse/scanned.
 const SPARSE_TEXT_THRESHOLD: usize = 40;
@@ -469,7 +470,7 @@ fn process_pdf_document(
     })
     .to_string();
 
-    Ok(Some(make_html_document(
+    Ok(Some(make_html_document_with_media_tier(
         slug,
         None,
         DocType::Manual,
@@ -482,6 +483,7 @@ fn process_pdf_document(
         hints,
         &state.options.default_taxonomy,
         Some(metadata_json),
+        state.options.media_tier,
     )))
 }
 
@@ -510,7 +512,8 @@ fn process_html_document(
 
     // Distill first so site chrome (<nav>, <footer>, <aside>, comments, etc.) is stripped
     // before rewriting <img> references and ingesting companion diagram assets.
-    let pre_distilled = distill_html(&source);
+    let allow_data_images = state.options.media_tier != MediaTier::Text;
+    let pre_distilled = distill_html_with_data_images(&source, allow_data_images);
     let (rewritten_html, diagrams_extracted) =
         rewrite_html_images(&pre_distilled.html, &doc_file.dir, state)?;
 
@@ -522,7 +525,7 @@ fn process_html_document(
     })
     .to_string();
 
-    Ok(Some(make_html_document(
+    Ok(Some(make_html_document_with_media_tier(
         slug,
         None,
         DocType::Manual,
@@ -535,6 +538,7 @@ fn process_html_document(
         hints,
         &state.options.default_taxonomy,
         Some(metadata_json),
+        state.options.media_tier,
     )))
 }
 
@@ -560,7 +564,8 @@ fn process_markdown_document(
     let (heading, rendered_html) = render_markdown(&source);
     let title = heading.unwrap_or_else(|| humanize_stem(&doc_file.path));
 
-    let pre_distilled = distill_html(&rendered_html);
+    let allow_data_images = state.options.media_tier != MediaTier::Text;
+    let pre_distilled = distill_html_with_data_images(&rendered_html, allow_data_images);
     let (rewritten_html, diagrams_extracted) =
         rewrite_html_images(&pre_distilled.html, &doc_file.dir, state)?;
 
@@ -572,7 +577,7 @@ fn process_markdown_document(
     })
     .to_string();
 
-    Ok(Some(make_html_document(
+    Ok(Some(make_html_document_with_media_tier(
         slug,
         None,
         DocType::Manual,
@@ -585,6 +590,7 @@ fn process_markdown_document(
         hints,
         &state.options.default_taxonomy,
         Some(metadata_json),
+        state.options.media_tier,
     )))
 }
 
@@ -619,7 +625,7 @@ fn process_text_document(
     })
     .to_string();
 
-    Ok(Some(make_html_document(
+    Ok(Some(make_html_document_with_media_tier(
         slug,
         None,
         DocType::Manual,
@@ -632,6 +638,7 @@ fn process_text_document(
         hints,
         &state.options.default_taxonomy,
         Some(metadata_json),
+        state.options.media_tier,
     )))
 }
 
@@ -712,53 +719,40 @@ fn clean_pdf_metadata_text(raw: &str) -> String {
     collapse_whitespace(&filtered)
 }
 
-/// Pure-Rust PDF text extractor supporting `(text) Tj`, `TJ` arrays, and `<hex> Tj` strings.
+/// Maximum decompressed size (4 MiB) accepted from a single `/FlateDecode` PDF stream.
+const MAX_PDF_STREAM_DECOMPRESSED_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Pure-Rust PDF text extractor supporting `(text) Tj`, `TJ` arrays, `<hex> Tj` strings,
+/// and `/FlateDecode` compressed content streams (zlib with raw-deflate fallback, capped at
+/// 4 MiB per stream).
 ///
-/// Only scans `BT`…`ET` blocks and skips binary/image/filtered `stream`…`endstream` payloads
-/// so compressed or raster bytes never emit mojibake or defeat the OCR fallback.
+/// Only scans `BT`…`ET` blocks and skips image, DCT, JBIG2, CCITT, Crypt, and other
+/// non-text binary streams so raster or unreadable bytes never emit mojibake or defeat
+/// the OCR fallback.
 fn extract_pdf_text(data: &[u8]) -> String {
     let mut out = String::new();
-    let skip_ranges = collect_non_text_stream_ranges(data);
-    let mut skip_idx = 0usize;
-    let mut pos = 0usize;
-
-    while pos < data.len() {
-        while skip_idx < skip_ranges.len() && skip_ranges[skip_idx].1 <= pos {
-            skip_idx += 1;
-        }
-        let region_end = if skip_idx < skip_ranges.len() {
-            if pos >= skip_ranges[skip_idx].0 {
-                pos = skip_ranges[skip_idx].1;
-                continue;
-            }
-            skip_ranges[skip_idx].0
-        } else {
-            data.len()
-        };
-
-        let slice = &data[pos..region_end];
-        let mut local_pos = 0usize;
-        while let Some(bt_start) = find_pdf_operator(slice, local_pos, b"BT") {
-            let block_start = bt_start + 2;
-            let block_end = find_pdf_operator(slice, block_start, b"ET").unwrap_or(slice.len());
-            extract_text_from_pdf_slice(&slice[block_start..block_end], &mut out);
-            if !out.ends_with("\n\n") && !out.is_empty() {
-                out.push_str("\n\n");
-            }
-            local_pos = (block_end + 2).min(slice.len());
-        }
-
-        pos = region_end;
-    }
-
+    extract_pdf_streams(data, &mut out);
     normalize_pdf_text(&out)
 }
 
-/// Returns byte ranges of `stream`…`endstream` payloads whose object dictionary marks them
-/// as image XObjects or filtered/compressed streams.
-fn collect_non_text_stream_ranges(data: &[u8]) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
+fn extract_bt_et_blocks(slice: &[u8], out: &mut String) {
+    let mut local_pos = 0usize;
+    while let Some(bt_start) = find_pdf_operator(slice, local_pos, b"BT") {
+        let block_start = bt_start + 2;
+        let block_end = find_pdf_operator(slice, block_start, b"ET").unwrap_or(slice.len());
+        extract_text_from_pdf_slice(&slice[block_start..block_end], out);
+        if !out.ends_with("\n\n") && !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        local_pos = (block_end + 2).min(slice.len());
+    }
+}
+
+/// Scans `data` for PDF `stream`…`endstream` regions, decompressing `/FlateDecode` content
+/// streams via `flate2` (capped at 4 MiB each) while skipping image and non-text streams.
+fn extract_pdf_streams(data: &[u8], out: &mut String) {
     let mut pos = 0usize;
+    let mut scan_pos = 0usize;
     let mut prev_endstream_end = 0usize;
 
     while let Some(rel) = find_subslice(&data[pos..], b"stream") {
@@ -773,19 +767,274 @@ fn collect_non_text_stream_ranges(data: &[u8]) -> Vec<(usize, usize)> {
             pos = after_kw;
             continue;
         }
-        let Some(end_rel) = find_subslice(&data[payload_start..], b"endstream") else {
-            break;
-        };
-        let endstream_end = payload_start + end_rel + 9;
-        let dict_slice = object_dict_before_stream(data, prev_endstream_end, stream_kw);
-        if is_image_xobject_dict(dict_slice) || has_pdf_filter(dict_slice) {
-            ranges.push((payload_start, endstream_end));
+
+        // Extract any top-level uncompressed BT..ET blocks outside streams before this stream.
+        if scan_pos < stream_kw {
+            extract_bt_et_blocks(&data[scan_pos..stream_kw], out);
         }
+
+        let dict_slice = object_dict_before_stream(data, prev_endstream_end, stream_kw);
+
+        // Locate stream end: prefer an exact direct `/Length N` if it lands on `endstream`,
+        // otherwise scan forward for `endstream`.
+        let (raw_payload, trimmed_payload, endstream_end) = if let Some((exact_end, end_kw_end)) =
+            locate_stream_end_by_length(data, payload_start, dict_slice)
+        {
+            let payload = &data[payload_start..exact_end];
+            (payload, payload, end_kw_end)
+        } else {
+            let Some(end_rel) = find_subslice(&data[payload_start..], b"endstream") else {
+                scan_pos = data.len();
+                break;
+            };
+            let raw_end = payload_start + end_rel;
+            let raw = &data[payload_start..raw_end];
+            let trimmed = strip_one_trailing_eol(raw);
+            (raw, trimmed, raw_end + 9)
+        };
+
+        if !is_non_text_pdf_stream_dict(dict_slice) {
+            match classify_pdf_stream_filter(dict_slice) {
+                StreamFilterKind::None => {
+                    extract_bt_et_blocks(trimmed_payload, out);
+                }
+                StreamFilterKind::FlateDecode => {
+                    if let Some(decompressed) =
+                        decompress_flate_stream(trimmed_payload, raw_payload)
+                    {
+                        extract_bt_et_blocks(&decompressed, out);
+                    }
+                }
+                StreamFilterKind::Other => {}
+            }
+        }
+
         prev_endstream_end = endstream_end;
         pos = endstream_end;
+        scan_pos = endstream_end;
     }
 
-    ranges
+    if scan_pos < data.len() {
+        extract_bt_et_blocks(&data[scan_pos..], out);
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum StreamFilterKind {
+    None,
+    FlateDecode,
+    Other,
+}
+
+fn classify_pdf_stream_filter(dict: &[u8]) -> StreamFilterKind {
+    let mut pos = 0usize;
+    while let Some(rel) = find_subslice(&dict[pos..], b"/Filter") {
+        let after = pos + rel + 7;
+        if dict.get(after).is_none_or(|&b| is_pdf_delim(b)) {
+            let val_start = skip_pdf_ws(dict, after);
+            if dict.get(val_start) == Some(&b'[') {
+                let inner_start = val_start + 1;
+                let Some(close_rel) = dict[inner_start..].iter().position(|&b| b == b']') else {
+                    return StreamFilterKind::Other;
+                };
+                let names = parse_pdf_name_list(&dict[inner_start..inner_start + close_rel]);
+                if names.len() == 1 && (names[0] == b"FlateDecode" || names[0] == b"Fl") {
+                    return StreamFilterKind::FlateDecode;
+                }
+                return StreamFilterKind::Other;
+            }
+            if dict.get(val_start) == Some(&b'/') {
+                let name_start = val_start + 1;
+                let mut name_end = name_start;
+                while name_end < dict.len() && !is_pdf_delim(dict[name_end]) {
+                    name_end += 1;
+                }
+                let name = &dict[name_start..name_end];
+                if name == b"FlateDecode" || name == b"Fl" {
+                    return StreamFilterKind::FlateDecode;
+                }
+                return StreamFilterKind::Other;
+            }
+            return StreamFilterKind::Other;
+        }
+        pos = after;
+    }
+    StreamFilterKind::None
+}
+
+fn parse_pdf_name_list(slice: &[u8]) -> Vec<&[u8]> {
+    let mut names = Vec::new();
+    let mut i = 0usize;
+    while i < slice.len() {
+        i = skip_pdf_ws(slice, i);
+        if i >= slice.len() {
+            break;
+        }
+        if slice[i] == b'/' {
+            let start = i + 1;
+            i = start;
+            while i < slice.len() && !is_pdf_delim(slice[i]) {
+                i += 1;
+            }
+            names.push(&slice[start..i]);
+        } else {
+            i += 1;
+        }
+    }
+    names
+}
+
+fn is_non_text_pdf_stream_dict(dict: &[u8]) -> bool {
+    if is_image_xobject_dict(dict) {
+        return true;
+    }
+    // Skip XRef and ObjStm binary structural streams.
+    if has_pdf_key_name_value(dict, b"/Type", b"/XRef")
+        || has_pdf_key_name_value(dict, b"/Type", b"/ObjStm")
+    {
+        return true;
+    }
+    // Skip known image/encryption filters anywhere in the dictionary.
+    for blocked_filter in [
+        b"/DCTDecode".as_slice(),
+        b"/DCT".as_slice(),
+        b"/JBIG2Decode".as_slice(),
+        b"/CCITTFaxDecode".as_slice(),
+        b"/CCF".as_slice(),
+        b"/JPXDecode".as_slice(),
+        b"/Crypt".as_slice(),
+    ] {
+        if has_pdf_name_token(dict, blocked_filter) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_pdf_name_token(dict: &[u8], token: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while let Some(rel) = find_subslice(&dict[pos..], token) {
+        let after = pos + rel + token.len();
+        if dict.get(after).is_none_or(|&b| is_pdf_delim(b)) {
+            return true;
+        }
+        pos = after;
+    }
+    false
+}
+
+fn has_pdf_key_name_value(dict: &[u8], key: &[u8], expected_val: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while let Some(rel) = find_subslice(&dict[pos..], key) {
+        let after = pos + rel + key.len();
+        if dict.get(after).is_none_or(|&b| is_pdf_delim(b)) {
+            let val_pos = skip_pdf_ws(dict, after);
+            if dict[val_pos..].starts_with(expected_val) {
+                let after_val = val_pos + expected_val.len();
+                if dict.get(after_val).is_none_or(|&b| is_pdf_delim(b)) {
+                    return true;
+                }
+            }
+        }
+        pos = after;
+    }
+    false
+}
+
+fn locate_stream_end_by_length(
+    data: &[u8],
+    payload_start: usize,
+    dict: &[u8],
+) -> Option<(usize, usize)> {
+    let length = parse_direct_pdf_length(dict)?;
+    let exact_end = payload_start.checked_add(length)?;
+    if exact_end > data.len() {
+        return None;
+    }
+    let mut cursor = exact_end;
+    while matches!(data.get(cursor), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        cursor += 1;
+    }
+    if data[cursor..].starts_with(b"endstream") {
+        Some((exact_end, cursor + 9))
+    } else {
+        None
+    }
+}
+
+fn parse_direct_pdf_length(dict: &[u8]) -> Option<usize> {
+    let mut pos = 0usize;
+    while let Some(rel) = find_subslice(&dict[pos..], b"/Length") {
+        let after = pos + rel + 7;
+        if dict.get(after).is_none_or(|&b| is_pdf_delim(b)) {
+            let num_start = skip_pdf_ws(dict, after);
+            let mut num_end = num_start;
+            while num_end < dict.len() && dict[num_end].is_ascii_digit() {
+                num_end += 1;
+            }
+            if num_end > num_start {
+                // Reject indirect reference `/Length 5 0 R` (next token is another number).
+                let after_num = skip_pdf_ws(dict, num_end);
+                if dict.get(after_num).is_some_and(u8::is_ascii_digit) {
+                    return None;
+                }
+                return std::str::from_utf8(&dict[num_start..num_end])
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok());
+            }
+        }
+        pos = after;
+    }
+    None
+}
+
+fn strip_one_trailing_eol(slice: &[u8]) -> &[u8] {
+    if let Some(stripped) = slice.strip_suffix(b"\r\n") {
+        stripped
+    } else if let Some(stripped) = slice.strip_suffix(b"\n") {
+        stripped
+    } else if let Some(stripped) = slice.strip_suffix(b"\r") {
+        stripped
+    } else {
+        slice
+    }
+}
+
+/// Decompresses a `/FlateDecode` stream using zlib with a raw-deflate fallback,
+/// strictly capped at [`MAX_PDF_STREAM_DECOMPRESSED_BYTES`] (4 MiB) via `.take`.
+fn decompress_flate_stream(trimmed: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
+    // Zlib framing ignores trailing bytes after the Adler-32 footer, so try `raw` first
+    // in case the Adler-32 footer itself ended in 0x0A or 0x0D.
+    if let Some(buf) = try_decompress_capped(ZlibDecoder::new(raw)) {
+        return Some(buf);
+    }
+    if trimmed.len() != raw.len()
+        && let Some(buf) = try_decompress_capped(ZlibDecoder::new(trimmed))
+    {
+        return Some(buf);
+    }
+    if let Some(buf) = try_decompress_capped(DeflateDecoder::new(trimmed)) {
+        return Some(buf);
+    }
+    if trimmed.len() != raw.len() {
+        return try_decompress_capped(DeflateDecoder::new(raw));
+    }
+    None
+}
+
+fn try_decompress_capped<R: Read>(reader: R) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    let cap = MAX_PDF_STREAM_DECOMPRESSED_BYTES;
+    let mut limited = reader.take(cap + 1);
+    match limited.read_to_end(&mut buf) {
+        Ok(_) => {
+            if buf.len() as u64 > cap {
+                buf.truncate(cap as usize);
+            }
+            (!buf.is_empty()).then_some(buf)
+        }
+        Err(_) => None,
+    }
 }
 
 fn extract_text_from_pdf_slice(slice: &[u8], out: &mut String) {
@@ -1141,44 +1390,51 @@ fn stream_payload_start(data: &[u8], mut p: usize) -> Option<usize> {
     }
 }
 
-/// Returns the current object's `<< ... >>` dictionary immediately preceding `stream_kw`,
-/// bounded after `prev_endstream_end` and the last `endstream` or `endobj` before `stream_kw`.
+/// Returns the current stream's own balanced `<< ... >>` dictionary immediately preceding
+/// `stream_kw`, bounded after `prev_endstream_end` and the last `endstream` or `endobj`.
+///
+/// Scanning backwards with balanced `>>`/`<<` depth tracking prevents a previous object's
+/// `/Filter` from poisoning the next stream while also allowing literal strings containing
+/// `"obj"` (e.g. `/Note (see obj 1)`) inside the stream's dictionary without truncating it.
 fn object_dict_before_stream(data: &[u8], prev_endstream_end: usize, stream_kw: usize) -> &[u8] {
     let lower = prev_endstream_end.min(stream_kw);
     let window = &data[lower..stream_kw];
     let after_endstream = rfind_subslice(window, b"endstream").map_or(lower, |i| lower + i + 9);
     let tail = &data[after_endstream..stream_kw];
-    let obj_start =
+    let lower_bound =
         rfind_subslice(tail, b"endobj").map_or(after_endstream, |i| after_endstream + i + 6);
-    let header = &data[obj_start..stream_kw];
 
-    let Some(dict_open) = find_subslice(header, b"<<") else {
-        return &[];
-    };
-    let Some(dict_close) = rfind_subslice(&header[dict_open..], b">>") else {
-        return &[];
-    };
-    &header[dict_open..dict_open + dict_close + 2]
-}
-
-fn has_pdf_filter(dict: &[u8]) -> bool {
-    let mut pos = 0usize;
-    while let Some(rel) = find_subslice(&dict[pos..], b"/Filter") {
-        let after = pos + rel + 7;
-        if dict.get(after).is_none_or(|&b| is_pdf_delim(b)) {
-            return true;
-        }
-        pos = after;
+    // Skip trailing PDF whitespace immediately before `stream_kw`; a stream's dictionary
+    // must end with `>>`.
+    let mut dict_end = stream_kw;
+    while dict_end > lower_bound && is_pdf_ws(data[dict_end - 1]) {
+        dict_end -= 1;
     }
-    false
+    if dict_end < lower_bound + 2 || &data[dict_end - 2..dict_end] != b">>" {
+        return &[];
+    }
+
+    let mut i = dict_end - 2;
+    let mut depth = 1usize;
+    while i >= lower_bound + 2 {
+        if &data[i - 2..i] == b">>" {
+            depth += 1;
+            i -= 2;
+        } else if &data[i - 2..i] == b"<<" {
+            depth -= 1;
+            i -= 2;
+            if depth == 0 {
+                return &data[i..dict_end];
+            }
+        } else {
+            i -= 1;
+        }
+    }
+    &[]
 }
 
 fn is_image_xobject_dict(dict: &[u8]) -> bool {
-    let Some(sub_pos) = find_subslice(dict, b"/Subtype") else {
-        return false;
-    };
-    let rest = skip_pdf_ws(dict, sub_pos + 8);
-    dict[rest..].starts_with(b"/Image")
+    has_pdf_key_name_value(dict, b"/Subtype", b"/Image")
 }
 
 fn detect_embedded_image_format(payload: &[u8]) -> Option<(&'static str, &'static str)> {
@@ -2331,5 +2587,109 @@ stream  \r\n",
         assert!(!is_valid_ocr_lang("-l"));
         assert!(!is_valid_ocr_lang("eng+"));
         assert!(!is_valid_ocr_lang("eng;rm -rf /"));
+    }
+
+    #[test]
+    fn pdf_flate_decode_extracts_zlib_and_raw_deflate_and_bounds_dicts() {
+        use flate2::Compression;
+        use flate2::write::{DeflateEncoder, ZlibEncoder};
+        use std::io::Write;
+
+        let mut z_enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        z_enc
+            .write_all(b"BT /F1 12 Tf (FlateDecode solar distillation guide) Tj ET")
+            .expect("zlib write");
+        let zlib_stream = z_enc.finish().expect("zlib finish");
+
+        let mut d_enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        d_enc
+            .write_all(b"BT /F1 12 Tf (Raw deflate rainwater catchment instructions) Tj ET")
+            .expect("deflate write");
+        let deflate_stream = d_enc.finish().expect("deflate finish");
+
+        // Also include an image stream with /Filter /FlateDecode that MUST be skipped,
+        // and an uncompressed stream immediately after a /DCTDecode object missing `endobj`.
+        let mut img_z = ZlibEncoder::new(Vec::new(), Compression::default());
+        img_z
+            .write_all(b"BT (Image pixel fake text) Tj ET")
+            .expect("img write");
+        let img_flate = img_z.finish().expect("img finish");
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        // Object 1: zlib-compressed content stream with `/Note (see obj 1)` and nested dict
+        // inside its dictionary (must NOT truncate `/Filter /FlateDecode`).
+        pdf.extend_from_slice(
+            format!(
+                "1 0 obj << /Filter /FlateDecode /Note (see obj 1) /Extra << /K 1 >> /Length {} >>\nstream\n",
+                zlib_stream.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&zlib_stream);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        // Object 2: raw-deflate content stream with array filter syntax.
+        pdf.extend_from_slice(
+            format!(
+                "2 0 obj << /Filter [/FlateDecode] /Length {} >>\nstream\n",
+                deflate_stream.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&deflate_stream);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        // Object 3: Flate-compressed Image XObject (must be skipped!).
+        pdf.extend_from_slice(
+            format!(
+                "3 0 obj << /Type /XObject /Subtype /Image /Filter /FlateDecode /Length {} >>\nstream\n",
+                img_flate.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&img_flate);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        // Object 4 has /DCTDecode with missing `endobj`; Object 5 has no filter and must NOT be poisoned.
+        pdf.extend_from_slice(
+            b"4 0 obj << /Filter /DCTDecode >>\n\
+5 0 obj << /Length 42 >>\n\
+stream\nBT (Unpoisoned plain stream text) Tj ET\nendstream\nendobj\n%%EOF\n",
+        );
+
+        let extracted = extract_pdf_content(&pdf);
+        assert!(
+            extracted
+                .text
+                .contains("FlateDecode solar distillation guide"),
+            "{:?}",
+            extracted.text
+        );
+        assert!(
+            extracted
+                .text
+                .contains("Raw deflate rainwater catchment instructions"),
+            "{:?}",
+            extracted.text
+        );
+        assert!(
+            extracted.text.contains("Unpoisoned plain stream text"),
+            "{:?}",
+            extracted.text
+        );
+        assert!(
+            !extracted.text.contains("Image pixel fake text"),
+            "{:?}",
+            extracted.text
+        );
+
+        // Verify 4 MiB decompression cap does not OOM on a >4 MiB compressible payload.
+        let mut bomb_enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        let chunk = vec![b' '; 64 * 1024];
+        for _ in 0..80 {
+            // 5 MiB of spaces
+            bomb_enc.write_all(&chunk).expect("bomb write");
+        }
+        let bomb_bytes = bomb_enc.finish().expect("bomb finish");
+        let capped = decompress_flate_stream(&bomb_bytes, &bomb_bytes).expect("capped bytes");
+        assert_eq!(capped.len() as u64, MAX_PDF_STREAM_DECOMPRESSED_BYTES);
     }
 }

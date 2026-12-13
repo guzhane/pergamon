@@ -16,13 +16,15 @@ use walkdir::WalkDir;
 use zip::ZipArchive;
 
 use pergamon_core::error::{PergamonError, Result};
-use pergamon_core::pack::types::{DocType, DocumentInput, PackMetaInput};
+use pergamon_core::pack::types::{DocType, DocumentInput, MAX_BLOB_RAW_BYTES, PackMetaInput};
 use pergamon_core::pack::writer::PackWriter;
 
 use crate::builder::{
-    BuildOptions, BuildStats, TocEntry, extract_toc_from_html, ingest_asset, make_html_document,
-    slugify, unique_slug,
+    BuildOptions, BuildStats, TocEntry, extract_html_tag_attr, extract_toc_from_html, find_tag_end,
+    ingest_asset, ingest_asset_with_class, make_html_document_with_media_tier,
+    rewrite_relative_asset_urls, slugify, unique_slug,
 };
+use crate::media::MediaClass;
 
 /// Builds a `.perg` pack from `.epub` and standalone `.html`/`.htm` books in `input_dir`.
 pub fn build_gutenberg_pack(
@@ -209,6 +211,22 @@ fn process_epub(
         blobs_dropped,
     );
 
+    // Keep chapter asset rewriting isolated from the book index cover path so broken
+    // chapter `../cover.*` references cannot falsely resolve to `{book_slug}/cover.{ext}`.
+    let mut chapter_known_assets: HashSet<String> = HashSet::new();
+
+    let manifest_mime_by_zip_path: HashMap<String, String> = opf
+        .manifest
+        .values()
+        .map(|item| {
+            (
+                resolve_zip_path(&opf_dir, &item.href),
+                item.media_type.trim().to_string(),
+            )
+        })
+        .collect();
+    let mut seen_zip_images: HashSet<String> = HashSet::new();
+
     let mut chapter_docs: Vec<DocumentInput> = Vec::new();
     let mut toc_entries: Vec<TocEntry> = Vec::new();
 
@@ -242,15 +260,83 @@ fn process_epub(
         };
         let raw_html = String::from_utf8_lossy(&raw_bytes);
 
+        let chapter_zip_dir = entry_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        for (raw_src, alt) in extract_chapter_img_refs(&raw_html) {
+            let Some(zip_img_path) = resolve_zip_path_checked(chapter_zip_dir, &raw_src) else {
+                continue;
+            };
+            let mime = manifest_mime_by_zip_path
+                .get(&zip_img_path)
+                .filter(|m| !m.is_empty())
+                .cloned()
+                .or_else(|| infer_image_mime(&zip_img_path).map(str::to_string));
+            let Some(mime) = mime else {
+                continue;
+            };
+            if !mime.to_ascii_lowercase().starts_with("image/") {
+                continue;
+            }
+
+            let asset_path = format!("{book_slug}/{zip_img_path}");
+            if seen_zip_images.insert(zip_img_path.clone()) {
+                match read_zip_entry_bytes(&mut archive, &zip_img_path) {
+                    Ok(img_bytes) => {
+                        match ingest_asset(
+                            writer,
+                            &asset_path,
+                            &mime,
+                            &alt,
+                            &img_bytes,
+                            options.media_tier,
+                        ) {
+                            Ok(true) => {
+                                *blobs_stored += 1;
+                                chapter_known_assets.insert(asset_path);
+                            }
+                            Ok(false) => {
+                                *blobs_dropped += 1;
+                            }
+                            Err(err) => {
+                                warn!(
+                                    asset = %asset_path,
+                                    error = %err,
+                                    "failed to ingest EPUB chapter image"
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            entry = %zip_img_path,
+                            error = %err,
+                            "missing EPUB chapter image referenced by spine HTML"
+                        );
+                    }
+                }
+            }
+        }
+
+        let chapter_base_dir = if chapter_zip_dir.is_empty() {
+            book_slug.clone()
+        } else {
+            format!("{book_slug}/{chapter_zip_dir}")
+        };
+        let rewritten_html = rewrite_relative_asset_urls(
+            &raw_html,
+            &meta.pack_id,
+            &chapter_base_dir,
+            &chapter_known_assets,
+        );
+
         let chapter_num = chapter_docs.len() + 1;
-        let chapter_title = extract_html_heading_or_title(&raw_html)
+        let chapter_title = extract_html_heading_or_title(&rewritten_html)
             .unwrap_or_else(|| format!("Chapter {chapter_num}"));
         let chapter_slug = unique_slug(
             &format!("{book_slug}-{}", slugify(&chapter_title)),
             seen_slugs,
         );
 
-        let chapter_doc = make_html_document(
+        let chapter_doc = make_html_document_with_media_tier(
             chapter_slug.clone(),
             Some(book_slug.clone()),
             DocType::Chapter,
@@ -259,10 +345,11 @@ fn process_epub(
             author.clone(),
             opf.published_year,
             language.clone(),
-            &raw_html,
+            &rewritten_html,
             &taxonomy_hints,
             &options.default_taxonomy,
             None,
+            options.media_tier,
         );
 
         toc_entries.push(TocEntry {
@@ -273,13 +360,20 @@ fn process_epub(
         chapter_docs.push(chapter_doc);
     }
 
-    let book_html = build_book_index_html(
+    let raw_book_html = build_book_index_html(
+        &meta.pack_id,
         &title,
         author.as_deref(),
         cover_asset_path.as_deref(),
         &toc_entries,
     );
-    let mut book_doc = make_html_document(
+    let mut cover_known_assets = HashSet::new();
+    if let Some(ref cover) = cover_asset_path {
+        cover_known_assets.insert(cover.clone());
+    }
+    let book_html =
+        rewrite_relative_asset_urls(&raw_book_html, &meta.pack_id, "", &cover_known_assets);
+    let mut book_doc = make_html_document_with_media_tier(
         book_slug,
         None,
         DocType::Book,
@@ -292,12 +386,11 @@ fn process_epub(
         &taxonomy_hints,
         &options.default_taxonomy,
         None,
+        options.media_tier,
     );
-    book_doc.toc_json = if toc_entries.is_empty() {
-        None
-    } else {
-        serde_json::to_string(&toc_entries).ok()
-    };
+    // Book index pages list child chapters via the reader's Chapters sidebar (/read/{pack}/{slug}),
+    // not in-page `#` anchors.
+    book_doc.toc_json = None;
 
     writer.add_document(book_doc);
     *docs_emitted += 1;
@@ -332,13 +425,27 @@ fn ingest_epub_cover(
     };
 
     let ext = infer_image_ext(&cover_item.href, &cover_item.media_type);
+    let mime = if cover_item.media_type.trim().is_empty() {
+        infer_image_mime(&cover_item.href).unwrap_or("application/octet-stream")
+    } else {
+        cover_item.media_type.trim()
+    };
+    let is_svg = mime.eq_ignore_ascii_case("image/svg+xml") || ext.eq_ignore_ascii_case("svg");
+    // Explicit book covers are preserved in Standard/Full (EssentialPhoto) and SVG covers
+    // are always treated as Diagrams (kept in Diagrams/Standard/Full).
+    let cover_class = if is_svg {
+        MediaClass::Diagram
+    } else {
+        MediaClass::EssentialPhoto
+    };
+
     let asset_path = format!("{book_slug}/cover.{ext}");
-    match ingest_asset(
+    match ingest_asset_with_class(
         writer,
         &asset_path,
-        &cover_item.media_type,
-        "Book cover",
+        mime,
         &bytes,
+        cover_class,
         options.media_tier,
     ) {
         Ok(true) => {
@@ -388,7 +495,7 @@ fn process_standalone_html(
             .and_then(|d| parse_year(&d));
 
     let book_slug = unique_slug(&slugify(&title), seen_slugs);
-    let doc = make_html_document(
+    let doc = make_html_document_with_media_tier(
         book_slug,
         None,
         DocType::Book,
@@ -401,6 +508,7 @@ fn process_standalone_html(
         &["literature"],
         &options.default_taxonomy,
         None,
+        options.media_tier,
     );
 
     writer.add_document(doc);
@@ -684,9 +792,25 @@ fn infer_image_ext(href: &str, media_type: &str) -> String {
     .to_string()
 }
 
+fn infer_image_mime(href: &str) -> Option<&'static str> {
+    let path_only = href.split(['?', '#']).next().unwrap_or(href);
+    let (_, ext) = path_only.rsplit_once('.')?;
+    Some(match ext.to_ascii_lowercase().as_str() {
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "avif" => "image/avif",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        _ => return None,
+    })
+}
+
 fn resolve_zip_path(base_dir: &str, href: &str) -> String {
-    let without_frag = href.split('#').next().unwrap_or(href);
-    let decoded = without_frag.replace("%20", " ");
+    let without_frag = href.split(['?', '#']).next().unwrap_or(href);
+    let decoded = percent_decode(without_frag);
     let mut parts: Vec<&str> = Vec::new();
 
     if !base_dir.is_empty() {
@@ -710,12 +834,117 @@ fn resolve_zip_path(base_dir: &str, href: &str) -> String {
     parts.join("/")
 }
 
+/// Strictly resolves a relative image `src` against `base_dir` inside the EPUB ZIP,
+/// rejecting absolute/external/data/fragment URLs and `..` traversal past the archive root.
+fn resolve_zip_path_checked(base_dir: &str, raw_src: &str) -> Option<String> {
+    let trimmed = raw_src.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.starts_with('#')
+        || trimmed.starts_with('?')
+    {
+        return None;
+    }
+    let before_delim = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+    if before_delim.contains(':') {
+        return None;
+    }
+
+    let without_frag = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let decoded = percent_decode(without_frag);
+    let mut parts: Vec<&str> = Vec::new();
+
+    if !base_dir.is_empty() {
+        for seg in base_dir.split(['/', '\\']) {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    parts.pop()?;
+                }
+                s => parts.push(s),
+            }
+        }
+    }
+
+    for seg in decoded.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s),
+        }
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn extract_chapter_img_refs(html: &str) -> Vec<(String, String)> {
+    let mut refs = Vec::new();
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0usize;
+
+    while let Some(rel) = lower[pos..].find("<img") {
+        let start = pos + rel;
+        let next = lower.as_bytes().get(start + 4).copied();
+        if !matches!(next, Some(b' ' | b'\t' | b'\n' | b'\r' | b'/' | b'>')) {
+            pos = start + 4;
+            continue;
+        }
+        let Some(gt) = find_tag_end(html, start) else {
+            break;
+        };
+        let tag = &html[start..=gt];
+        if let Some(src) = extract_html_tag_attr(tag, "src") {
+            let alt = extract_html_tag_attr(tag, "alt").unwrap_or_default();
+            refs.push((src, alt));
+        }
+        pos = gt + 1;
+    }
+
+    refs
+}
+
 fn read_zip_entry_bytes(archive: &mut ZipArchive<File>, path: &str) -> Result<Vec<u8>> {
     let normalized = path.trim_start_matches("./");
-    if let Ok(mut entry) = archive.by_name(normalized) {
-        let mut buf = Vec::new();
-        entry.read_to_end(&mut buf)?;
-        return Ok(buf);
+    if let Ok(entry) = archive.by_name(normalized) {
+        return read_zip_entry_bounded(entry, path);
     }
 
     let matched_name = archive
@@ -724,17 +953,27 @@ fn read_zip_entry_bytes(archive: &mut ZipArchive<File>, path: &str) -> Result<Ve
         .map(str::to_string);
 
     if let Some(name) = matched_name {
-        let mut entry = archive
+        let entry = archive
             .by_name(&name)
             .map_err(|err| PergamonError::NotFound(format!("{path}: {err}")))?;
-        let mut buf = Vec::new();
-        entry.read_to_end(&mut buf)?;
-        return Ok(buf);
+        return read_zip_entry_bounded(entry, path);
     }
 
     Err(PergamonError::NotFound(format!(
         "missing zip entry '{path}'"
     )))
+}
+
+fn read_zip_entry_bounded<R: Read>(entry: R, path: &str) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let limit = (MAX_BLOB_RAW_BYTES as u64).saturating_add(1);
+    entry.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > MAX_BLOB_RAW_BYTES {
+        return Err(PergamonError::InvalidPack(format!(
+            "EPUB zip entry '{path}' exceeds maximum allowed size of {MAX_BLOB_RAW_BYTES} bytes"
+        )));
+    }
+    Ok(buf)
 }
 
 fn parse_year(raw: &str) -> Option<i64> {
@@ -775,46 +1014,26 @@ fn extract_html_meta_content(html: &str, names: &[&str]) -> Option<String> {
     let mut pos = 0usize;
     while let Some(rel) = lower[pos..].find("<meta") {
         let start = pos + rel;
-        let Some(rel_end) = html[start..].find('>') else {
+        let Some(gt) = find_tag_end(html, start) else {
             break;
         };
-        let tag = &html[start..=start + rel_end];
-        if let Some(name) = extract_attr(tag, "name")
+        let tag = &html[start..=gt];
+        if let Some(name) = extract_html_tag_attr(tag, "name")
             && names.iter().any(|target| name.eq_ignore_ascii_case(target))
-            && let Some(content) = extract_attr(tag, "content")
+            && let Some(content) = extract_html_tag_attr(tag, "content")
         {
             let trimmed = content.trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_string());
             }
         }
-        pos = start + rel_end + 1;
+        pos = gt + 1;
     }
     None
 }
 
-fn extract_attr(tag: &str, attr_name: &str) -> Option<String> {
-    let lower = tag.to_ascii_lowercase();
-    let needle = format!("{attr_name}=");
-    let idx = lower.find(&needle)?;
-    let rest = tag[idx + needle.len()..].trim_start();
-    let (quote, after) = if let Some(s) = rest.strip_prefix('"') {
-        ('"', s)
-    } else if let Some(s) = rest.strip_prefix('\'') {
-        ('\'', s)
-    } else {
-        let end = rest
-            .find(|c: char| c.is_whitespace() || c == '>')
-            .unwrap_or(rest.len());
-        let val = rest[..end].trim();
-        return (!val.is_empty()).then(|| val.to_string());
-    };
-    let end = after.find(quote)?;
-    let val = after[..end].trim();
-    (!val.is_empty()).then(|| val.to_string())
-}
-
 fn build_book_index_html(
+    pack_id: &str,
     title: &str,
     author: Option<&str>,
     cover_asset_path: Option<&str>,
@@ -835,7 +1054,8 @@ fn build_book_index_html(
         html.push_str("<section><h2>Table of Contents</h2><ol>");
         for entry in toc {
             html.push_str(&format!(
-                "<li><a href=\"{}\">{}</a></li>",
+                "<li><a href=\"/read/{}/{}\">{}</a></li>",
+                escape_html(pack_id),
                 escape_html(&entry.id),
                 escape_html(&entry.title)
             ));
@@ -864,6 +1084,7 @@ mod tests {
     use pergamon_core::pack::types::MediaTier;
     use pergamon_core::pack::verify::verify_pack;
 
+    use crate::builder::inject_heading_ids_and_extract_toc;
     use crate::distill::distill_html;
 
     use super::*;
@@ -1031,29 +1252,57 @@ mod tests {
         assert_eq!(book.author.as_deref(), Some("Clara Vance"));
         assert_eq!(book.published_year, Some(1912));
         assert_eq!(book.language, "en");
-        let toc: Vec<TocEntry> =
-            serde_json::from_str(book.toc_json.as_deref().expect("toc_json")).expect("parse toc");
-        assert_eq!(toc.len(), 2);
-        assert_eq!(toc[0].title, "The Harbor at Dawn");
-        assert_eq!(toc[1].title, "The Reef Crossing");
+        // EPUB book index pages omit toc_json (chapters are linked via /read/{pack}/{slug}).
+        assert!(
+            book.toc_json.is_none(),
+            "book index toc_json should be None, got {:?}",
+            book.toc_json
+        );
+        let book_body = String::from_utf8(reader.read_document_body(&book).expect("book body"))
+            .expect("utf8 book");
+        assert!(
+            book_body.contains("src=\"/asset/gutenberg-test/voyage-to-the-lighthouse/cover.svg\""),
+            "{book_body}"
+        );
+        assert!(
+            book_body.contains(
+                "href=\"/read/gutenberg-test/voyage-to-the-lighthouse-the-harbor-at-dawn\""
+            ),
+            "{book_body}"
+        );
+        assert!(
+            book_body.contains(
+                "href=\"/read/gutenberg-test/voyage-to-the-lighthouse-the-reef-crossing\""
+            ),
+            "{book_body}"
+        );
 
         let ch1 = reader
-            .get_document_by_slug(&toc[0].id)
+            .get_document_by_slug("voyage-to-the-lighthouse-the-harbor-at-dawn")
             .expect("chapter 1 doc");
         assert_eq!(ch1.doc_type, DocType::Chapter);
         assert_eq!(ch1.parent_doc_id, Some(book.doc_id));
         let ch1_body = String::from_utf8(reader.read_document_body(&ch1).expect("ch1 body"))
             .expect("utf8 ch1");
-        assert_eq!(ch1_body, distill_html(ch1_html).html);
+        let (expected_ch1_html, expected_ch1_toc) =
+            inject_heading_ids_and_extract_toc(&distill_html(ch1_html).html);
+        assert_eq!(ch1_body, expected_ch1_html);
+        assert_eq!(
+            serde_json::from_str::<Vec<TocEntry>>(ch1.toc_json.as_deref().expect("ch1 toc"))
+                .expect("parse ch1 toc"),
+            expected_ch1_toc
+        );
 
         let ch2 = reader
-            .get_document_by_slug(&toc[1].id)
+            .get_document_by_slug("voyage-to-the-lighthouse-the-reef-crossing")
             .expect("chapter 2 doc");
         assert_eq!(ch2.doc_type, DocType::Chapter);
         assert_eq!(ch2.parent_doc_id, Some(book.doc_id));
         let ch2_body = String::from_utf8(reader.read_document_body(&ch2).expect("ch2 body"))
             .expect("utf8 ch2");
-        assert_eq!(ch2_body, distill_html(ch2_html).html);
+        let (expected_ch2_html, _) =
+            inject_heading_ids_and_extract_toc(&distill_html(ch2_html).html);
+        assert_eq!(ch2_body, expected_ch2_html);
 
         let (cover_mime, cover_bytes) = reader
             .get_asset_by_path("voyage-to-the-lighthouse/cover.svg")
@@ -1102,5 +1351,239 @@ mod tests {
 
         assert_eq!(stats.skipped_files, 1);
         assert_eq!(stats.meta.document_count, 2);
+    }
+
+    #[test]
+    fn preserves_raster_cover_in_standard_tier_and_extracts_chapter_images() {
+        let tmp = TempDirGuard::new("raster-cover-and-chapter-img");
+        let input_dir = tmp.path.join("books");
+        std::fs::create_dir_all(&input_dir).expect("input dir");
+        let epub_path = input_dir.join("atlas.epub");
+        let output_path = tmp.path.join("atlas.perg");
+
+        let file = File::create(&epub_path).expect("create epub");
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+
+        zip.start_file("META-INF/container.xml", opts)
+            .expect("container");
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+        )
+        .expect("write container");
+
+        zip.start_file("OEBPS/content.opf", opts).expect("opf");
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Pocket Seamanship</dc:title>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="cover-img" href="images/cover.jpg" media-type="image/jpeg" properties="cover-image"/>
+    <item id="fig1" href="images/knot_diagram.svg" media-type="image/svg+xml"/>
+    <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+  </spine>
+</package>"#,
+        )
+        .expect("write opf");
+
+        let jpeg_bytes = [
+            0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0xff, 0xd9,
+        ];
+        zip.start_file("OEBPS/images/cover.jpg", opts)
+            .expect("cover");
+        zip.write_all(&jpeg_bytes).expect("write cover");
+
+        let fig_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" onload="evil()"><script>bad()</script><circle r="8"/></svg>"#;
+        zip.start_file("OEBPS/images/knot_diagram.svg", opts)
+            .expect("fig1");
+        zip.write_all(fig_svg).expect("write fig1");
+
+        let ch1_html = br#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+            <h1>Bowline Knot</h1>
+            <p>Tie the knot as shown:</p>
+            <img src="../images/knot_diagram.svg" alt="Bowline diagram"/>
+        </body></html>"#;
+        zip.start_file("OEBPS/text/ch1.xhtml", opts).expect("ch1");
+        zip.write_all(ch1_html).expect("write ch1");
+        zip.finish().expect("finish epub");
+
+        let options = BuildOptions {
+            media_tier: MediaTier::Standard,
+            ..BuildOptions::default()
+        };
+        let stats = build_gutenberg_pack(&input_dir, &output_path, test_meta(), options)
+            .expect("build standard tier pack");
+        assert_eq!(stats.blobs_stored, 2);
+        assert_eq!(stats.blobs_dropped, 0);
+
+        let reader = PackReader::open(&output_path, 4096, 4).expect("open pack");
+        let (cover_mime, stored_cover) = reader
+            .get_asset_by_path("pocket-seamanship/cover.jpg")
+            .expect("raster cover must be preserved in Standard tier");
+        assert_eq!(cover_mime, "image/jpeg");
+        assert_eq!(stored_cover, jpeg_bytes);
+
+        let (fig_mime, stored_fig) = reader
+            .get_asset_by_path("pocket-seamanship/OEBPS/images/knot_diagram.svg")
+            .expect("chapter SVG extracted and mapped");
+        assert_eq!(fig_mime, "image/svg+xml");
+        let fig_str = String::from_utf8(stored_fig).expect("utf8 svg");
+        assert!(!fig_str.contains("script"), "{fig_str}");
+        assert!(!fig_str.contains("onload"), "{fig_str}");
+
+        let ch1 = reader
+            .get_document_by_slug("pocket-seamanship-bowline-knot")
+            .expect("chapter doc");
+        let ch1_body =
+            String::from_utf8(reader.read_document_body(&ch1).expect("ch1 body")).expect("utf8");
+        assert!(
+            ch1_body.contains(
+                "src=\"/asset/gutenberg-test/pocket-seamanship/OEBPS/images/knot_diagram.svg\""
+            ),
+            "{ch1_body}"
+        );
+
+        let book = reader
+            .get_document_by_slug("pocket-seamanship")
+            .expect("book doc");
+        assert!(book.toc_json.is_none());
+        let book_body =
+            String::from_utf8(reader.read_document_body(&book).expect("book body")).expect("utf8");
+        assert!(
+            book_body.contains("src=\"/asset/gutenberg-test/pocket-seamanship/cover.jpg\""),
+            "{book_body}"
+        );
+    }
+
+    #[test]
+    fn epub_img_extraction_handles_quoted_gt_data_src_entities_cover_isolation_and_zip_cap() {
+        let tmp = TempDirGuard::new("epub-hardening");
+        let input_dir = tmp.path.join("books");
+        std::fs::create_dir_all(&input_dir).expect("input dir");
+        let epub_path = input_dir.join("hardened.epub");
+        let output_path = tmp.path.join("hardened.perg");
+
+        let file = File::create(&epub_path).expect("create epub");
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+
+        zip.start_file("META-INF/container.xml", opts)
+            .expect("container");
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+        )
+        .expect("write container");
+
+        zip.start_file("OEBPS/content.opf", opts).expect("opf");
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Signal &amp; Relay</dc:title>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="cover-img" href="images/cover.jpg" media-type="image/jpeg" properties="cover-image"/>
+    <item id="fig" href="images/a&amp;b.svg" media-type="image/svg+xml"/>
+    <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+  </spine>
+</package>"#,
+        )
+        .expect("write opf");
+
+        let jpeg_bytes = [
+            0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0xff, 0xd9,
+        ];
+        zip.start_file("OEBPS/images/cover.jpg", opts)
+            .expect("cover");
+        zip.write_all(&jpeg_bytes).expect("write cover");
+
+        zip.start_file("OEBPS/images/a&b.svg", opts).expect("fig");
+        zip.write_all(br#"<svg xmlns="http://www.w3.org/2000/svg"><circle r="4"/></svg>"#)
+            .expect("write fig");
+
+        // Chapter uses quoted `>` in `alt`, decoy `data-src`, entity `&amp;` in `src`,
+        // and a broken `../../cover.jpg` that must NOT falsely resolve to `{book_slug}/cover.jpg`.
+        zip.start_file("OEBPS/text/ch1.xhtml", opts).expect("ch1");
+        zip.write_all(
+            br#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+                <h1>Relay Basics</h1>
+                <img alt="a > b" data-src="wrong.png" src="../images/a&amp;b.svg"/>
+                <img src="../../cover.jpg" alt="broken"/>
+            </body></html>"#,
+        )
+        .expect("write ch1");
+        zip.finish().expect("finish epub");
+
+        let options = BuildOptions {
+            media_tier: MediaTier::Standard,
+            ..BuildOptions::default()
+        };
+        let stats = build_gutenberg_pack(&input_dir, &output_path, test_meta(), options)
+            .expect("build pack");
+        assert_eq!(stats.blobs_stored, 2);
+
+        let reader = PackReader::open(&output_path, 4096, 4).expect("open");
+        assert!(
+            reader
+                .get_asset_by_path("signal-relay/OEBPS/images/a&b.svg")
+                .is_ok()
+        );
+        let ch1 = reader
+            .get_document_by_slug("signal-relay-relay-basics")
+            .expect("ch1");
+        let ch1_body =
+            String::from_utf8(reader.read_document_body(&ch1).expect("ch1 body")).expect("utf8");
+        assert!(
+            ch1_body
+                .contains(r#"src="/asset/gutenberg-test/signal-relay/OEBPS/images/a&amp;b.svg""#),
+            "{ch1_body}"
+        );
+        assert!(
+            !ch1_body.contains("/asset/gutenberg-test/signal-relay/cover.jpg"),
+            "broken chapter cover link must not falsely rewrite to book cover: {ch1_body}"
+        );
+
+        // Deflate-bomb cap: an entry expanding past MAX_BLOB_RAW_BYTES (32 MiB) must fail closed.
+        let bomb_path = tmp.path.join("bomb.epub");
+        {
+            let f = File::create(&bomb_path).expect("create bomb zip");
+            let mut z = zip::ZipWriter::new(f);
+            let deflate_opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            z.start_file("huge.bin", deflate_opts).expect("start huge");
+            let zeros = vec![0u8; 1024 * 1024];
+            for _ in 0..33 {
+                z.write_all(&zeros).expect("write zeros");
+            }
+            z.finish().expect("finish bomb zip");
+        }
+        let mut bomb_archive =
+            ZipArchive::new(File::open(&bomb_path).expect("open bomb")).expect("parse bomb zip");
+        let err = read_zip_entry_bytes(&mut bomb_archive, "huge.bin")
+            .expect_err("oversized zip entry must be rejected");
+        assert!(
+            matches!(err, PergamonError::InvalidPack(_)),
+            "expected InvalidPack, got {err:?}"
+        );
     }
 }

@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{self, BufReader, ErrorKind, Read};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -313,43 +313,58 @@ pub fn build_maps_pack(
         )));
     }
 
-    // Validate and copy companion PMTiles archive if present.
-    let map_id = if let Some(first_map) = map_files.first() {
-        if map_files.len() > 1 {
-            tracing::warn!(
-                count = map_files.len(),
-                selected = %first_map.display(),
-                "multiple PMTiles files found; using first sorted file"
-            );
-        }
-        let (header, blake3_hex) = validate_and_hash_pmtiles(first_map)?;
-        let stem = output_path
-            .file_stem()
-            .and_then(OsStr::to_str)
-            .unwrap_or("map");
-        let dest_map_path = output_path.with_file_name(format!("{stem}.perg-map"));
+    // Validate, stage, and collect BLAKE3 hashes for every companion PMTiles / .perg-map archive.
+    let output_stem = output_path
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .unwrap_or("map");
+    let mut staged_maps: Vec<(String, [u8; 32])> = Vec::with_capacity(map_files.len());
+    let mut seen_map_filenames: HashSet<String> = HashSet::new();
 
-        if !paths_refer_to_same_file(first_map, &dest_map_path) {
+    for (idx, src_map) in map_files.iter().enumerate() {
+        let (header, hash_bytes) = validate_and_hash_pmtiles(src_map)?;
+        let dest_filename = if idx == 0 {
+            let name = format!("{output_stem}.perg-map");
+            seen_map_filenames.insert(name.clone());
+            name
+        } else {
+            let src_stem = src_map
+                .file_stem()
+                .and_then(OsStr::to_str)
+                .map(slugify)
+                .unwrap_or_else(|| format!("map-{}", idx + 1));
+            let base = format!("{output_stem}-{src_stem}");
+            let mut candidate = format!("{base}.perg-map");
+            let mut suffix = 2usize;
+            while !seen_map_filenames.insert(candidate.clone()) {
+                candidate = format!("{base}-{suffix}.perg-map");
+                suffix += 1;
+            }
+            candidate
+        };
+        let dest_map_path = output_path.with_file_name(&dest_filename);
+
+        if !paths_refer_to_same_file(src_map, &dest_map_path) {
             if let Some(parent) = dest_map_path.parent()
                 && !parent.as_os_str().is_empty()
             {
                 fs::create_dir_all(parent)?;
             }
-            fs::copy(first_map, &dest_map_path)?;
+            fs::copy(src_map, &dest_map_path)?;
         }
 
+        let blake3_hex = blake3::Hash::from_bytes(hash_bytes).to_hex();
         tracing::info!(
-            source = %first_map.display(),
+            source = %src_map.display(),
             dest = %dest_map_path.display(),
             min_zoom = header.min_zoom,
             max_zoom = header.max_zoom,
             blake3 = %blake3_hex,
             "validated and staged companion PMTiles map"
         );
-        Some(stem.to_string())
-    } else {
-        None
-    };
+        staged_maps.push((dest_filename, hash_bytes));
+    }
+    let map_id = (!staged_maps.is_empty()).then(|| output_stem.to_string());
 
     if let Some(parent) = output_path.parent()
         && !parent.as_os_str().is_empty()
@@ -361,6 +376,10 @@ pub fn build_maps_pack(
     let language = meta.language.clone();
     let mut writer = PackWriter::create(output_path, meta, options.solid_block.clone())?;
 
+    for (dest_filename, hash_bytes) in &staged_maps {
+        writer.register_map_file(dest_filename, *hash_bytes)?;
+    }
+
     let limit = options.max_documents.unwrap_or(usize::MAX);
     let mut docs_added = 0usize;
     let mut seen_slugs = HashSet::new();
@@ -370,35 +389,19 @@ pub fn build_maps_pack(
             break;
         }
         let ext = lower_extension(file_path).unwrap_or_default();
-        let content = match fs::read_to_string(file_path) {
-            Ok(text) => text,
+        let file = match File::open(file_path) {
+            Ok(file) => file,
             Err(err) => {
                 tracing::warn!(path = %file_path.display(), error = %err, "skipping unreadable gazetteer file");
                 skipped_files += 1;
                 continue;
             }
         };
+        let reader = BufReader::new(file);
 
-        let places = match ext.as_str() {
-            "tsv" => parse_tsv_gazetteer(&content),
-            "csv" => parse_csv_gazetteer(&content),
-            "geojson" => match parse_geojson_gazetteer(&content) {
-                Ok(places) => places,
-                Err(err) => {
-                    if input_path.is_file() {
-                        return Err(err);
-                    }
-                    tracing::warn!(path = %file_path.display(), error = %err, "skipping invalid GeoJSON file");
-                    skipped_files += 1;
-                    continue;
-                }
-            },
-            _ => continue,
-        };
-
-        for place in places {
+        let mut emit_place = |place: PlaceRecord| -> bool {
             if docs_added >= limit {
-                break;
+                return false;
             }
             let doc = place_to_document(
                 &place,
@@ -409,6 +412,39 @@ pub fn build_maps_pack(
             );
             writer.add_document(doc);
             docs_added += 1;
+            docs_added < limit
+        };
+
+        match ext.as_str() {
+            "tsv" => {
+                if let Err(err) = stream_tsv_gazetteer(reader, &mut emit_place) {
+                    tracing::warn!(path = %file_path.display(), error = %err, "skipping unreadable TSV gazetteer");
+                    skipped_files += 1;
+                }
+            }
+            "csv" => {
+                if let Err(err) = stream_csv_gazetteer(reader, &mut emit_place) {
+                    tracing::warn!(path = %file_path.display(), error = %err, "skipping unreadable CSV gazetteer");
+                    skipped_files += 1;
+                }
+            }
+            "geojson" => match parse_geojson_gazetteer_reader(reader) {
+                Ok(places) => {
+                    for place in places {
+                        if !emit_place(place) {
+                            break;
+                        }
+                    }
+                }
+                Err(err) => {
+                    if input_path.is_file() {
+                        return Err(err);
+                    }
+                    tracing::warn!(path = %file_path.display(), error = %err, "skipping invalid GeoJSON file");
+                    skipped_files += 1;
+                }
+            },
+            _ => {}
         }
     }
 
@@ -421,7 +457,7 @@ pub fn build_maps_pack(
     })
 }
 
-fn validate_and_hash_pmtiles(path: &Path) -> Result<(PmtilesHeader, String)> {
+fn validate_and_hash_pmtiles(path: &Path) -> Result<(PmtilesHeader, [u8; 32])> {
     let file = File::open(path)?;
     let mut reader = BufReader::new(file);
     let mut header_buf = [0u8; PMTILES_V3_HEADER_LEN];
@@ -448,7 +484,7 @@ fn validate_and_hash_pmtiles(path: &Path) -> Result<(PmtilesHeader, String)> {
         hasher.update(&chunk[..n]);
     }
 
-    Ok((header, hasher.finalize().to_hex().to_string()))
+    Ok((header, *hasher.finalize().as_bytes()))
 }
 
 fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
@@ -512,14 +548,24 @@ fn parse_optional_u64(raw: Option<&str>) -> Option<u64> {
     s.parse::<u64>().ok()
 }
 
-/// Parses either standard 19-column GeoNames TSV or simple tab-separated gazetteer rows.
-fn parse_tsv_gazetteer(content: &str) -> Vec<PlaceRecord> {
-    let mut places = Vec::new();
+/// Streams either standard 19-column GeoNames TSV or simple tab-separated gazetteer rows
+/// line-by-line via `BufRead`, never buffering the entire file in memory.
+fn stream_tsv_gazetteer<R: BufRead, F: FnMut(PlaceRecord) -> bool>(
+    mut reader: R,
+    mut on_place: F,
+) -> io::Result<()> {
     let mut header_map: Option<HashMap<String, usize>> = None;
     let mut first_data_line = true;
+    let mut line_buf = String::new();
 
-    for raw_line in content.lines() {
-        let line = raw_line.trim_end_matches('\r');
+    loop {
+        line_buf.clear();
+        let n = reader.read_line(&mut line_buf)?;
+        if n == 0 {
+            break;
+        }
+
+        let line = line_buf.trim_end_matches(['\r', '\n']);
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -536,8 +582,10 @@ fn parse_tsv_gazetteer(content: &str) -> Vec<PlaceRecord> {
         }
 
         if let Some(ref map) = header_map {
-            if let Some(place) = place_from_mapped_row(&cols, map) {
-                places.push(place);
+            if let Some(place) = place_from_mapped_row(&cols, map)
+                && !on_place(place)
+            {
+                break;
             }
             continue;
         }
@@ -564,7 +612,7 @@ fn parse_tsv_gazetteer(content: &str) -> Vec<PlaceRecord> {
             let feature_class = cols.get(6).and_then(|s| non_empty(s));
             let population = parse_optional_u64(cols.get(14).copied());
 
-            places.push(PlaceRecord {
+            if !on_place(PlaceRecord {
                 name,
                 lat,
                 lon,
@@ -574,7 +622,9 @@ fn parse_tsv_gazetteer(content: &str) -> Vec<PlaceRecord> {
                 population,
                 wiki_slug: None,
                 summary: None,
-            });
+            }) {
+                break;
+            }
             continue;
         }
 
@@ -591,7 +641,7 @@ fn parse_tsv_gazetteer(content: &str) -> Vec<PlaceRecord> {
                 tracing::warn!(name = %name, lat, lon, "skipping TSV row with invalid coordinates");
                 continue;
             }
-            places.push(PlaceRecord {
+            if !on_place(PlaceRecord {
                 name,
                 lat,
                 lon,
@@ -601,20 +651,30 @@ fn parse_tsv_gazetteer(content: &str) -> Vec<PlaceRecord> {
                 population: None,
                 wiki_slug: cols.get(6).and_then(|s| non_empty(s)),
                 summary: cols.get(7).and_then(|s| non_empty(s)),
-            });
+            }) {
+                break;
+            }
         }
     }
 
-    places
+    Ok(())
 }
 
-/// Parses a header-driven CSV gazetteer file.
-fn parse_csv_gazetteer(content: &str) -> Vec<PlaceRecord> {
-    let mut places = Vec::new();
+/// Streams a header-driven CSV gazetteer file line-by-line via `BufRead`.
+fn stream_csv_gazetteer<R: BufRead, F: FnMut(PlaceRecord) -> bool>(
+    mut reader: R,
+    mut on_place: F,
+) -> io::Result<()> {
     let mut header_map: Option<HashMap<String, usize>> = None;
+    let mut line_buf = String::new();
 
-    for raw_line in content.lines() {
-        let line = raw_line.trim_end_matches('\r');
+    loop {
+        line_buf.clear();
+        let n = reader.read_line(&mut line_buf)?;
+        if n == 0 {
+            break;
+        }
+        let line = line_buf.trim_end_matches(['\r', '\n']);
         if line.trim().is_empty() {
             continue;
         }
@@ -628,12 +688,13 @@ fn parse_csv_gazetteer(content: &str) -> Vec<PlaceRecord> {
 
         if let Some(ref map) = header_map
             && let Some(place) = place_from_mapped_row(&col_refs, map)
+            && !on_place(place)
         {
-            places.push(place);
+            break;
         }
     }
 
-    places
+    Ok(())
 }
 
 fn is_tabular_header(cols: &[&str]) -> bool {
@@ -734,9 +795,9 @@ fn parse_csv_line(line: &str) -> Vec<String> {
     fields
 }
 
-/// Parses a GeoJSON `FeatureCollection` of `Point` features.
-fn parse_geojson_gazetteer(content: &str) -> Result<Vec<PlaceRecord>> {
-    let root: Value = serde_json::from_str(content)
+/// Parses a GeoJSON `FeatureCollection` of `Point` features from a reader.
+fn parse_geojson_gazetteer_reader<R: Read>(reader: R) -> Result<Vec<PlaceRecord>> {
+    let root: Value = serde_json::from_reader(reader)
         .map_err(|err| PergamonError::InvalidPack(format!("invalid GeoJSON gazetteer: {err}")))?;
 
     let kind = root.get("type").and_then(Value::as_str).unwrap_or("");
@@ -869,6 +930,18 @@ fn feature_class_label(code: &str) -> &str {
     }
 }
 
+fn url_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 fn escape_html(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -924,13 +997,11 @@ fn place_to_document(
         "<p><a href=\"/maps?lat={lat}&amp;lon={lon}&amp;z=12&amp;place={slug}\">Open on Offline Map</a></p>"
     );
 
-    if let Some(wiki_slug) = &place.wiki_slug {
-        let _ = write!(
-            html,
-            "<p><a href=\"/wiki/{}\">Read Wikipedia Article</a></p>",
-            escape_html(wiki_slug)
-        );
-    }
+    let encoded_name = url_encode_query(&place.name);
+    let _ = write!(
+        html,
+        "<p><a href=\"/search?q={encoded_name}\">Search the library for {escaped_name}</a></p>"
+    );
     html.push_str("</article>");
 
     // Build rich plain text for FTS5 indexing.
@@ -1199,7 +1270,12 @@ Matterhorn,45.9763,7.6586,4478,CH,peak,,Matterhorn,\"Iconic pyramidal peak in th
         assert!(body_html.contains(
             "<a href=\"/maps?lat=45.9763&amp;lon=7.6586&amp;z=12&amp;place=matterhorn\">Open on Offline Map</a>"
         ));
-        assert!(body_html.contains("Matterhorn"));
+        assert!(
+            body_html
+                .contains("<a href=\"/search?q=Matterhorn\">Search the library for Matterhorn</a>"),
+            "{body_html}"
+        );
+        assert!(!body_html.contains("/wiki/"), "{body_html}");
 
         // Verify GeoNames town search.
         let town_hits = reader.search_fts("Zermatt", 5).expect("search town");
@@ -1275,6 +1351,93 @@ Gamma,12.0,22.0,US
         let output_pack = dir.join("out.perg");
         let err = build_maps_pack(&dir, &output_pack, sample_meta(), BuildOptions::default());
         assert!(err.is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_maps_pack_registers_multiple_pmtiles_and_verify_detects_tamper() {
+        let dir = temp_dir("multi-map-verify");
+        let input_dir = dir.join("input");
+        let output_dir = dir.join("output");
+        fs::create_dir_all(&input_dir).expect("input dir");
+        fs::create_dir_all(&output_dir).expect("output dir");
+
+        let mut map_a =
+            build_minimal_pmtiles_v3_header(0, 10, 5.0, 45.0, 10.0, 48.0, 6, 7.5, 46.5).to_vec();
+        map_a.extend_from_slice(b"region-a-tiles");
+        fs::write(input_dir.join("01-alps.pmtiles"), &map_a).expect("write map a");
+
+        let mut map_b =
+            build_minimal_pmtiles_v3_header(0, 12, -2.0, 42.0, 3.0, 44.0, 7, 0.5, 43.0).to_vec();
+        map_b.extend_from_slice(b"region-b-tiles");
+        fs::write(input_dir.join("02-pyrenees.pmtiles"), &map_b).expect("write map b");
+
+        fs::write(
+            input_dir.join("places.tsv"),
+            "Mont Blanc\t45.8326\t6.8652\t4808\tFR\tpeak\tMont_Blanc\n",
+        )
+        .expect("write tsv");
+
+        let output_pack = output_dir.join("europe.perg");
+        let stats = build_maps_pack(
+            &input_dir,
+            &output_pack,
+            sample_meta(),
+            BuildOptions::default(),
+        )
+        .expect("build multi-map pack");
+        assert_eq!(stats.meta.document_count, 1);
+
+        let first_map = output_dir.join("europe.perg-map");
+        let second_map = output_dir.join("europe-02-pyrenees.perg-map");
+        assert!(first_map.is_file());
+        assert!(second_map.is_file());
+        assert_eq!(fs::read(&first_map).expect("read first"), map_a);
+        assert_eq!(fs::read(&second_map).expect("read second"), map_b);
+
+        // Clean verification passes (including both `map:` integrity chunks).
+        let ok_report = verify_pack(&output_pack).expect("verify ok");
+        assert!(
+            ok_report.is_ok(),
+            "unexpected errors: {:?}",
+            ok_report.errors
+        );
+
+        // Verify URL-encoded search link on place page.
+        let reader = PackReader::open(&output_pack, 4096, 4).expect("open pack");
+        let doc = reader
+            .get_document_by_slug("mont-blanc")
+            .expect("mont blanc");
+        let body =
+            String::from_utf8(reader.read_document_body(&doc).expect("read body")).expect("utf8");
+        assert!(
+            body.contains(
+                "<a href=\"/search?q=Mont%20Blanc\">Search the library for Mont Blanc</a>"
+            ),
+            "{body}"
+        );
+        assert!(!body.contains("/wiki/"), "{body}");
+
+        // Tampering the second companion map file MUST fail verify_pack on `map:` integrity!
+        let mut tampered = map_b.clone();
+        if let Some(last) = tampered.last_mut() {
+            *last ^= 0xff;
+        }
+        fs::write(&second_map, &tampered).expect("write tampered map");
+        let tampered_report = verify_pack(&output_pack).expect("verify tampered");
+        assert!(
+            !tampered_report.is_ok(),
+            "tampered map must fail verify_pack"
+        );
+        assert!(
+            tampered_report
+                .errors
+                .iter()
+                .any(|e| e.contains("map:europe-02-pyrenees.perg-map")),
+            "expected map: integrity error, got: {:?}",
+            tampered_report.errors
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

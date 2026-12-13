@@ -349,7 +349,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 - **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-701`, `PGM-702`
 - **Scope**: Align web configurator paths (`/mnt/pergamon`), Keeper port (`11434`), `.media/` & `.gguf` entries, Ed25519 public key support, sample-catalog notice banner and open-license metadata, and generate a bootable Bookworm-compatible `cloud-init.yaml` matching `deploy/appliance/`.
 
-### `[ ]` PGM-705 — Pack Builders: Heading IDs, `/asset/` Rewriting, SVG/HTML5 Sanitization, `FlateDecode` Manuals & Streaming Ingestion
+### `[x]` PGM-705 — Pack Builders: Heading IDs, `/asset/` Rewriting, SVG/HTML5 Sanitization, `FlateDecode` Manuals & Streaming Ingestion
 - **Priority**: `P0` · **Size**: `L` · **Depends on**: `PGM-701`
 - **Scope**: Inject heading `id`s matching `toc_json`, rewrite relative `<img src>` to `/asset/{pack_id}/...` in `folder` and `gutenberg` builders (with EPUB cover/chapter figures), sanitize SVGs and harden `distill.rs` MathML/script states, decompress `/FlateDecode` PDF streams in `manuals.rs`, stream `stackexchange.rs` via on-disk SQLite and `maps.rs` line-by-line, and register `.perg-map` integrity hashes.
 

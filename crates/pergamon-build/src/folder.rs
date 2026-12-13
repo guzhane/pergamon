@@ -8,19 +8,19 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use walkdir::WalkDir;
 
 use pergamon_core::error::Result;
-use pergamon_core::pack::types::{DocType, DocumentInput, PackMetaInput};
+use pergamon_core::pack::types::{DocType, DocumentInput, MediaTier, PackMetaInput};
 use pergamon_core::pack::writer::PackWriter;
 
 use crate::builder::{
-    BuildOptions, BuildStats, extract_toc_from_html, ingest_asset, make_html_document, slugify,
-    unique_slug,
+    BuildOptions, BuildStats, extract_toc_from_html, ingest_asset,
+    make_html_document_with_media_tier, rewrite_relative_asset_urls, slugify, unique_slug,
 };
 
 /// Packs every supported file under `input_dir` into a `.perg` archive at `output_path`.
@@ -53,6 +53,7 @@ pub fn build_folder_pack(
     }
 
     meta.media_tier = options.media_tier;
+    let pack_id = meta.pack_id.clone();
     let language = meta.language.clone();
     let mut writer = PackWriter::create(output_path, meta, options.solid_block.clone())?;
 
@@ -62,6 +63,9 @@ pub fn build_folder_pack(
     let mut blobs_stored = 0usize;
     let mut blobs_dropped = 0usize;
     let mut skipped_files = 0usize;
+
+    let mut doc_entries: Vec<(PathBuf, String, String)> = Vec::new();
+    let mut asset_entries: Vec<(PathBuf, String, &'static str)> = Vec::new();
 
     for entry in WalkDir::new(input_dir).sort_by_file_name() {
         let entry = match entry {
@@ -87,38 +91,52 @@ pub fn build_folder_pack(
         };
 
         if is_document_ext(&ext) {
-            if docs_added >= limit {
+            doc_entries.push((path.to_path_buf(), rel, ext));
+        } else if let Some(mime) = asset_mime(&ext) {
+            asset_entries.push((path.to_path_buf(), rel, mime));
+        }
+    }
+
+    // Ingest assets first so `known_assets` is complete before rewriting document URLs.
+    let mut known_assets = HashSet::new();
+    for (path, rel, mime) in asset_entries {
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::warn!(path = %path.display(), error = %err, "skipping unreadable asset");
+                skipped_files += 1;
                 continue;
             }
-            match document_for_file(
-                path,
-                &rel,
-                &ext,
-                &language,
-                &options.default_taxonomy,
-                &mut seen_slugs,
-            ) {
-                Some(doc) => {
-                    writer.add_document(doc);
-                    docs_added += 1;
-                }
-                None => skipped_files += 1,
+        };
+        let alt = stem_text(&path).replace(['_', '-'], " ");
+        if ingest_asset(&mut writer, &rel, mime, &alt, &bytes, options.media_tier)? {
+            known_assets.insert(rel);
+            blobs_stored += 1;
+        } else {
+            blobs_dropped += 1;
+        }
+    }
+
+    for (path, rel, ext) in doc_entries {
+        if docs_added >= limit {
+            break;
+        }
+        match document_for_file(
+            &path,
+            &rel,
+            &ext,
+            &pack_id,
+            &language,
+            &options.default_taxonomy,
+            options.media_tier,
+            &known_assets,
+            &mut seen_slugs,
+        ) {
+            Some(doc) => {
+                writer.add_document(doc);
+                docs_added += 1;
             }
-        } else if let Some(mime) = asset_mime(&ext) {
-            let bytes = match fs::read(path) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    tracing::warn!(path = %path.display(), error = %err, "skipping unreadable asset");
-                    skipped_files += 1;
-                    continue;
-                }
-            };
-            let alt = stem_text(path).replace(['_', '-'], " ");
-            if ingest_asset(&mut writer, &rel, mime, &alt, &bytes, options.media_tier)? {
-                blobs_stored += 1;
-            } else {
-                blobs_dropped += 1;
-            }
+            None => skipped_files += 1,
         }
     }
 
@@ -132,15 +150,20 @@ pub fn build_folder_pack(
 }
 
 /// Converts one document file into a [`DocumentInput`], or `None` if it must be skipped.
+#[allow(clippy::too_many_arguments)]
 fn document_for_file(
     path: &Path,
     rel: &str,
     ext: &str,
+    pack_id: &str,
     language: &str,
     default_taxonomy: &[String],
+    media_tier: MediaTier,
+    known_assets: &HashSet<String>,
     seen_slugs: &mut HashSet<String>,
 ) -> Option<DocumentInput> {
     let stem = stem_text(path);
+    let base_rel_dir = rel.rsplit_once('/').map_or("", |(dir, _)| dir);
     let (title, raw_html) = match ext {
         "pdf" => {
             let text = pdf_text(path)?;
@@ -158,13 +181,17 @@ fn document_for_file(
             match ext {
                 "md" | "markdown" => {
                     let (heading, html) = render_markdown(&source);
-                    (heading.unwrap_or(stem), html)
+                    let rewritten =
+                        rewrite_relative_asset_urls(&html, pack_id, base_rel_dir, known_assets);
+                    (heading.unwrap_or(stem), rewritten)
                 }
                 "html" | "htm" => {
                     let title = html_title(&source)
                         .or_else(|| html_h1(&source))
                         .unwrap_or(stem);
-                    (title, source.into_owned())
+                    let rewritten =
+                        rewrite_relative_asset_urls(&source, pack_id, base_rel_dir, known_assets);
+                    (title, rewritten)
                 }
                 _ => (stem, text_to_html(&source)),
             }
@@ -178,7 +205,7 @@ fn document_for_file(
     let slug = unique_slug(&slugify(&rel_no_ext.to_string_lossy()), seen_slugs);
     let metadata_json = serde_json::json!({ "source_path": rel }).to_string();
 
-    Some(make_html_document(
+    Some(make_html_document_with_media_tier(
         slug,
         None,
         DocType::Article,
@@ -191,6 +218,7 @@ fn document_for_file(
         &hints,
         default_taxonomy,
         Some(metadata_json),
+        media_tier,
     ))
 }
 
@@ -270,10 +298,15 @@ fn flush_paragraph(out: &mut String, paragraph: &mut Vec<&str>) {
     paragraph.clear();
 }
 
-/// Extracts PDF text with `pdftotext <path> -`. Returns `None` (after logging) when the
+/// Extracts PDF text with `pdftotext -- <path> -`. Returns `None` (after logging) when the
 /// tool is missing, fails, or yields only whitespace.
 fn pdf_text(path: &Path) -> Option<String> {
-    let output = match Command::new("pdftotext").arg(path).arg("-").output() {
+    let output = match Command::new("pdftotext")
+        .arg("--")
+        .arg(path)
+        .arg("-")
+        .output()
+    {
         Ok(output) => output,
         Err(err) => {
             tracing::warn!(path = %path.display(), error = %err, "pdftotext unavailable; skipping PDF");
@@ -482,7 +515,7 @@ mod tests {
         let md_body = String::from_utf8(reader.read_document_body(&md).expect("md body"))
             .expect("utf8 md body");
         assert!(md_body.contains("<table>"), "{md_body}");
-        assert!(md_body.contains("<h2>Notes</h2>"), "{md_body}");
+        assert!(md_body.contains("<h2 id=\"notes\">Notes</h2>"), "{md_body}");
 
         let html = reader
             .get_document_by_slug("guides-shelter")
@@ -623,5 +656,93 @@ mod tests {
                 .get_document_by_slug(slug)
                 .unwrap_or_else(|_| panic!("missing slug {slug}"));
         }
+    }
+
+    #[test]
+    fn rewrites_relative_asset_urls_in_markdown_and_html_documents() {
+        let tmp = TempDir::new("asset-rewrite");
+        let input = tmp.path().join("in");
+        write(
+            &input,
+            "articles/guide.md",
+            b"# Solar Guide\n\n![Circuit](../z-diagrams/circuit.svg)\n\n[Open SVG](../z-diagrams/circuit.svg)\n\n![Dropped](../photos/sunset.jpg)\n",
+        );
+        write(
+            &input,
+            "articles/page.html",
+            b"<html><head><title>Page</title></head><body><h1>Page</h1><img src=\"../z-diagrams/circuit.svg\" alt=\"Diagram\"><img src=\"../../escape.svg\" alt=\"Escape\"><a href=\"https://example.org\">External</a></body></html>",
+        );
+        write(
+            &input,
+            "z-diagrams/circuit.svg",
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><circle r=\"4\"/></svg>",
+        );
+        write(&input, "photos/sunset.jpg", b"\xff\xd8\xff\xe0sunset");
+
+        let out = tmp.path().join("rewritten.perg");
+        let stats =
+            build_folder_pack(&input, &out, pack_meta(), BuildOptions::default()).expect("build");
+        assert_eq!(stats.blobs_stored, 1);
+        assert_eq!(stats.blobs_dropped, 1);
+
+        let reader = PackReader::open(&out, 4096, 4).expect("open");
+        let md = reader.get_document_by_slug("articles-guide").expect("md");
+        let md_body =
+            String::from_utf8(reader.read_document_body(&md).expect("md body")).expect("utf8");
+        assert!(
+            md_body.contains("src=\"/asset/folder-test/z-diagrams/circuit.svg\""),
+            "{md_body}"
+        );
+        assert!(
+            md_body.contains("href=\"/asset/folder-test/z-diagrams/circuit.svg\""),
+            "{md_body}"
+        );
+        // Dropped asset was not stored, so it must not be rewritten to /asset/.
+        assert!(
+            !md_body.contains("/asset/folder-test/photos/sunset.jpg"),
+            "{md_body}"
+        );
+
+        let html_doc = reader
+            .get_document_by_slug("articles-page")
+            .expect("html doc");
+        let html_body = String::from_utf8(reader.read_document_body(&html_doc).expect("html body"))
+            .expect("utf8");
+        assert!(
+            html_body.contains("src=\"/asset/folder-test/z-diagrams/circuit.svg\""),
+            "{html_body}"
+        );
+        assert!(
+            !html_body.contains("/asset/folder-test/escape.svg"),
+            "{html_body}"
+        );
+        assert!(
+            html_body.contains("href=\"https://example.org\""),
+            "{html_body}"
+        );
+    }
+
+    #[test]
+    fn text_media_tier_strips_inline_data_uri_images() {
+        let tmp = TempDir::new("text-tier-data-uri");
+        let input = tmp.path().join("in");
+        write(
+            &input,
+            "inline.html",
+            b"<html><head><title>Inline</title></head><body><h1>Inline</h1><p><img src=\"data:image/png;base64,iVBORw0KGgo=\" alt=\"Chart\"></p></body></html>",
+        );
+
+        let out = tmp.path().join("text.perg");
+        let options = BuildOptions {
+            media_tier: MediaTier::Text,
+            ..BuildOptions::default()
+        };
+        build_folder_pack(&input, &out, pack_meta(), options).expect("build");
+
+        let reader = PackReader::open(&out, 4096, 4).expect("open");
+        let doc = reader.get_document_by_slug("inline").expect("doc");
+        let body = String::from_utf8(reader.read_document_body(&doc).expect("body")).expect("utf8");
+        assert!(!body.contains("data:image/png"), "{body}");
+        assert!(body.contains(r#"alt="Chart""#), "{body}");
     }
 }
