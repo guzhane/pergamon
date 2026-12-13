@@ -305,7 +305,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 - **Acceptance Criteria**:
   - Plugging power into a dedicated Pi boots directly into Pergamon on-screen and serves LAN/hotspot clients with zero manual setup.
 
-### `[ ]` PGM-603 — Starter Benchmark Corpus & Pi 3 Resource Verification Harness
+### `[x]` PGM-603 — Starter Benchmark Corpus & Pi 3 Resource Verification Harness
 - **Priority**: `P0` · **Size**: `M` · **Depends on**: `PGM-202`, `PGM-203`, `PGM-204`, `PGM-305`
 - **Scope**: Create an automated benchmark script that builds a starter test corpus (100 Gutenberg classics + Simple English Wikipedia + sample medical/CD3WD manuals), measures raw-vs-`.perg` compression ratio, FTS5 latency, solid-block read time, and peak RSS memory on constrained hardware.
 - **Acceptance Criteria**:
