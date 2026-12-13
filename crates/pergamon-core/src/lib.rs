@@ -3,8 +3,10 @@
 pub mod config;
 pub mod error;
 pub mod library;
+pub mod models;
 pub mod pack;
 pub mod taxonomy;
+pub mod vec_sidecar;
 
 #[cfg(test)]
 mod tests {

@@ -283,7 +283,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 - **Acceptance Criteria**:
   - Hybrid search improves conceptual recall on natural-language queries while remaining 100% optional (packs work identically without `.perg-vec`).
 
-### `[ ]` PGM-505 — Offline GGUF Model Registry & Tier 4 Specialist Hooks
+### `[x]` PGM-505 — Offline GGUF Model Registry & Tier 4 Specialist Hooks
 - **Priority**: `P2` · **Size**: `M` · **Depends on**: `PGM-501`
 - **Scope**: Scan `/models/*.gguf` with manifest metadata (tier, RAM requirement, recommended `llama-server` flags) and add pluggable sidecar hooks for Tier 4 specialists (Whisper voice-to-search, Opus-MT offline translation, Vision-Language plant/schematic ID).
 - **Acceptance Criteria**:
