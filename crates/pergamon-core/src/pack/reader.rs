@@ -3,15 +3,23 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value};
 
 use crate::error::{PergamonError, Result};
 use crate::pack::schema;
 use crate::pack::types::{
     BlobEncoding, ContentFormat, DocType, DocumentRecord, PackMeta, SearchHit,
 };
+pub use crate::pack::types::{MAX_BLOB_RAW_BYTES, MAX_SOLID_BLOCK_RAW_BYTES};
+
+/// Maximum number of alphanumeric tokens accepted by [`sanitize_fts_query`].
+pub const MAX_FTS_QUERY_TOKENS: usize = 64;
+
+/// Process-local unique identifier assigned to each opened [`PackReader`] for [`SharedBlockCache`] keying.
+static NEXT_READER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Byte-bounded LRU cache for decompressed `solid_blocks` payloads.
 #[derive(Debug)]
@@ -50,13 +58,13 @@ impl BlockLruCache {
     /// Inserts a decompressed block, evicting least-recently-used entries until
     /// `current_bytes <= max_bytes`.
     pub fn insert(&mut self, block_id: i64, data: Arc<Vec<u8>>) {
-        let len = data.len();
+        let len = cached_block_bytes(&data);
         if self.max_bytes == 0 || len > self.max_bytes {
             return;
         }
 
         if let Some((old, _)) = self.entries.remove(&block_id) {
-            self.current_bytes = self.current_bytes.saturating_sub(old.len());
+            self.current_bytes = self.current_bytes.saturating_sub(cached_block_bytes(&old));
         }
 
         self.tick = self.tick.saturating_add(1);
@@ -73,7 +81,9 @@ impl BlockLruCache {
                 break;
             };
             if let Some((evicted, _)) = self.entries.remove(&lru_id) {
-                self.current_bytes = self.current_bytes.saturating_sub(evicted.len());
+                self.current_bytes = self
+                    .current_bytes
+                    .saturating_sub(cached_block_bytes(&evicted));
             }
         }
     }
@@ -85,37 +95,198 @@ impl BlockLruCache {
     }
 }
 
+/// Cache key identifying a solid block within a specific [`PackReader`] instance.
+type SharedBlockKey = (u64, i64);
+
+/// Cached decompressed solid block paired with its last-access LRU tick.
+type CachedBlockEntry = (Arc<Vec<u8>>, u64);
+
+/// Global byte-bounded LRU map keyed by `(reader_id, block_id)`.
+#[derive(Debug)]
+struct GlobalBlockLru {
+    max_bytes: usize,
+    current_bytes: usize,
+    tick: u64,
+    entries: HashMap<SharedBlockKey, CachedBlockEntry>,
+}
+
+impl GlobalBlockLru {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            current_bytes: 0,
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: (u64, i64)) -> Option<Arc<Vec<u8>>> {
+        if self.max_bytes == 0 {
+            return None;
+        }
+        let entry = self.entries.get_mut(&key)?;
+        self.tick = self.tick.saturating_add(1);
+        entry.1 = self.tick;
+        Some(Arc::clone(&entry.0))
+    }
+
+    fn insert(&mut self, key: (u64, i64), data: Arc<Vec<u8>>) {
+        let len = cached_block_bytes(&data);
+        if self.max_bytes == 0 || len > self.max_bytes {
+            return;
+        }
+
+        if let Some((old, _)) = self.entries.remove(&key) {
+            self.current_bytes = self.current_bytes.saturating_sub(cached_block_bytes(&old));
+        }
+
+        self.tick = self.tick.saturating_add(1);
+        self.entries.insert(key, (data, self.tick));
+        self.current_bytes += len;
+
+        while self.current_bytes > self.max_bytes {
+            let Some(&lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k)
+            else {
+                break;
+            };
+            if let Some((evicted, _)) = self.entries.remove(&lru_key) {
+                self.current_bytes = self
+                    .current_bytes
+                    .saturating_sub(cached_block_bytes(&evicted));
+            }
+        }
+    }
+
+    fn stats(&self) -> (usize, usize) {
+        (self.entries.len(), self.current_bytes)
+    }
+}
+
+/// Accounts for the full heap allocation of a cached block buffer (`capacity.max(len)`).
+fn cached_block_bytes(data: &Vec<u8>) -> usize {
+    data.capacity().max(data.len())
+}
+
+/// Thread-safe global byte-bounded LRU cache shared across multiple [`PackReader`] instances.
+///
+/// Keyed by `(reader_id, block_id)` so multiple mounted packs share a single RAM budget
+/// without cross-pack block ID collisions.
+#[derive(Clone, Debug)]
+pub struct SharedBlockCache(Arc<Mutex<GlobalBlockLru>>);
+
+impl SharedBlockCache {
+    /// Creates a new shared block cache capped at `max_bytes` decompressed bytes.
+    #[must_use]
+    pub fn new(max_bytes: usize) -> Self {
+        Self(Arc::new(Mutex::new(GlobalBlockLru::new(max_bytes))))
+    }
+
+    /// Returns `(entries, current_bytes)` currently held in the shared cache.
+    #[must_use]
+    pub fn stats(&self) -> (usize, usize) {
+        self.lock().stats()
+    }
+
+    fn get(&self, reader_id: u64, block_id: i64) -> Option<Arc<Vec<u8>>> {
+        self.lock().get((reader_id, block_id))
+    }
+
+    fn insert(&self, reader_id: u64, block_id: i64, data: Arc<Vec<u8>>) {
+        self.lock().insert((reader_id, block_id), data);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, GlobalBlockLru> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Optional SQL-level facet filters for [`PackReader::search_fts_filtered`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PackSearchFilter<'a> {
+    pub taxon: Option<&'a str>,
+    pub doc_type: Option<DocType>,
+    pub language: Option<&'a str>,
+}
+
+/// Sanitizes raw user input into a safe SQLite FTS5 query string.
+///
+/// Splits on non-alphanumeric characters, caps at [`MAX_FTS_QUERY_TOKENS`] (64) tokens,
+/// wraps each token in double quotes (`"tok"`), and joins them with spaces (implicit
+/// FTS5 `AND`) so punctuation such as `C++`, `first-aid`, `foo:bar`, or unmatched quotes
+/// never triggers SQLite FTS5 syntax errors. Returns `None` if no alphanumeric tokens remain.
+#[must_use]
+pub fn sanitize_fts_query(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut count = 0usize;
+    for tok in raw.split(|c: char| !c.is_alphanumeric()) {
+        if tok.is_empty() {
+            continue;
+        }
+        if count >= MAX_FTS_QUERY_TOKENS {
+            break;
+        }
+        if count > 0 {
+            out.push(' ');
+        }
+        out.push('"');
+        out.push_str(tok);
+        out.push('"');
+        count += 1;
+    }
+    if count == 0 { None } else { Some(out) }
+}
+
 /// Thread-safe, bounded-RAM random-access reader for `.perg` v1 archives.
 pub struct PackReader {
+    reader_id: u64,
     meta: PackMeta,
     dicts: HashMap<i64, Vec<u8>>,
     conn: Mutex<Connection>,
-    cache: Mutex<BlockLruCache>,
+    cache: SharedBlockCache,
 }
 
 impl PackReader {
     /// Opens an existing `.perg` archive in read-only mode with bounded SQLite page cache
-    /// and a solid-block LRU cache sized to `block_lru_mb` megabytes.
+    /// and a private solid-block LRU cache sized to `block_lru_mb` megabytes.
     pub fn open(path: &Path, sqlite_cache_kb: usize, block_lru_mb: usize) -> Result<Self> {
         let block_lru_bytes = block_lru_mb.saturating_mul(1024 * 1024);
         Self::open_with_lru_bytes(path, sqlite_cache_kb, block_lru_bytes)
     }
 
-    /// Opens an existing `.perg` archive with an exact byte cap for the solid-block LRU cache.
+    /// Opens an existing `.perg` archive with an exact byte cap for a private solid-block LRU cache.
     pub fn open_with_lru_bytes(
         path: &Path,
         sqlite_cache_kb: usize,
         block_lru_bytes: usize,
     ) -> Result<Self> {
+        Self::open_with_shared_cache(
+            path,
+            sqlite_cache_kb,
+            SharedBlockCache::new(block_lru_bytes),
+        )
+    }
+
+    /// Opens an existing `.perg` archive sharing a global [`SharedBlockCache`] across readers.
+    pub fn open_with_shared_cache(
+        path: &Path,
+        sqlite_cache_kb: usize,
+        cache: SharedBlockCache,
+    ) -> Result<Self> {
         let conn = schema::open_readonly(path, sqlite_cache_kb)?;
         let meta = PackMeta::read_from_conn(&conn)?;
         let dicts = load_dicts(&conn)?;
+        let reader_id = NEXT_READER_ID.fetch_add(1, Ordering::Relaxed);
 
         Ok(Self {
+            reader_id,
             meta,
             dicts,
             conn: Mutex::new(conn),
-            cache: Mutex::new(BlockLruCache::new(block_lru_bytes)),
+            cache,
         })
     }
 
@@ -127,7 +298,7 @@ impl PackReader {
 
     /// Returns `(entries, current_bytes)` currently held in the solid-block LRU cache.
     pub fn cache_stats(&self) -> (usize, usize) {
-        self.lock_cache().stats()
+        self.cache.stats()
     }
 
     /// Looks up a document record by its unique `slug`.
@@ -186,21 +357,24 @@ impl PackReader {
 
     /// Fetches an asset by its pack-relative `path`, returning `(mime_type, raw_bytes)`.
     pub fn get_asset_by_path(&self, path: &str) -> Result<(String, Vec<u8>)> {
+        let max_blob_i64 = i64::try_from(MAX_BLOB_RAW_BYTES).unwrap_or(i64::MAX);
         let row = {
             let conn = self.lock_conn();
             conn.query_row(
-                "SELECT b.mime_type, b.encoding, b.dict_id, b.raw_size, b.data
+                "SELECT b.mime_type, b.encoding, b.dict_id, b.raw_size, LENGTH(b.data),
+                        CASE WHEN LENGTH(b.data) <= ?2 THEN b.data ELSE NULL END
                  FROM asset_paths a
                  JOIN blobs b ON b.blob_id = a.blob_id
                  WHERE a.path = ?1",
-                params![path],
+                params![path, max_blob_i64],
                 |r| {
                     Ok(RawAssetRow {
                         mime_type: r.get(0)?,
                         encoding: r.get(1)?,
                         dict_id: r.get(2)?,
                         raw_size: r.get(3)?,
-                        data: r.get(4)?,
+                        data_len: r.get(4)?,
+                        data: r.get(5)?,
                     })
                 },
             )
@@ -209,17 +383,38 @@ impl PackReader {
 
         let raw = row.ok_or_else(|| PergamonError::NotFound(format!("asset '{path}'")))?;
 
+        let declared_raw_size = usize::try_from(raw.raw_size).map_err(|_| {
+            PergamonError::InvalidPack(format!(
+                "asset '{path}' has invalid raw_size {}",
+                raw.raw_size
+            ))
+        })?;
+        if declared_raw_size > MAX_BLOB_RAW_BYTES {
+            return Err(PergamonError::InvalidPack(format!(
+                "asset '{path}' raw_size {declared_raw_size} exceeds maximum allowed {MAX_BLOB_RAW_BYTES} bytes"
+            )));
+        }
+
+        let Some(data) = raw.data else {
+            return Err(PergamonError::InvalidPack(format!(
+                "asset '{path}' stored blob length {} exceeds maximum allowed {MAX_BLOB_RAW_BYTES} bytes",
+                raw.data_len
+            )));
+        };
+
         let encoding = BlobEncoding::from_str(&raw.encoding)?;
         let raw_bytes = match encoding {
-            BlobEncoding::Raw => raw.data,
+            BlobEncoding::Raw => {
+                if data.len() != declared_raw_size {
+                    return Err(PergamonError::InvalidPack(format!(
+                        "asset '{path}' raw blob size mismatch: declared {declared_raw_size} bytes, got {} bytes",
+                        data.len()
+                    )));
+                }
+                data
+            }
             BlobEncoding::Zstd => {
-                let capacity = usize::try_from(raw.raw_size).map_err(|_| {
-                    PergamonError::InvalidPack(format!(
-                        "asset '{path}' has invalid raw_size {}",
-                        raw.raw_size
-                    ))
-                })?;
-                decompress_zstd(&raw.data, raw.dict_id, &self.dicts, capacity)?
+                decompress_zstd(&data, raw.dict_id, &self.dicts, declared_raw_size)?
             }
         };
 
@@ -228,25 +423,96 @@ impl PackReader {
 
     /// Searches `fts_documents` ordered by `bm25(fts_documents)` ascending, up to `limit` hits.
     ///
-    /// Returns an empty `Vec` for empty or whitespace-only queries (or `limit == 0`).
+    /// Applies [`sanitize_fts_query`] to arbitrary user queries so punctuation like `C++`,
+    /// `first-aid`, or `foo:bar` never triggers SQLite FTS5 syntax errors. Structured column
+    /// queries targeting real `fts_documents` columns (e.g. `tags:medicine`) and quoted `OR`
+    /// keyword queries remain supported with safe fallback.
     pub fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
         if query.trim().is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
 
-        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-        let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let trimmed = query.trim();
+        if is_structured_fts_query(trimmed) {
+            match self.execute_fts_match(trimmed, PackSearchFilter::default(), limit) {
+                Ok(hits) => return Ok(hits),
+                Err(PergamonError::Sqlite(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+
+        let Some(sanitized) = sanitize_fts_query(trimmed) else {
+            return Ok(Vec::new());
+        };
+        self.execute_fts_match(&sanitized, PackSearchFilter::default(), limit)
+    }
+
+    /// Searches `fts_documents` with SQL-level `taxon`, `doc_type`, and `language` filters,
+    /// eliminating N+1 taxon lookups. Always sanitizes `query` via [`sanitize_fts_query`].
+    pub fn search_fts_filtered(
+        &self,
+        query: &str,
+        filter: PackSearchFilter<'_>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(sanitized) = sanitize_fts_query(query) else {
+            return Ok(Vec::new());
+        };
+        self.execute_fts_match(&sanitized, filter, limit)
+    }
+
+    fn execute_fts_match(
+        &self,
+        match_expr: &str,
+        filter: PackSearchFilter<'_>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
+        let mut sql = String::from(
             "SELECT d.doc_id, d.slug, d.title, d.author, d.doc_type, d.summary,
                     bm25(fts_documents) AS score
              FROM fts_documents
              JOIN documents d ON d.doc_id = fts_documents.rowid
-             WHERE fts_documents MATCH ?1
-             ORDER BY score ASC
-             LIMIT ?2",
-        )?;
+             WHERE fts_documents MATCH ?1",
+        );
+        let mut bind_values: Vec<Value> = vec![Value::Text(match_expr.to_owned())];
 
-        let mut rows = stmt.query(params![query, limit_i64])?;
+        if let Some(taxon) = filter.taxon.map(str::trim).filter(|s| !s.is_empty()) {
+            let (range_start, range_end) = taxon_range_bounds(taxon);
+            let p1 = bind_values.len() + 1;
+            let p2 = p1 + 1;
+            let p3 = p1 + 2;
+            sql.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM document_taxonomy dt \
+                 WHERE dt.doc_id = d.doc_id \
+                 AND (dt.taxon_slug = ?{p1} OR (dt.taxon_slug >= ?{p2} AND dt.taxon_slug < ?{p3})))"
+            ));
+            bind_values.push(Value::Text(taxon.to_owned()));
+            bind_values.push(Value::Text(range_start));
+            bind_values.push(Value::Text(range_end));
+        }
+
+        if let Some(doc_type) = filter.doc_type {
+            let p = bind_values.len() + 1;
+            sql.push_str(&format!(" AND d.doc_type = ?{p}"));
+            bind_values.push(Value::Text(doc_type.to_string()));
+        }
+
+        if let Some(lang) = filter.language.map(str::trim).filter(|s| !s.is_empty()) {
+            let p = bind_values.len() + 1;
+            sql.push_str(&format!(" AND LOWER(d.language) = LOWER(?{p})"));
+            bind_values.push(Value::Text(lang.to_owned()));
+        }
+
+        let limit_param = bind_values.len() + 1;
+        sql.push_str(&format!(" ORDER BY score ASC LIMIT ?{limit_param}"));
+        bind_values.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(bind_values.iter()))?;
         let mut hits = Vec::new();
         while let Some(row) = rows.next()? {
             let doc_type_str: String = row.get(4)?;
@@ -263,8 +529,8 @@ impl PackReader {
         Ok(hits)
     }
 
-    /// Lists distinct documents matching exact `taxon_slug` or prefix `"{taxon_slug}/%"`,
-    /// ordered by `title ASC` with pagination.
+    /// Lists distinct documents matching exact `taxon_slug` or subtopic prefix `"{taxon_slug}/..."`,
+    /// ordered by `title ASC` with pagination using a B-tree index range scan.
     pub fn list_documents_by_taxon(
         &self,
         taxon_slug: &str,
@@ -275,7 +541,7 @@ impl PackReader {
             return Ok(Vec::new());
         }
 
-        let prefix = format!("{taxon_slug}/%");
+        let (range_start, range_end) = taxon_range_bounds(taxon_slug);
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
 
@@ -287,12 +553,18 @@ impl PackReader {
                              d.metadata_json, d.word_count
              FROM documents d
              JOIN document_taxonomy dt ON dt.doc_id = d.doc_id
-             WHERE dt.taxon_slug = ?1 OR dt.taxon_slug LIKE ?2
+             WHERE dt.taxon_slug = ?1 OR (dt.taxon_slug >= ?2 AND dt.taxon_slug < ?3)
              ORDER BY d.title ASC
-             LIMIT ?3 OFFSET ?4",
+             LIMIT ?4 OFFSET ?5",
         )?;
 
-        let mut rows = stmt.query(params![taxon_slug, prefix, limit_i64, offset_i64])?;
+        let mut rows = stmt.query(params![
+            taxon_slug,
+            range_start,
+            range_end,
+            limit_i64,
+            offset_i64
+        ])?;
         let mut docs = Vec::new();
         while let Some(row) = rows.next()? {
             docs.push(raw_document_from_row(row)?.into_record()?);
@@ -300,15 +572,16 @@ impl PackReader {
         Ok(docs)
     }
 
-    /// Counts distinct documents matching exact `taxon_slug` or prefix `"{taxon_slug}/%"`.
+    /// Counts distinct documents matching exact `taxon_slug` or subtopic prefix `"{taxon_slug}/..."`
+    /// using a B-tree index range scan.
     pub fn count_documents_by_taxon(&self, taxon_slug: &str) -> Result<u64> {
-        let prefix = format!("{taxon_slug}/%");
+        let (range_start, range_end) = taxon_range_bounds(taxon_slug);
         let conn = self.lock_conn();
         let count: i64 = conn.query_row(
             "SELECT COUNT(DISTINCT dt.doc_id)
              FROM document_taxonomy dt
-             WHERE dt.taxon_slug = ?1 OR dt.taxon_slug LIKE ?2",
-            params![taxon_slug, prefix],
+             WHERE dt.taxon_slug = ?1 OR (dt.taxon_slug >= ?2 AND dt.taxon_slug < ?3)",
+            params![taxon_slug, range_start, range_end],
             |r| r.get(0),
         )?;
         Ok(u64::try_from(count).unwrap_or(0))
@@ -353,7 +626,7 @@ impl PackReader {
     }
 
     fn load_solid_block(&self, block_id: i64) -> Result<Arc<Vec<u8>>> {
-        if let Some(cached) = self.lock_cache().get(block_id) {
+        if let Some(cached) = self.cache.get(self.reader_id, block_id) {
             return Ok(cached);
         }
 
@@ -374,20 +647,67 @@ impl PackReader {
                 "solid_block {block_id} invalid raw_size {raw_size}"
             ))
         })?;
+        if capacity > MAX_SOLID_BLOCK_RAW_BYTES {
+            return Err(PergamonError::InvalidPack(format!(
+                "solid_block {block_id} raw_size {capacity} exceeds maximum allowed {MAX_SOLID_BLOCK_RAW_BYTES} bytes"
+            )));
+        }
 
         let raw = decompress_zstd(&data, dict_id, &self.dicts, capacity)?;
         let arc = Arc::new(raw);
-        self.lock_cache().insert(block_id, Arc::clone(&arc));
+        self.cache
+            .insert(self.reader_id, block_id, Arc::clone(&arc));
         Ok(arc)
     }
 
     fn lock_conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
 
-    fn lock_cache(&self) -> MutexGuard<'_, BlockLruCache> {
-        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+/// Returns B-tree prefix range bounds `(inclusive_start, exclusive_end)` matching
+/// `"{taxon_slug}/..."` (`'/' + 1 == '0'` in ASCII).
+fn taxon_range_bounds(taxon_slug: &str) -> (String, String) {
+    (format!("{taxon_slug}/"), format!("{taxon_slug}0"))
+}
+
+/// Detects well-formed structured FTS5 queries used by internal callers (`tags:medicine`,
+/// `tags:"energy/electronics"`, or `"tok1" OR "tok2"`). Arbitrary raw user queries like
+/// `C++`, `first-aid`, or `foo:bar` return `false` and go directly through [`sanitize_fts_query`].
+fn is_structured_fts_query(q: &str) -> bool {
+    const FTS_COLUMNS: [&str; 4] = ["title", "author", "body_text", "tags"];
+
+    if let Some((col, val)) = q.split_once(':') {
+        if FTS_COLUMNS.contains(&col) && !val.is_empty() {
+            if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                return !inner.is_empty()
+                    && !inner.contains('"')
+                    && !inner.bytes().any(|b| b.is_ascii_control());
+            }
+            return val.chars().all(|c| c.is_alphanumeric() || c == '_');
+        }
+        return false;
     }
+
+    if q.contains(" OR ") {
+        let mut count = 0usize;
+        for part in q.split(" OR ") {
+            let trimmed = part.trim();
+            let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+                return false;
+            };
+            if inner.is_empty() || !inner.chars().all(char::is_alphanumeric) {
+                return false;
+            }
+            count += 1;
+            if count > MAX_FTS_QUERY_TOKENS {
+                return false;
+            }
+        }
+        return count >= 2;
+    }
+
+    false
 }
 
 struct RawAssetRow {
@@ -395,7 +715,8 @@ struct RawAssetRow {
     encoding: String,
     dict_id: Option<i64>,
     raw_size: i64,
-    data: Vec<u8>,
+    data_len: i64,
+    data: Option<Vec<u8>>,
 }
 
 struct RawDocumentRow {
@@ -502,17 +823,24 @@ fn decompress_zstd(
     capacity: usize,
 ) -> Result<Vec<u8>> {
     let map_err = |err: std::io::Error| PergamonError::Compression(err.to_string());
-    match dict_id {
+    let decoded = match dict_id {
         Some(id) => {
             let dict = dicts
                 .get(&id)
                 .ok_or_else(|| PergamonError::NotFound(format!("zstd dictionary {id}")))?;
             let mut decompressor =
                 zstd::bulk::Decompressor::with_dictionary(dict).map_err(map_err)?;
-            decompressor.decompress(data, capacity).map_err(map_err)
+            decompressor.decompress(data, capacity).map_err(map_err)?
         }
-        None => zstd::bulk::decompress(data, capacity).map_err(map_err),
+        None => zstd::bulk::decompress(data, capacity).map_err(map_err)?,
+    };
+    if decoded.len() != capacity {
+        return Err(PergamonError::InvalidPack(format!(
+            "decompressed size mismatch: declared {capacity} bytes, got {} bytes",
+            decoded.len()
+        )));
     }
+    Ok(decoded)
 }
 
 #[cfg(test)]
@@ -942,5 +1270,276 @@ mod tests {
             .list_document_taxa(ch1_doc.doc_id)
             .expect("list ch1 taxa");
         assert_eq!(ch1_taxa, vec!["medicine/first-aid", "trauma"]);
+    }
+
+    #[test]
+    fn sanitize_fts_query_and_punctuation_queries_never_error() {
+        assert_eq!(sanitize_fts_query("C++"), Some("\"C\"".to_owned()));
+        assert_eq!(
+            sanitize_fts_query("first-aid"),
+            Some("\"first\" \"aid\"".to_owned())
+        );
+        assert_eq!(
+            sanitize_fts_query("foo:bar"),
+            Some("\"foo\" \"bar\"".to_owned())
+        );
+        assert_eq!(sanitize_fts_query("---!!!"), None);
+        assert_eq!(sanitize_fts_query("   "), None);
+
+        // Token cap at 64.
+        let many = (0..100)
+            .map(|i| format!("tok{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let sanitized = sanitize_fts_query(&many).expect("sanitized");
+        assert_eq!(sanitized.split_whitespace().count(), MAX_FTS_QUERY_TOKENS);
+
+        let guard = TempFileGuard::new("fts_punct");
+        build_sample_pack(&guard.path, 2048);
+        let reader = PackReader::open(&guard.path, 1024, 2).expect("open reader");
+
+        // None of these punctuation-heavy queries may trigger SQLite FTS5 syntax errors.
+        for raw in [
+            "C++",
+            "first-aid",
+            "foo:bar",
+            "solar:water \"unclosed -()",
+            "---",
+            "",
+        ] {
+            reader
+                .search_fts(raw, 10)
+                .unwrap_or_else(|e| panic!("query '{raw}' failed: {e}"));
+        }
+
+        // Structured column & OR queries continue to work.
+        let tag_hits = reader.search_fts("tags:solar", 10).expect("tags:solar");
+        assert_eq!(tag_hits.len(), 2);
+        let or_hits = reader
+            .search_fts("\"Composting\" OR \"Joinery\"", 10)
+            .expect("OR query");
+        assert_eq!(or_hits.len(), 2);
+    }
+
+    #[test]
+    fn search_fts_filtered_and_btree_taxon_range_avoid_prefix_bleed() {
+        let guard = TempFileGuard::new("filtered_search");
+        let meta_input = PackMetaInput {
+            pack_id: "filter-pack".to_owned(),
+            title: "Filter Pack".to_owned(),
+            description: "Tests SQL-level filtered search and B-tree taxon range".to_owned(),
+            source_url: "https://example.org/filter".to_owned(),
+            license: "CC0-1.0".to_owned(),
+            language: "en".to_owned(),
+            media_tier: MediaTier::Text,
+            created_at: "2026-12-13T00:00:00Z".to_owned(),
+        };
+        let mut writer = PackWriter::create(
+            &guard.path,
+            meta_input,
+            SolidBlockConfig {
+                target_block_bytes: 2048,
+                compression_level: 3,
+                train_dict: false,
+                dict_max_bytes: 0,
+            },
+        )
+        .expect("create writer");
+
+        let mut d1 = make_doc(
+            "med-en",
+            "Water Sterilization Manual",
+            "Boiling water prevents waterborne disease.",
+            &["medicine/sanitation"],
+            false,
+        );
+        d1.doc_type = DocType::Manual;
+        d1.language = "en".to_owned();
+        writer.add_document(d1);
+
+        let mut d2 = make_doc(
+            "med-es",
+            "Agua Esterilizacion",
+            "Boiling water prevents waterborne disease in Spanish guide.",
+            &["medicine/sanitation"],
+            false,
+        );
+        d2.doc_type = DocType::Article;
+        d2.language = "es".to_owned();
+        writer.add_document(d2);
+
+        // Adjacent prefix slug "medicine-alt" must NOT match "medicine" range query!
+        let d3 = make_doc(
+            "med-alt",
+            "Water Alt",
+            "Boiling water in an unrelated taxon.",
+            &["medicine-alt/other"],
+            false,
+        );
+        writer.add_document(d3);
+
+        writer.finish().expect("finish pack");
+
+        let reader = PackReader::open(&guard.path, 1024, 2).expect("open reader");
+
+        // B-tree taxon count & list exclude "medicine-alt/other".
+        assert_eq!(reader.count_documents_by_taxon("medicine").unwrap(), 2);
+        let listed = reader.list_documents_by_taxon("medicine", 10, 0).unwrap();
+        assert_eq!(listed.len(), 2);
+
+        // Filtered FTS5 by taxon + doc_type + language.
+        let hits = reader
+            .search_fts_filtered(
+                "boiling water",
+                PackSearchFilter {
+                    taxon: Some("medicine"),
+                    doc_type: Some(DocType::Manual),
+                    language: Some("EN"),
+                },
+                10,
+            )
+            .expect("filtered search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].slug, "med-en");
+
+        let es_hits = reader
+            .search_fts_filtered(
+                "boiling water",
+                PackSearchFilter {
+                    taxon: Some("medicine"),
+                    doc_type: None,
+                    language: Some("es"),
+                },
+                10,
+            )
+            .expect("filtered es search");
+        assert_eq!(es_hits.len(), 1);
+        assert_eq!(es_hits[0].slug, "med-es");
+    }
+
+    #[test]
+    fn shared_block_cache_enforces_global_budget_without_cross_pack_collisions() {
+        let guard_a = TempFileGuard::new("shared_a");
+        let guard_b = TempFileGuard::new("shared_b");
+        let expected_a = build_sample_pack(&guard_a.path, 4096);
+        let expected_b = build_sample_pack(&guard_b.path, 4096);
+
+        let shared = SharedBlockCache::new(64 * 1024);
+        let reader_a =
+            PackReader::open_with_shared_cache(&guard_a.path, 1024, shared.clone()).unwrap();
+        let reader_b =
+            PackReader::open_with_shared_cache(&guard_b.path, 1024, shared.clone()).unwrap();
+
+        let doc_a = reader_a.get_document_by_slug(&expected_a[0].0).unwrap();
+        let doc_b = reader_b.get_document_by_slug(&expected_b[0].0).unwrap();
+
+        assert_eq!(
+            reader_a.read_document_body(&doc_a).unwrap(),
+            expected_a[0].1
+        );
+        assert_eq!(
+            reader_b.read_document_body(&doc_b).unwrap(),
+            expected_b[0].1
+        );
+
+        let (entries, bytes) = shared.stats();
+        assert_eq!(
+            entries, 2,
+            "distinct reader_ids must not collide on block_id 1"
+        );
+        assert!(bytes <= 64 * 1024);
+        assert_eq!(reader_a.cache_stats(), (entries, bytes));
+    }
+
+    #[test]
+    fn inflated_solid_block_raw_size_and_oversized_raw_blobs_are_rejected() {
+        let guard = TempFileGuard::new("raw_size_mismatch_and_raw_blob");
+        build_sample_pack(&guard.path, 4096);
+
+        // 1. Inflate alpha-solar's solid_block raw_size above its actual decompressed byte length (still <= 16 MiB).
+        {
+            let conn = Connection::open(&guard.path).expect("open writable");
+            let (block_id, actual_raw_size): (i64, i64) = conn
+                .query_row(
+                    "SELECT s.block_id, s.raw_size
+                     FROM documents d
+                     JOIN solid_blocks s ON s.block_id = d.block_id
+                     WHERE d.slug = 'alpha-solar'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .expect("read alpha-solar block raw_size");
+            conn.execute(
+                "UPDATE solid_blocks SET raw_size = ?1 WHERE block_id = ?2",
+                params![actual_raw_size + 4096, block_id],
+            )
+            .expect("inflate raw_size");
+
+            // 2. Insert an oversized BlobEncoding::Raw blob (> MAX_BLOB_RAW_BYTES) via SQLite ZEROBLOB
+            //    so the SQL CASE guard prevents Rust from materializing it.
+            let oversized = (MAX_BLOB_RAW_BYTES + 1) as i64;
+            conn.execute(
+                "INSERT INTO blobs (blob_id, hash, mime_type, encoding, dict_id, raw_size, data)
+                 VALUES (100, X'01020304', 'application/octet-stream', 'raw', NULL, ?1, ZEROBLOB(?1))",
+                params![oversized],
+            )
+            .expect("insert oversized raw blob");
+            conn.execute(
+                "INSERT INTO asset_paths (path, blob_id) VALUES ('assets/huge.bin', 100)",
+                [],
+            )
+            .expect("map huge.bin");
+
+            // 3. Insert a Raw blob whose declared raw_size is small but stored LENGTH(data) > MAX_BLOB_RAW_BYTES.
+            conn.execute(
+                "INSERT INTO blobs (blob_id, hash, mime_type, encoding, dict_id, raw_size, data)
+                 VALUES (101, X'05060708', 'application/octet-stream', 'raw', NULL, 16, ZEROBLOB(?1))",
+                params![oversized],
+            )
+            .expect("insert stealth oversized raw blob");
+            conn.execute(
+                "INSERT INTO asset_paths (path, blob_id) VALUES ('assets/stealth-huge.bin', 101)",
+                [],
+            )
+            .expect("map stealth-huge.bin");
+
+            // 4. Insert a Raw blob whose declared raw_size != data.len().
+            conn.execute(
+                "INSERT INTO blobs (blob_id, hash, mime_type, encoding, dict_id, raw_size, data)
+                 VALUES (102, X'090A0B0C', 'text/plain', 'raw', NULL, 99, X'616263')",
+                [],
+            )
+            .expect("insert mismatched raw blob");
+            conn.execute(
+                "INSERT INTO asset_paths (path, blob_id) VALUES ('assets/mismatch.txt', 102)",
+                [],
+            )
+            .expect("map mismatch.txt");
+        }
+
+        let reader = PackReader::open(&guard.path, 1024, 2).expect("open reader");
+
+        // Solid block with inflated raw_size must fail with InvalidPack and NOT cache the block.
+        let doc = reader.get_document_by_slug("alpha-solar").expect("get doc");
+        let err = reader
+            .read_document_body(&doc)
+            .expect_err("inflated solid_block raw_size must be rejected");
+        assert!(matches!(err, PergamonError::InvalidPack(_)), "{err:?}");
+        assert_eq!(reader.cache_stats(), (0, 0));
+
+        // Oversized and mismatched BlobEncoding::Raw assets must fail with InvalidPack.
+        for asset in [
+            "assets/huge.bin",
+            "assets/stealth-huge.bin",
+            "assets/mismatch.txt",
+        ] {
+            let err = reader
+                .get_asset_by_path(asset)
+                .expect_err(&format!("{asset} must be rejected"));
+            assert!(
+                matches!(err, PergamonError::InvalidPack(_)),
+                "expected InvalidPack for {asset}, got {err:?}"
+            );
+        }
     }
 }

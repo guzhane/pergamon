@@ -333,7 +333,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 
 ## Section 7 — Production Hardening & Full-Scale Review Remediation
 
-### `[ ]` PGM-701 — Core Config, Complete `.perg` Verification, Streaming `PackWriter`, `SharedBlockCache` & Distribution Core
+### `[x]` PGM-701 — Core Config, Complete `.perg` Verification, Streaming `PackWriter`, `SharedBlockCache` & Distribution Core
 - **Priority**: `P0` · **Size**: `L` · **Depends on**: `PGM-104`, `PGM-604`, `PGM-605`
 - **Scope**: Add `admin_token` and Keeper embedding config fields; enforce decompression allocation caps, bi-directional `integrity_chunks` + `table:*` + `map:*` verification, SQLite-staged streaming `PackWriter` with deterministic 32 MiB dictionary reservoir sampling, global `SharedBlockCache`, B-tree taxon range queries, and safe FTS5 sanitization; harden `.perg-vec` norm validation, deterministic Bencode catalog signing, `<pack>.media/*` distribution, Ed25519 `ArkManifest` verification, and isolated `aria2c` temp staging.
 

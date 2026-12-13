@@ -79,6 +79,9 @@ pub fn quantize_f32_to_i8(vec: &[f32]) -> (Vec<i8>, f32, f32) {
     }
 
     let scale = max_abs / 127.0;
+    if !scale.is_finite() || scale == 0.0 {
+        return (vec![0i8; vec.len()], 0.0, 0.0);
+    }
     let mut qvec = Vec::with_capacity(vec.len());
     let mut sum_sq: f64 = 0.0;
 
@@ -276,17 +279,30 @@ impl VecSidecarWriter {
     }
 }
 
+/// Compact per-entry metadata paired with [`VecSidecarReader`]'s flat `qvecs_flat` arena.
+#[derive(Debug, Clone)]
+struct VecEntryMeta {
+    doc_id: i64,
+    chunk_idx: u16,
+    excerpt: String,
+    norm: f32,
+}
+
 /// Reader and in-memory search index for `.perg-vec` v1 sidecar files.
+///
+/// Quantized vectors are stored contiguously in a single flat `Vec<i8>` arena (`dim * len`)
+/// to avoid per-entry heap allocation overhead on low-RAM Raspberry Pi targets.
 #[derive(Debug, Clone)]
 pub struct VecSidecarReader {
     dim: usize,
     model_name: String,
-    entries: Vec<VecEntry>,
+    entries: Vec<VecEntryMeta>,
+    qvecs_flat: Vec<i8>,
 }
 
 impl VecSidecarReader {
     /// Opens and validates a `.perg-vec` file, verifying its magic header, BLAKE3 checksum,
-    /// and internal bounds.
+    /// and internal bounds, and recomputing each entry's L2 norm directly from its quantized vector.
     pub fn open(path: &Path) -> Result<Self> {
         let meta = fs::metadata(path)?;
         if meta.len() > MAX_SIDECAR_FILE_BYTES {
@@ -350,26 +366,38 @@ impl VecSidecarReader {
             )));
         }
 
+        let total_qvec_elems = entry_count.checked_mul(dim).ok_or_else(|| {
+            PergamonError::InvalidPack("entry_count * dim overflows allocation size".to_owned())
+        })?;
         let mut entries = Vec::with_capacity(entry_count);
+        let mut qvecs_flat = Vec::with_capacity(total_qvec_elems);
+
         for _ in 0..entry_count {
             let doc_id = cursor.read_i64_le()?;
             let chunk_idx = cursor.read_u16_le()?;
             let scale = cursor.read_f32_le()?;
-            let norm = cursor.read_f32_le()?;
+            let stored_norm = cursor.read_f32_le()?;
 
             if !scale.is_finite() || scale < 0.0 {
                 return Err(PergamonError::InvalidPack(format!(
                     "invalid quantization scale {scale} for doc_id={doc_id}"
                 )));
             }
-            if !norm.is_finite() || norm < 0.0 {
+            if !stored_norm.is_finite() || stored_norm < 0.0 {
                 return Err(PergamonError::InvalidPack(format!(
-                    "invalid vector norm {norm} for doc_id={doc_id}"
+                    "invalid vector norm {stored_norm} for doc_id={doc_id}"
                 )));
             }
 
             let raw_qvec = cursor.read_exact(dim)?;
-            let qvec: Vec<i8> = raw_qvec.iter().map(|&b| b as i8).collect();
+            let mut sum_sq: i64 = 0;
+            for &b in raw_qvec {
+                let q = b as i8;
+                qvecs_flat.push(q);
+                let qi = i64::from(q);
+                sum_sq += qi * qi;
+            }
+            let actual_norm = (sum_sq as f64).sqrt() as f32;
 
             let excerpt_len = cursor.read_u16_le()? as usize;
             if excerpt_len > MAX_EXCERPT_BYTES {
@@ -382,13 +410,11 @@ impl VecSidecarReader {
                 .map_err(|e| PergamonError::InvalidPack(format!("invalid UTF-8 in excerpt: {e}")))?
                 .to_owned();
 
-            entries.push(VecEntry {
+            entries.push(VecEntryMeta {
                 doc_id,
                 chunk_idx,
                 excerpt,
-                qvec,
-                scale,
-                norm,
+                norm: actual_norm,
             });
         }
 
@@ -403,6 +429,7 @@ impl VecSidecarReader {
             dim,
             model_name,
             entries,
+            qvecs_flat,
         })
     }
 
@@ -414,6 +441,15 @@ impl VecSidecarReader {
     /// Returns the embedding model identifier recorded in the header.
     pub fn model_name(&self) -> &str {
         &self.model_name
+    }
+
+    /// Returns `true` when this sidecar's recorded embedding model matches `configured_model`
+    /// under case-insensitive normalization (stripping optional `.gguf` suffix and `:latest` tag).
+    #[must_use]
+    pub fn matches_model(&self, configured_model: &str) -> bool {
+        let a = normalize_model_name(&self.model_name);
+        let b = normalize_model_name(configured_model);
+        !a.is_empty() && !b.is_empty() && a == b
     }
 
     /// Returns the number of chunk embeddings in this sidecar.
@@ -440,9 +476,11 @@ impl VecSidecarReader {
             return Vec::new();
         }
 
-        let mut best_by_doc: HashMap<i64, (&VecEntry, f32)> = HashMap::new();
-        for entry in &self.entries {
-            let score = cosine_similarity_i8(&q_query, q_norm, &entry.qvec, entry.norm);
+        let mut best_by_doc: HashMap<i64, (&VecEntryMeta, f32)> = HashMap::new();
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let start = idx * self.dim;
+            let qvec = &self.qvecs_flat[start..start + self.dim];
+            let score = cosine_similarity_i8(&q_query, q_norm, qvec, entry.norm);
             best_by_doc
                 .entry(entry.doc_id)
                 .and_modify(|current| {
@@ -477,6 +515,25 @@ impl VecSidecarReader {
         hits.truncate(top_k);
         hits
     }
+}
+
+fn normalize_model_name(raw: &str) -> String {
+    let basename = raw
+        .trim()
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or("");
+    let mut s = basename.to_ascii_lowercase();
+    loop {
+        if let Some(stripped) = s.strip_suffix(".gguf") {
+            s = stripped.to_owned();
+        } else if let Some(stripped) = s.strip_suffix(":latest") {
+            s = stripped.to_owned();
+        } else {
+            break;
+        }
+    }
+    s
 }
 
 fn validate_dim(dim: usize) -> Result<()> {
@@ -798,5 +855,66 @@ mod tests {
         assert!((fused[1].1 - fused[2].1).abs() < 1e-12);
         assert_eq!(fused[3].0, 103);
         assert_eq!(fused[4].0, 202);
+    }
+
+    #[test]
+    fn subnormal_scale_underflow_returns_zeros_without_nan() {
+        let tiny = f32::from_bits(1); // smallest positive subnormal; tiny / 127.0 == 0.0
+        assert_eq!(tiny / 127.0, 0.0);
+        let (q, scale, norm) = quantize_f32_to_i8(&[tiny, -tiny, 0.0]);
+        assert_eq!(q, vec![0, 0, 0]);
+        assert_eq!(scale, 0.0);
+        assert_eq!(norm, 0.0);
+    }
+
+    #[test]
+    fn reader_recomputes_norm_and_matches_normalized_model_names() {
+        let path = unique_test_path("recompute-norm");
+        let mut writer = VecSidecarWriter::new(2, "BGE-Small-En-v1.5.gguf");
+        writer
+            .add_embedding(1, 0, "Weak orthogonal match", &[0.1, 1.0])
+            .expect("add doc 1");
+        writer
+            .add_embedding(2, 0, "Strong aligned match", &[1.0, 0.0])
+            .expect("add doc 2");
+        writer.write_to_file(&path).expect("write sidecar");
+
+        // Tamper doc 1's serialized norm to 1e-38 and recompute trailing BLAKE3 to simulate
+        // a crafted sidecar attempting cosine score inflation.
+        let mut raw = fs::read(&path).expect("read sidecar");
+        let model_len = "BGE-Small-En-v1.5.gguf".len();
+        let entry0_norm_offset = 8 + 4 + 4 + 2 + model_len + 8 + 2 + 4;
+        raw[entry0_norm_offset..entry0_norm_offset + 4].copy_from_slice(&1e-38_f32.to_le_bytes());
+        let payload_len = raw.len() - BLAKE3_DIGEST_LEN;
+        let new_digest = blake3::hash(&raw[..payload_len]);
+        raw[payload_len..].copy_from_slice(new_digest.as_bytes());
+        fs::write(&path, &raw).expect("write modified sidecar");
+
+        let reader = VecSidecarReader::open(&path).expect("open sidecar");
+        assert_eq!(reader.qvecs_flat.len(), 2 * 2);
+
+        // Doc 2 must still outrank doc 1 because norm was recomputed from qvec.
+        let hits = reader.search(&[1.0, 0.0], 2);
+        assert_eq!(hits[0].doc_id, 2);
+        assert!(hits[0].score > 0.99);
+        assert_eq!(hits[1].doc_id, 1);
+        assert!(
+            hits[1].score < 0.2,
+            "recomputed norm should prevent clamping: {}",
+            hits[1].score
+        );
+
+        // Normalized model matching (including filesystem paths and namespace prefixes).
+        assert!(reader.matches_model("bge-small-en-v1.5"));
+        assert!(reader.matches_model("bge-small-en-v1.5:latest"));
+        assert!(reader.matches_model("  BGE-Small-En-v1.5.gguf  "));
+        assert!(reader.matches_model("/mnt/pergamon/models/bge-small-en-v1.5.gguf"));
+        assert!(reader.matches_model("BAAI/bge-small-en-v1.5"));
+        assert!(reader.matches_model("C:\\models\\bge-small-en-v1.5.gguf:latest"));
+        assert!(!reader.matches_model("nomic-embed-text"));
+        assert!(!reader.matches_model(""));
+        assert!(!reader.matches_model("///"));
+
+        let _ = fs::remove_file(&path);
     }
 }

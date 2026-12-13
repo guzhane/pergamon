@@ -10,6 +10,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{PergamonError, Result};
 
+/// Maximum uncompressed payload size permitted for a single `solid_blocks` row (16 MiB).
+pub const MAX_SOLID_BLOCK_RAW_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum uncompressed payload size permitted for a single `blobs` row (32 MiB).
+pub const MAX_BLOB_RAW_BYTES: usize = 32 * 1024 * 1024;
+
 /// Media fidelity tier bundled inside a `.perg` pack.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

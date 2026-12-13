@@ -197,7 +197,7 @@ pub fn scan_models_dir(models_dir: &Path) -> Result<Vec<DetectedModel>> {
         let recommended_flags = manifest
             .recommended_flags
             .filter(|flags| is_safe_recommended_flags(flags))
-            .unwrap_or_else(|| default_recommended_flags(&filename, tier));
+            .unwrap_or_else(|| default_recommended_flags(&filename, tier, role));
 
         detected.push(DetectedModel {
             filename,
@@ -250,10 +250,28 @@ fn load_sidecar_manifest(gguf_path: &Path) -> ModelManifest {
     if !sidecar_path.is_file() {
         return ModelManifest::default();
     }
-    std::fs::read_to_string(&sidecar_path)
-        .ok()
-        .and_then(|raw| toml::from_str::<ModelManifest>(&raw).ok())
-        .unwrap_or_default()
+    let raw = match std::fs::read_to_string(&sidecar_path) {
+        Ok(raw) => raw,
+        Err(err) => {
+            tracing::warn!(
+                path = %sidecar_path.display(),
+                error = %err,
+                "failed to read model sidecar manifest; falling back to inferred metadata"
+            );
+            return ModelManifest::default();
+        }
+    };
+    match toml::from_str::<ModelManifest>(&raw) {
+        Ok(manifest) => manifest,
+        Err(err) => {
+            tracing::warn!(
+                path = %sidecar_path.display(),
+                error = %err,
+                "ignoring malformed model sidecar manifest; falling back to inferred metadata"
+            );
+            ModelManifest::default()
+        }
+    }
 }
 
 fn infer_role(filename: &str) -> ModelRole {
@@ -390,14 +408,23 @@ fn shell_quote_filename(filename: &str) -> String {
     format!("'{escaped}'")
 }
 
-fn default_recommended_flags(filename: &str, tier: KeeperTier) -> String {
+fn default_recommended_flags(filename: &str, tier: KeeperTier, role: ModelRole) -> String {
     let ctx = match tier {
         KeeperTier::Tier0 | KeeperTier::Tier1 => 1024,
         KeeperTier::Tier2 => 4096,
         KeeperTier::Tier3 | KeeperTier::Tier4 => 8192,
     };
+    let threads = match tier {
+        KeeperTier::Tier0 | KeeperTier::Tier1 => 2,
+        KeeperTier::Tier2 | KeeperTier::Tier3 | KeeperTier::Tier4 => 4,
+    };
+    let embed_flag = if role == ModelRole::Embed {
+        " --embeddings"
+    } else {
+        ""
+    };
     let quoted = shell_quote_filename(filename);
-    format!("llama-server -m {quoted} -c {ctx} -t 4")
+    format!("llama-server -m {quoted} -c {ctx} -t {threads}{embed_flag}")
 }
 
 /// Kind of optional Tier 4 offline specialist service.
@@ -622,7 +649,7 @@ expected_blake3 = "{model_a_hash}"
         assert_eq!(beta.estimated_ram_mb, 1);
         assert_eq!(
             beta.recommended_flags,
-            "llama-server -m beta-qwen-0.5b-q4.gguf -c 1024 -t 4"
+            "llama-server -m beta-qwen-0.5b-q4.gguf -c 1024 -t 2"
         );
         assert_eq!(beta.expected_blake3, None);
         assert_eq!(beta.verified, None);
@@ -742,33 +769,38 @@ expected_blake3 = "{model_a_hash}"
     fn recommended_flags_shell_quoting_and_manifest_validation() {
         // Clean filenames stay unquoted
         assert_eq!(
-            default_recommended_flags("qwen2.5-1.5b_q4+k.gguf", KeeperTier::Tier2),
+            default_recommended_flags("qwen2.5-1.5b_q4+k.gguf", KeeperTier::Tier2, ModelRole::Chat),
             "llama-server -m qwen2.5-1.5b_q4+k.gguf -c 4096 -t 4"
+        );
+        // Embedding role appends --embeddings and Tier1 uses -t 2
+        assert_eq!(
+            default_recommended_flags("bge-small-en.gguf", KeeperTier::Tier1, ModelRole::Embed),
+            "llama-server -m bge-small-en.gguf -c 1024 -t 2 --embeddings"
         );
         // Spaces
         assert_eq!(
-            default_recommended_flags("my local model.gguf", KeeperTier::Tier1),
-            "llama-server -m 'my local model.gguf' -c 1024 -t 4"
+            default_recommended_flags("my local model.gguf", KeeperTier::Tier1, ModelRole::Chat),
+            "llama-server -m 'my local model.gguf' -c 1024 -t 2"
         );
         // Single quotes
         assert_eq!(
-            default_recommended_flags("bob's model.gguf", KeeperTier::Tier1),
-            "llama-server -m 'bob'\\''s model.gguf' -c 1024 -t 4"
+            default_recommended_flags("bob's model.gguf", KeeperTier::Tier1, ModelRole::Chat),
+            "llama-server -m 'bob'\\''s model.gguf' -c 1024 -t 2"
         );
         // Shell metacharacters: $() and semicolons
         assert_eq!(
-            default_recommended_flags("$(whoami);evil.gguf", KeeperTier::Tier3),
+            default_recommended_flags("$(whoami);evil.gguf", KeeperTier::Tier3, ModelRole::Chat),
             "llama-server -m '$(whoami);evil.gguf' -c 8192 -t 4"
         );
         // Leading dash gets ./ prefix and single-quoting
         assert_eq!(
-            default_recommended_flags("-dash-model.gguf", KeeperTier::Tier1),
-            "llama-server -m './-dash-model.gguf' -c 1024 -t 4"
+            default_recommended_flags("-dash-model.gguf", KeeperTier::Tier1, ModelRole::Chat),
+            "llama-server -m './-dash-model.gguf' -c 1024 -t 2"
         );
         // Control characters are stripped
         assert_eq!(
-            default_recommended_flags("bad\n\rname.gguf", KeeperTier::Tier1),
-            "llama-server -m 'badname.gguf' -c 1024 -t 4"
+            default_recommended_flags("bad\n\rname.gguf", KeeperTier::Tier1, ModelRole::Chat),
+            "llama-server -m 'badname.gguf' -c 1024 -t 2"
         );
 
         // Manifest recommended_flags validation rejects unsafe flags and falls back
@@ -797,7 +829,7 @@ expected_blake3 = "{model_a_hash}"
         for model in &models {
             assert_eq!(
                 model.recommended_flags,
-                default_recommended_flags(&model.filename, model.tier)
+                default_recommended_flags(&model.filename, model.tier, model.role)
             );
         }
     }

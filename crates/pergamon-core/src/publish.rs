@@ -13,8 +13,20 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{PergamonError, Result};
-use crate::models::ModelManifest;
+use crate::models::{GGUF_HEADER_LEN, ModelManifest, parse_gguf_header};
 use crate::pack::reader::PackReader;
+
+/// Fixed byte length of a PMTiles v3 archive header.
+const PMTILES_V3_HEADER_LEN: usize = 127;
+
+/// 8-byte magic prefix identifying a PMTiles v3 archive (`"PMTiles\x03"`).
+const PMTILES_V3_MAGIC: &[u8; 8] = b"PMTiles\x03";
+
+/// Maximum piece count targeted when auto-scaling BitTorrent piece lengths.
+const MAX_AUTO_TORRENT_PIECES: u64 = 32_768;
+
+/// File size threshold (8 GiB) above which BitTorrent piece lengths auto-scale.
+const AUTO_SCALE_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 /// Current signed catalog schema version.
 pub const CATALOG_VERSION: u32 = 1;
@@ -140,33 +152,118 @@ impl SignedCatalog {
     }
 }
 
-#[derive(Serialize)]
-struct CanonicalCatalogPayload<'a> {
-    catalog_version: u32,
-    published_at: &'a str,
-    public_key: &'a str,
-    entries: &'a [CatalogEntry],
-}
-
 fn canonical_catalog_payload(
     catalog_version: u32,
     published_at: &str,
     public_key: &str,
     entries: &[CatalogEntry],
 ) -> Result<Vec<u8>> {
-    let body = toml::to_string(&CanonicalCatalogPayload {
-        catalog_version,
-        published_at,
-        public_key,
-        entries,
-    })
-    .map_err(|err| {
-        PergamonError::InvalidPack(format!("failed to serialize canonical catalog: {err}"))
-    })?;
+    let mut bencode_entries = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let doc_count = i64::try_from(entry.document_count).map_err(|_| {
+            PergamonError::InvalidPack(format!(
+                "document_count overflow for catalog entry '{}'",
+                entry.id
+            ))
+        })?;
+        let size_bytes = i64::try_from(entry.size_bytes).map_err(|_| {
+            PergamonError::InvalidPack(format!(
+                "size_bytes overflow for catalog entry '{}'",
+                entry.id
+            ))
+        })?;
 
+        let mut map = BTreeMap::new();
+        map.insert(
+            b"id".to_vec(),
+            BencodeValue::Bytes(entry.id.as_bytes().to_vec()),
+        );
+        map.insert(
+            b"kind".to_vec(),
+            BencodeValue::Bytes(entry.kind.as_bytes().to_vec()),
+        );
+        map.insert(
+            b"filename".to_vec(),
+            BencodeValue::Bytes(entry.filename.as_bytes().to_vec()),
+        );
+        map.insert(
+            b"title".to_vec(),
+            BencodeValue::Bytes(entry.title.as_bytes().to_vec()),
+        );
+        map.insert(
+            b"description".to_vec(),
+            BencodeValue::Bytes(entry.description.as_bytes().to_vec()),
+        );
+        map.insert(
+            b"license".to_vec(),
+            BencodeValue::Bytes(entry.license.as_bytes().to_vec()),
+        );
+        map.insert(
+            b"language".to_vec(),
+            BencodeValue::Bytes(entry.language.as_bytes().to_vec()),
+        );
+        map.insert(
+            b"media_tier".to_vec(),
+            BencodeValue::Bytes(entry.media_tier.as_bytes().to_vec()),
+        );
+        map.insert(
+            b"source_url".to_vec(),
+            BencodeValue::Bytes(entry.source_url.as_bytes().to_vec()),
+        );
+        map.insert(b"document_count".to_vec(), BencodeValue::Int(doc_count));
+        map.insert(b"size_bytes".to_vec(), BencodeValue::Int(size_bytes));
+        map.insert(
+            b"blake3".to_vec(),
+            BencodeValue::Bytes(entry.blake3.as_bytes().to_vec()),
+        );
+        map.insert(
+            b"root_hash".to_vec(),
+            BencodeValue::Bytes(entry.root_hash.as_bytes().to_vec()),
+        );
+        map.insert(
+            b"urls".to_vec(),
+            BencodeValue::List(
+                entry
+                    .urls
+                    .iter()
+                    .map(|u| BencodeValue::Bytes(u.as_bytes().to_vec()))
+                    .collect(),
+            ),
+        );
+        if let Some(ref torrent) = entry.torrent {
+            map.insert(
+                b"torrent".to_vec(),
+                BencodeValue::Bytes(torrent.as_bytes().to_vec()),
+            );
+        }
+        if let Some(ref magnet) = entry.magnet {
+            map.insert(
+                b"magnet".to_vec(),
+                BencodeValue::Bytes(magnet.as_bytes().to_vec()),
+            );
+        }
+        bencode_entries.push(BencodeValue::Dict(map));
+    }
+
+    let mut root = BTreeMap::new();
+    root.insert(
+        b"catalog_version".to_vec(),
+        BencodeValue::Int(i64::from(catalog_version)),
+    );
+    root.insert(
+        b"published_at".to_vec(),
+        BencodeValue::Bytes(published_at.as_bytes().to_vec()),
+    );
+    root.insert(
+        b"public_key".to_vec(),
+        BencodeValue::Bytes(public_key.as_bytes().to_vec()),
+    );
+    root.insert(b"entries".to_vec(), BencodeValue::List(bencode_entries));
+
+    let body = bencode_encode(&BencodeValue::Dict(root));
     let mut payload = Vec::with_capacity(CATALOG_SIGNING_DOMAIN.len() + body.len());
     payload.extend_from_slice(CATALOG_SIGNING_DOMAIN);
-    payload.extend_from_slice(body.as_bytes());
+    payload.extend_from_slice(&body);
     Ok(payload)
 }
 
@@ -437,6 +534,22 @@ fn normalize_piece_length(requested: u32) -> u32 {
     clamped.next_power_of_two().min(MAX_PIECE_LENGTH)
 }
 
+/// Chooses an effective BitTorrent piece length for `file_size`, auto-scaling when
+/// `requested == 0` or `file_size > 8 GiB` so piece count stays `<= 32_768`.
+#[must_use]
+fn choose_piece_length(requested: u32, file_size: u64) -> u32 {
+    let mut piece_len = normalize_piece_length(requested);
+    if requested == 0 || file_size > AUTO_SCALE_THRESHOLD_BYTES {
+        piece_len = piece_len.max(DEFAULT_PIECE_LENGTH);
+        while piece_len < MAX_PIECE_LENGTH
+            && file_size.div_ceil(u64::from(piece_len)) > MAX_AUTO_TORRENT_PIECES
+        {
+            piece_len = piece_len.saturating_mul(2).min(MAX_PIECE_LENGTH);
+        }
+    }
+    piece_len
+}
+
 struct BuiltTorrent {
     meta: TorrentMetadata,
     size_bytes: u64,
@@ -461,10 +574,17 @@ fn build_torrent_internal(
             ))
         })?;
 
-    let piece_len = normalize_piece_length(piece_length);
-    let piece_len_usize = piece_len as usize;
-
     let mut file = File::open(file_path)?;
+    let declared_file_size = file.metadata()?.len();
+    if declared_file_size == 0 {
+        return Err(PergamonError::InvalidPack(format!(
+            "cannot build torrent for empty 0-byte file {}",
+            file_path.display()
+        )));
+    }
+
+    let piece_len = choose_piece_length(piece_length, declared_file_size);
+    let piece_len_usize = piece_len as usize;
     let mut read_buf = [0u8; STREAM_CHUNK_BYTES];
     let mut pieces = Vec::new();
     let mut piece_count = 0usize;
@@ -648,14 +768,17 @@ pub struct PublishReport {
     pub public_key_hex: String,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum ArtifactKind {
+/// Kind of published artifact recorded in `catalog.toml`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CatalogArtifactKind {
     Pack,
     Map,
+    Media,
     Model,
 }
 
-impl ArtifactKind {
+impl CatalogArtifactKind {
     fn from_path(path: &Path) -> Option<Self> {
         let ext = path.extension()?.to_str()?;
         if ext.eq_ignore_ascii_case("perg") {
@@ -669,41 +792,90 @@ impl ArtifactKind {
         }
     }
 
-    const fn as_str(self) -> &'static str {
+    /// Returns the canonical lowercase string recorded in `CatalogEntry::kind`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Pack => "pack",
             Self::Map => "map",
+            Self::Media => "media",
             Self::Model => "model",
         }
     }
 }
 
-/// Scans `packs_dir` for `*.perg`, `*.perg-map`, and `*.gguf` artifacts, validates all
-/// metadata/sidecars and unique IDs, computes single-pass streaming BLAKE3 and SHA-1 piece
-/// hashes, and then atomically commits `<filename>.torrent` files, `LICENSE-ATTRIBUTION.txt`,
-/// and signed `catalog.toml` (last) into `output_dir`.
+/// Scans `packs_dir` for `*.perg`, `*.perg-map`, `*.gguf`, and `<pack_stem>.media/*`
+/// artifacts, validates headers/metadata/sidecars and unique IDs, computes single-pass
+/// streaming BLAKE3 and SHA-1 piece hashes, and then atomically commits `<filename>.torrent`
+/// files, `LICENSE-ATTRIBUTION.txt`, and signed `catalog.toml` (last) into `output_dir`.
 pub fn publish_directory(
     packs_dir: &Path,
     output_dir: &Path,
     signing_key: &SigningKey,
     opts: &PublishOptions,
 ) -> Result<PublishReport> {
-    let mut candidates: Vec<(String, PathBuf, ArtifactKind)> = Vec::new();
+    let mut candidates: Vec<(String, PathBuf, CatalogArtifactKind)> = Vec::new();
+    let mut media_dirs: Vec<(String, PathBuf)> = Vec::new();
+
     for entry in fs::read_dir(packs_dir)? {
         let entry = entry?;
+        let file_type = entry.file_type()?;
         let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+
+        if !file_type.is_symlink()
+            && file_type.is_dir()
+            && name.ends_with(".media")
+            && name.len() > ".media".len()
+        {
+            media_dirs.push((name.to_owned(), path));
+            continue;
+        }
         if !path.is_file() {
             continue;
         }
-        let Some(kind) = ArtifactKind::from_path(&path) else {
+        let Some(kind) = CatalogArtifactKind::from_path(&path) else {
             continue;
         };
-        let Some(filename) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        candidates.push((filename.to_owned(), path, kind));
+        candidates.push((name.to_owned(), path, kind));
     }
+
+    media_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (dir_name, dir_path) in media_dirs {
+        let mut media_files: Vec<(String, PathBuf)> = Vec::new();
+        for entry in fs::read_dir(&dir_path)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() || !file_type.is_file() {
+                continue;
+            }
+            let file_path = entry.path();
+            let Some(file_name) = file_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if file_name.starts_with('.') {
+                continue;
+            }
+            media_files.push((file_name.to_owned(), file_path));
+        }
+        media_files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (file_name, file_path) in media_files {
+            let rel = format!("{dir_name}/{file_name}");
+            candidates.push((rel, file_path, CatalogArtifactKind::Media));
+        }
+    }
+
     candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let clean_webseed_bases: Vec<&str> = opts
+        .webseed_bases
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|base| !base.is_empty())
+        .collect();
 
     let mut entries = Vec::with_capacity(candidates.len());
     let mut staged_torrents: Vec<(String, Vec<u8>)> = Vec::with_capacity(candidates.len());
@@ -716,20 +888,20 @@ pub fn publish_directory(
             .unwrap_or(&filename)
             .to_owned();
 
-        let urls: Vec<String> = opts
-            .webseed_bases
+        let urls: Vec<String> = clean_webseed_bases
             .iter()
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|base| !base.is_empty())
             .map(|base| join_url_base(base, &filename))
             .collect();
 
         let torrent_filename = format!("{filename}.torrent");
+        let torrent_ref = clean_webseed_bases
+            .first()
+            .map(|base| join_url_base(base, &torrent_filename))
+            .unwrap_or_else(|| torrent_filename.clone());
 
-        // Validate pack metadata / model sidecar before hashing and before creating output_dir.
+        // Validate artifact headers / pack metadata / model sidecar before hashing and before creating output_dir.
         let (entry_id, mut entry_template) = match kind {
-            ArtifactKind::Pack => {
+            CatalogArtifactKind::Pack => {
                 let reader = PackReader::open(&path, PUBLISH_SQLITE_CACHE_KB, 0)?;
                 let meta = reader.meta();
                 (
@@ -749,33 +921,61 @@ pub fn publish_directory(
                         blake3: String::new(),
                         root_hash: meta.root_hash.clone(),
                         urls: urls.clone(),
-                        torrent: Some(torrent_filename.clone()),
+                        torrent: Some(torrent_ref),
                         magnet: None,
                     },
                 )
             }
-            ArtifactKind::Map => (
-                stem.clone(),
-                CatalogEntry {
-                    id: stem.clone(),
-                    kind: kind.as_str().to_owned(),
-                    filename,
-                    title: stem,
-                    description: "Offline PMTiles map archive".to_owned(),
-                    license: "ODbL-1.0".to_owned(),
-                    language: "mul".to_owned(),
-                    media_tier: "map".to_owned(),
-                    source_url: String::new(),
-                    document_count: 0,
-                    size_bytes: 0,
-                    blake3: String::new(),
-                    root_hash: String::new(),
-                    urls: urls.clone(),
-                    torrent: Some(torrent_filename.clone()),
-                    magnet: None,
-                },
-            ),
-            ArtifactKind::Model => {
+            CatalogArtifactKind::Map => {
+                validate_pmtiles_v3_header(&path)?;
+                (
+                    stem.clone(),
+                    CatalogEntry {
+                        id: stem.clone(),
+                        kind: kind.as_str().to_owned(),
+                        filename,
+                        title: stem,
+                        description: "Offline PMTiles map archive".to_owned(),
+                        license: "ODbL-1.0".to_owned(),
+                        language: "mul".to_owned(),
+                        media_tier: "map".to_owned(),
+                        source_url: String::new(),
+                        document_count: 0,
+                        size_bytes: 0,
+                        blake3: String::new(),
+                        root_hash: String::new(),
+                        urls: urls.clone(),
+                        torrent: Some(torrent_ref),
+                        magnet: None,
+                    },
+                )
+            }
+            CatalogArtifactKind::Media => {
+                let media_id = filename.replace('/', ":");
+                (
+                    media_id.clone(),
+                    CatalogEntry {
+                        id: media_id,
+                        kind: kind.as_str().to_owned(),
+                        filename: filename.clone(),
+                        title: filename,
+                        description: "Companion pack media asset".to_owned(),
+                        license: "see-pack-license".to_owned(),
+                        language: "mul".to_owned(),
+                        media_tier: "media".to_owned(),
+                        source_url: String::new(),
+                        document_count: 0,
+                        size_bytes: 0,
+                        blake3: String::new(),
+                        root_hash: String::new(),
+                        urls: urls.clone(),
+                        torrent: Some(torrent_ref),
+                        magnet: None,
+                    },
+                )
+            }
+            CatalogArtifactKind::Model => {
+                validate_gguf_file_header(&path)?;
                 let title = load_model_sidecar_name(&path)?.unwrap_or_else(|| stem.clone());
                 (
                     stem.clone(),
@@ -794,7 +994,7 @@ pub fn publish_directory(
                         blake3: String::new(),
                         root_hash: String::new(),
                         urls: urls.clone(),
-                        torrent: Some(torrent_filename.clone()),
+                        torrent: Some(torrent_ref),
                         magnet: None,
                     },
                 )
@@ -816,7 +1016,7 @@ pub fn publish_directory(
 
         entry_template.size_bytes = built.size_bytes;
         entry_template.blake3 = blake3.clone();
-        if !matches!(kind, ArtifactKind::Pack) {
+        if !matches!(kind, CatalogArtifactKind::Pack) {
             entry_template.root_hash = blake3;
         }
         entry_template.magnet = Some(built.meta.magnet_uri);
@@ -840,6 +1040,9 @@ pub fn publish_directory(
     let mut torrents_written = 0usize;
     for (torrent_filename, torrent_bytes) in staged_torrents {
         let torrent_path = output_dir.join(torrent_filename);
+        if let Some(parent) = torrent_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         write_file_atomic(&torrent_path, &torrent_bytes)?;
         torrents_written += 1;
     }
@@ -952,9 +1155,45 @@ fn render_license_attribution(catalog: &SignedCatalog) -> String {
     out
 }
 
-fn join_url_base(base: &str, filename: &str) -> String {
+fn validate_pmtiles_v3_header(path: &Path) -> Result<()> {
+    let mut file = File::open(path)?;
+    let mut header = [0u8; PMTILES_V3_HEADER_LEN];
+    file.read_exact(&mut header).map_err(|_| {
+        PergamonError::InvalidPack(format!(
+            "invalid .perg-map archive {}: truncated header (expected at least {PMTILES_V3_HEADER_LEN} bytes)",
+            path.display()
+        ))
+    })?;
+    if &header[..PMTILES_V3_MAGIC.len()] != PMTILES_V3_MAGIC {
+        return Err(PergamonError::InvalidPack(format!(
+            "invalid .perg-map archive {}: expected PMTiles v3 magic header",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_gguf_file_header(path: &Path) -> Result<()> {
+    let mut file = File::open(path)?;
+    let mut header = [0u8; GGUF_HEADER_LEN];
+    file.read_exact(&mut header).map_err(|_| {
+        PergamonError::InvalidPack(format!(
+            "invalid .gguf model {}: truncated header (expected at least {GGUF_HEADER_LEN} bytes)",
+            path.display()
+        ))
+    })?;
+    parse_gguf_header(&header)?;
+    Ok(())
+}
+
+fn join_url_base(base: &str, rel_path: &str) -> String {
     let trimmed = base.trim_end_matches('/');
-    format!("{trimmed}/{}", percent_encode(filename))
+    let encoded = rel_path
+        .split('/')
+        .map(percent_encode)
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("{trimmed}/{encoded}")
 }
 
 fn percent_encode(input: &str) -> String {
@@ -1400,9 +1639,22 @@ extra_field = 123
         let pack_path = packs_dir.join("water-sanitation.perg");
         build_synthetic_pack(&pack_path);
 
-        // Add companion map and model artifacts to verify multi-kind publishing.
+        // Add companion map (valid 127-byte PMTiles v3 header), model, and .media/ asset.
         let map_path = packs_dir.join("alps-topo.perg-map");
-        fs::write(&map_path, b"PMTiles\x03synthetic-map-bytes").expect("write map");
+        let mut map_bytes = vec![0u8; PMTILES_V3_HEADER_LEN];
+        map_bytes[..PMTILES_V3_MAGIC.len()].copy_from_slice(PMTILES_V3_MAGIC);
+        map_bytes.extend_from_slice(b"synthetic-map-bytes");
+        fs::write(&map_path, &map_bytes).expect("write map");
+
+        let media_dir = packs_dir.join("water-sanitation.media");
+        fs::create_dir_all(&media_dir).expect("create media dir");
+        fs::write(media_dir.join("clip.mp4"), b"\x00\x00\x00\x18ftypisomclip").expect("write mp4");
+        // Hidden dotfiles inside .media/ must be skipped cleanly.
+        fs::write(media_dir.join(".DS_Store"), b"macos-junk").expect("write hidden dotfile");
+        fs::write(media_dir.join(".upload.part"), b"partial").expect("write hidden partial");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(media_dir.join("clip.mp4"), media_dir.join("link.mp4"))
+            .expect("create symlink in .media");
 
         let model_path = packs_dir.join("tiny-keeper.gguf");
         let mut gguf_bytes = build_minimal_gguf_header(3, 16, 4).to_vec();
@@ -1430,8 +1682,8 @@ extra_field = 123
 
         let report = publish_directory(&packs_dir, &out_dir, &signing_key, &opts)
             .expect("publish_directory");
-        assert_eq!(report.entries_published, 3);
-        assert_eq!(report.torrents_written, 3);
+        assert_eq!(report.entries_published, 4);
+        assert_eq!(report.torrents_written, 4);
         assert_eq!(report.public_key_hex, kp.verifying_key_hex);
         assert!(report.catalog_path.is_file());
         assert!(report.attribution_path.is_file());
@@ -1449,7 +1701,7 @@ extra_field = 123
         let raw_catalog = fs::read_to_string(&report.catalog_path).expect("read catalog.toml");
         let catalog = SignedCatalog::from_toml_str(&raw_catalog).expect("parse catalog.toml");
         assert_eq!(catalog.catalog_version, CATALOG_VERSION);
-        assert_eq!(catalog.entries.len(), 3);
+        assert_eq!(catalog.entries.len(), 4);
 
         // Valid signature passes verification against publisher public key.
         verify_catalog(&catalog, &kp.verifying_key_hex).expect("verify valid catalog");
@@ -1488,7 +1740,29 @@ extra_field = 123
         );
         assert_eq!(
             pack_entry.torrent.as_deref(),
-            Some("water-sanitation.perg.torrent")
+            Some("https://archive.org/download/pergamon-v1/water-sanitation.perg.torrent")
+        );
+
+        let media_entry = catalog
+            .entries
+            .iter()
+            .find(|e| e.kind == "media")
+            .expect("media entry present");
+        assert_eq!(media_entry.filename, "water-sanitation.media/clip.mp4");
+        assert_eq!(
+            media_entry.urls[0],
+            "https://archive.org/download/pergamon-v1/water-sanitation.media/clip.mp4"
+        );
+        assert_eq!(
+            media_entry.torrent.as_deref(),
+            Some(
+                "https://archive.org/download/pergamon-v1/water-sanitation.media/clip.mp4.torrent"
+            )
+        );
+        assert!(
+            out_dir
+                .join("water-sanitation.media/clip.mp4.torrent")
+                .is_file()
         );
         assert!(
             pack_entry
@@ -1547,5 +1821,43 @@ extra_field = 123
 
     fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
         haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn publish_rejects_invalid_pmtiles_and_gguf_and_scales_large_piece_lengths() {
+        let kp = generate_signing_keypair();
+        let signing_key = signing_key_from_hex(&kp.signing_key_hex).expect("signing key");
+        let opts = PublishOptions::default();
+
+        // Invalid/truncated PMTiles header rejected before output_dir is created.
+        {
+            let dir = TempTestDir::new("bad-pmtiles");
+            let packs_dir = dir.path().join("packs");
+            let out_dir = dir.path().join("out");
+            fs::create_dir_all(&packs_dir).unwrap();
+            fs::write(packs_dir.join("bad.perg-map"), b"PMTiles\x03too-short").unwrap();
+            assert!(publish_directory(&packs_dir, &out_dir, &signing_key, &opts).is_err());
+            assert!(!out_dir.exists());
+        }
+
+        // Invalid GGUF magic rejected before output_dir is created.
+        {
+            let dir = TempTestDir::new("bad-gguf");
+            let packs_dir = dir.path().join("packs");
+            let out_dir = dir.path().join("out");
+            fs::create_dir_all(&packs_dir).unwrap();
+            fs::write(packs_dir.join("bad.gguf"), b"NOT_GGUF_HEADER_PADDING_12345").unwrap();
+            assert!(publish_directory(&packs_dir, &out_dir, &signing_key, &opts).is_err());
+            assert!(!out_dir.exists());
+        }
+
+        // Piece length auto-scaling for >8 GiB archives keeps piece count <= 32_768.
+        let size_20gib = 20u64 * 1024 * 1024 * 1024;
+        let auto_pl = choose_piece_length(0, size_20gib);
+        assert_eq!(auto_pl, 1024 * 1024);
+        assert!(size_20gib.div_ceil(u64::from(auto_pl)) <= MAX_AUTO_TORRENT_PIECES);
+
+        let forced_scale = choose_piece_length(DEFAULT_PIECE_LENGTH, size_20gib);
+        assert_eq!(forced_scale, 1024 * 1024);
     }
 }

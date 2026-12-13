@@ -171,6 +171,28 @@ pub const CIVILIZATION_PILLARS: &[Pillar] = &[
                     "salve",
                 ],
             },
+            Subtopic {
+                slug: "medicine/dentistry",
+                title: "Dentistry & Oral Care",
+                keywords: &[
+                    "dentistry",
+                    "dental",
+                    "dentist",
+                    "tooth",
+                    "teeth",
+                    "toothache",
+                    "molar",
+                    "abscess",
+                    "extraction",
+                    "filling",
+                    "cavity",
+                    "cavities",
+                    "gum",
+                    "gums",
+                    "periodontal",
+                    "oral",
+                ],
+            },
         ],
     },
     Pillar {
@@ -432,6 +454,7 @@ pub const CIVILIZATION_PILLARS: &[Pillar] = &[
                     "generator",
                     "dynamo",
                     "microhydro",
+                    "micro-hydro",
                     "watt",
                     "kilowatt",
                 ],
@@ -809,6 +832,7 @@ pub const CIVILIZATION_PILLARS: &[Pillar] = &[
                     "gpu",
                     "risc",
                     "riscv",
+                    "risc-v",
                     "arm",
                     "microcontroller",
                     "fpga",
@@ -1171,18 +1195,42 @@ pub fn classify_taxonomy(title: &str, hints: &[&str], plain_text: &str) -> Vec<S
 
 fn count_words(text: &str) -> HashMap<String, u32> {
     let mut counts = HashMap::new();
+    let mut parts: Vec<String> = Vec::new();
     let mut current = String::new();
+
+    let flush_compound = |parts: &mut Vec<String>, counts: &mut HashMap<String, u32>| {
+        if parts.len() >= 2 {
+            let hyphenated = parts.join("-");
+            let concatenated = parts.concat();
+            *counts.entry(hyphenated).or_insert(0) += 1;
+            *counts.entry(concatenated).or_insert(0) += 1;
+        }
+        for part in parts.drain(..) {
+            *counts.entry(part).or_insert(0) += 1;
+        }
+    };
+
     for ch in text.chars() {
         if ch.is_alphanumeric() {
             for lc in ch.to_lowercase() {
                 current.push(lc);
             }
-        } else if !current.is_empty() {
-            *counts.entry(std::mem::take(&mut current)).or_insert(0) += 1;
+        } else if ch == '-' && !current.is_empty() {
+            parts.push(std::mem::take(&mut current));
+        } else {
+            if !current.is_empty() {
+                parts.push(std::mem::take(&mut current));
+            }
+            if !parts.is_empty() {
+                flush_compound(&mut parts, &mut counts);
+            }
         }
     }
     if !current.is_empty() {
-        *counts.entry(current).or_insert(0) += 1;
+        parts.push(current);
+    }
+    if !parts.is_empty() {
+        flush_compound(&mut parts, &mut counts);
     }
     counts
 }
@@ -1289,5 +1337,36 @@ mod tests {
         assert_eq!(a, b);
         let subtopic_count = a.iter().filter(|s| s.contains('/')).count();
         assert!(subtopic_count <= 3);
+    }
+
+    #[test]
+    fn classify_preserves_hyphenated_tokens_and_dentistry_terms() {
+        let hydro = classify_taxonomy(
+            "Micro-Hydro Penstock Guide",
+            &[],
+            "Build a micro-hydro intake.",
+        );
+        assert!(
+            hydro.contains(&"energy/solar-wind".to_string()),
+            "{hydro:?}"
+        );
+
+        let riscv = classify_taxonomy("RISC-V Bootloader Reference", &[], "Compact risc-v core.");
+        assert!(
+            riscv.contains(&"computing/hardware".to_string()),
+            "{riscv:?}"
+        );
+
+        let dental = classify_taxonomy(
+            "Where There Is No Dentist",
+            &["dentistry"],
+            "Treating a toothache, dental abscess, cavity filling, and molar extraction.",
+        );
+        assert!(
+            dental.contains(&"medicine/dentistry".to_string()),
+            "{dental:?}"
+        );
+        assert!(dental.contains(&"medicine".to_string()), "{dental:?}");
+        assert!(is_valid_taxon("medicine/dentistry"));
     }
 }

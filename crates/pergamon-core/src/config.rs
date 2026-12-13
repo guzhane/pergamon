@@ -133,6 +133,23 @@ impl fmt::Display for KeeperTier {
     }
 }
 
+impl FromStr for KeeperTier {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "tier0" => Ok(Self::Tier0),
+            "tier1" => Ok(Self::Tier1),
+            "tier2" => Ok(Self::Tier2),
+            "tier3" => Ok(Self::Tier3),
+            "tier4" => Ok(Self::Tier4),
+            _ => Err(ConfigError::Validation(format!(
+                "unknown keeper tier '{s}' (expected tier0, tier1, tier2, tier3, or tier4)"
+            ))),
+        }
+    }
+}
+
 /// Errors produced while loading, parsing, or validating Pergamon configuration.
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -187,12 +204,28 @@ impl Default for Config {
 }
 
 /// HTTP server bind and concurrency settings.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
     pub bind: String,
     pub port: u16,
     pub worker_threads: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_token: Option<String>,
+}
+
+impl fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("bind", &self.bind)
+            .field("port", &self.port)
+            .field("worker_threads", &self.worker_threads)
+            .field(
+                "admin_token",
+                &self.admin_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 impl Default for ServerConfig {
@@ -201,6 +234,7 @@ impl Default for ServerConfig {
             bind: "0.0.0.0".to_owned(),
             port: 8080,
             worker_threads: None,
+            admin_token: None,
         }
     }
 }
@@ -246,6 +280,10 @@ pub struct KeeperConfig {
     pub tier: Option<KeeperTier>,
     pub endpoint: Option<String>,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_model: Option<String>,
     pub timeout_secs: u64,
 }
 
@@ -256,6 +294,8 @@ impl Default for KeeperConfig {
             tier: None,
             endpoint: None,
             model: None,
+            embedding_endpoint: None,
+            embedding_model: None,
             timeout_secs: 60,
         }
     }
@@ -353,6 +393,14 @@ impl Config {
                         reason: err.to_string(),
                     })?;
         }
+        if let Some(val) = get("PERGAMON_ADMIN_TOKEN") {
+            let trimmed = val.trim();
+            self.server.admin_token = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            };
+        }
         if let Some(val) = get("PERGAMON_PACKS_DIR") {
             self.storage.packs_dir = PathBuf::from(val);
         }
@@ -365,11 +413,27 @@ impl Config {
         if let Some(val) = get("PERGAMON_KEEPER_ENABLED") {
             self.keeper.enabled = parse_env_bool("PERGAMON_KEEPER_ENABLED", &val)?;
         }
+        if let Some(val) = get("PERGAMON_KEEPER_TIER") {
+            self.keeper.tier =
+                Some(
+                    KeeperTier::from_str(&val).map_err(|err| ConfigError::InvalidEnvVar {
+                        name: "PERGAMON_KEEPER_TIER",
+                        value: val,
+                        reason: err.to_string(),
+                    })?,
+                );
+        }
         if let Some(val) = get("PERGAMON_KEEPER_ENDPOINT") {
             self.keeper.endpoint = Some(val);
         }
         if let Some(val) = get("PERGAMON_KEEPER_MODEL") {
             self.keeper.model = Some(val);
+        }
+        if let Some(val) = get("PERGAMON_KEEPER_EMBEDDING_ENDPOINT") {
+            self.keeper.embedding_endpoint = Some(val);
+        }
+        if let Some(val) = get("PERGAMON_KEEPER_EMBEDDING_MODEL") {
+            self.keeper.embedding_model = Some(val);
         }
 
         Ok(())
@@ -412,11 +476,22 @@ impl Config {
     }
 
     /// Returns the effective Keeper AI tier.
+    ///
+    /// When `keeper.tier` is unset and `keeper.enabled` is `true` on a `Tier0`-default
+    /// profile (`pi-zero`, `pi3`), promotes to [`KeeperTier::Tier1`] so Keeper is not
+    /// silently disabled.
     #[must_use]
     pub const fn effective_keeper_tier(&self) -> KeeperTier {
         match self.keeper.tier {
             Some(tier) => tier,
-            None => self.profile.default_keeper_tier(),
+            None => {
+                let default_tier = self.profile.default_keeper_tier();
+                if self.keeper.enabled && matches!(default_tier, KeeperTier::Tier0) {
+                    KeeperTier::Tier1
+                } else {
+                    default_tier
+                }
+            }
         }
     }
 
@@ -437,6 +512,16 @@ impl Config {
                 "server.worker_threads must be greater than 0".to_owned(),
             ));
         }
+        if self
+            .server
+            .admin_token
+            .as_deref()
+            .is_some_and(|t| t.trim().is_empty())
+        {
+            return Err(ConfigError::Validation(
+                "server.admin_token must not be empty or whitespace-only".to_owned(),
+            ));
+        }
         if self.storage.sqlite_cache_kb == Some(0) {
             return Err(ConfigError::Validation(
                 "storage.sqlite_cache_kb must be greater than 0".to_owned(),
@@ -447,16 +532,34 @@ impl Config {
                 "storage.max_open_packs must be greater than 0".to_owned(),
             ));
         }
-        if self.keeper.enabled
-            && self
-                .keeper
-                .endpoint
-                .as_deref()
-                .is_none_or(|e| e.trim().is_empty())
-        {
-            return Err(ConfigError::Validation(
-                "keeper.endpoint must be set when keeper.enabled is true".to_owned(),
-            ));
+        if self.keeper.enabled {
+            if self.keeper.tier == Some(KeeperTier::Tier0) {
+                return Err(ConfigError::Validation(
+                    "keeper.tier cannot be 'tier0' when keeper.enabled is true".to_owned(),
+                ));
+            }
+            match self.keeper.endpoint.as_deref() {
+                Some(ep) if is_valid_http_endpoint(ep) => {}
+                Some(_) => {
+                    return Err(ConfigError::Validation(
+                        "keeper.endpoint must start with 'http://' and include a valid host"
+                            .to_owned(),
+                    ));
+                }
+                None => {
+                    return Err(ConfigError::Validation(
+                        "keeper.endpoint must be set when keeper.enabled is true".to_owned(),
+                    ));
+                }
+            }
+            if let Some(ep) = self.keeper.embedding_endpoint.as_deref()
+                && !is_valid_http_endpoint(ep)
+            {
+                return Err(ConfigError::Validation(
+                    "keeper.embedding_endpoint must start with 'http://' and include a valid host"
+                        .to_owned(),
+                ));
+            }
         }
         if self.keeper.timeout_secs == 0 {
             return Err(ConfigError::Validation(
@@ -470,6 +573,51 @@ impl Config {
     /// Serializes this configuration to pretty-printed TOML.
     pub fn to_toml_pretty(&self) -> Result<String, ConfigError> {
         Ok(toml::to_string_pretty(self)?)
+    }
+
+    /// Serializes this configuration to pretty-printed TOML with secrets (such as
+    /// `server.admin_token`) replaced by `"<redacted>"`.
+    pub fn to_toml_redacted(&self) -> Result<String, ConfigError> {
+        let mut redacted = self.clone();
+        if redacted.server.admin_token.is_some() {
+            redacted.server.admin_token = Some("<redacted>".to_owned());
+        }
+        redacted.to_toml_pretty()
+    }
+}
+
+fn is_valid_http_endpoint(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("http://") else {
+        return false;
+    };
+    if rest.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some(close) = after_open.find(']') else {
+            return false;
+        };
+        let host = &after_open[..close];
+        let port_part = &after_open[close + 1..];
+        !host.is_empty()
+            && (port_part.is_empty()
+                || port_part
+                    .strip_prefix(':')
+                    .and_then(|p| p.parse::<u16>().ok())
+                    .is_some_and(|p| p > 0))
+    } else if let Some((host, port_str)) = authority.rsplit_once(':') {
+        !host.is_empty() && !host.contains(':') && port_str.parse::<u16>().is_ok_and(|p| p > 0)
+    } else {
+        true
     }
 }
 
@@ -683,5 +831,104 @@ timeout_secs = 90
         let cfg = Config::from_toml_str(example).expect("parse pergamon.example.toml");
         cfg.validate()
             .expect("pergamon.example.toml should validate");
+    }
+
+    #[test]
+    fn admin_token_redacted_in_debug_and_toml() {
+        let mut cfg = Config::default();
+        cfg.server.admin_token = Some("super-secret-token-42".to_owned());
+        cfg.validate().expect("non-empty token should validate");
+
+        let dbg = format!("{:?}", cfg.server);
+        assert!(
+            !dbg.contains("super-secret-token-42"),
+            "Debug must not leak admin_token: {dbg}"
+        );
+        assert!(dbg.contains("[REDACTED]"));
+
+        let toml_redacted = cfg.to_toml_redacted().expect("to_toml_redacted");
+        assert!(!toml_redacted.contains("super-secret-token-42"));
+        assert!(toml_redacted.contains("admin_token = \"<redacted>\""));
+
+        let mut no_token = Config::default();
+        let no_token_toml = no_token.to_toml_redacted().expect("to_toml_redacted");
+        assert!(!no_token_toml.contains("admin_token"));
+
+        no_token.server.admin_token = Some("   \t ".to_owned());
+        assert!(no_token.validate().is_err());
+    }
+
+    #[test]
+    fn keeper_tier_promotion_env_overrides_and_endpoint_validation() {
+        // When keeper is enabled on pi3/pi-zero without explicit tier, promote Tier0 -> Tier1.
+        let mut cfg = Config {
+            profile: HardwareProfile::Pi3,
+            ..Config::default()
+        };
+        assert_eq!(cfg.effective_keeper_tier(), KeeperTier::Tier0);
+        cfg.keeper.enabled = true;
+        cfg.keeper.endpoint = Some("http://127.0.0.1:11434".to_owned());
+        assert_eq!(cfg.effective_keeper_tier(), KeeperTier::Tier1);
+        cfg.validate().expect("promoted keeper config validates");
+
+        // Explicit tier0 while enabled must fail validation.
+        cfg.keeper.tier = Some(KeeperTier::Tier0);
+        assert!(cfg.validate().is_err());
+
+        // Non-http endpoints or missing hosts must fail validation.
+        cfg.keeper.tier = Some(KeeperTier::Tier2);
+        for bad_ep in [
+            "https://127.0.0.1:11434",
+            "http://",
+            "http:///v1",
+            "http://:11434",
+            "127.0.0.1:11434",
+            "http://127.0.0.1:0",
+        ] {
+            cfg.keeper.endpoint = Some(bad_ep.to_owned());
+            assert!(cfg.validate().is_err(), "endpoint '{bad_ep}' must fail");
+        }
+
+        cfg.keeper.endpoint = Some("http://127.0.0.1:11434".to_owned());
+        cfg.keeper.embedding_endpoint = Some("https://embed.local".to_owned());
+        assert!(cfg.validate().is_err());
+        cfg.keeper.embedding_endpoint = Some("http://127.0.0.1:11435".to_owned());
+        cfg.validate().expect("valid embedding endpoint");
+
+        // Env overrides for admin token, keeper tier, and embedding settings.
+        let mut env = HashMap::new();
+        env.insert("PERGAMON_ADMIN_TOKEN", "  tok-123  ");
+        env.insert("PERGAMON_KEEPER_TIER", "tier4");
+        env.insert("PERGAMON_KEEPER_EMBEDDING_ENDPOINT", "http://[::1]:11435");
+        env.insert("PERGAMON_KEEPER_EMBEDDING_MODEL", "nomic-embed-text");
+        let mut env_cfg = Config::default();
+        env_cfg.keeper.enabled = true;
+        env_cfg.keeper.endpoint = Some("http://127.0.0.1:11434".to_owned());
+        env_cfg
+            .apply_env_with(|k| env.get(k).map(|s| (*s).to_owned()))
+            .expect("apply env");
+        env_cfg.validate().expect("validate env cfg");
+        assert_eq!(env_cfg.server.admin_token.as_deref(), Some("tok-123"));
+        assert_eq!(env_cfg.effective_keeper_tier(), KeeperTier::Tier4);
+        assert_eq!(
+            env_cfg.keeper.embedding_endpoint.as_deref(),
+            Some("http://[::1]:11435")
+        );
+        assert_eq!(
+            env_cfg.keeper.embedding_model.as_deref(),
+            Some("nomic-embed-text")
+        );
+
+        // KeeperTier FromStr round-trip & rejection.
+        for (raw, expected) in [
+            ("tier0", KeeperTier::Tier0),
+            ("tier1", KeeperTier::Tier1),
+            ("tier2", KeeperTier::Tier2),
+            ("tier3", KeeperTier::Tier3),
+            ("tier4", KeeperTier::Tier4),
+        ] {
+            assert_eq!(KeeperTier::from_str(raw).expect("parse tier"), expected);
+        }
+        assert!(KeeperTier::from_str("tier9").is_err());
     }
 }

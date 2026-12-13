@@ -899,6 +899,7 @@ name = "pergamon-build"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "flate2",
  "pergamon-core",
  "pulldown-cmark",
  "quick-xml",
@@ -931,12 +932,14 @@ dependencies = [
  "argon2",
  "blake3",
  "ed25519-dalek",
+ "flate2",
  "pulldown-cmark",
  "rusqlite",
  "serde",
  "serde_json",
  "thiserror",
  "toml",
+ "tracing",
  "zip",
  "zstd",
 ]

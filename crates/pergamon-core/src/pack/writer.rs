@@ -1,14 +1,32 @@
-//! Topic-sorted solid-block Zstd writer with dictionary training and BLAKE3 deduplication.
+//! Topic-sorted solid-block Zstd writer with streaming SQLite staging, deterministic
+//! reservoir dictionary sampling, complete table/asset integrity digests, and atomic commits.
 
 use std::collections::HashMap;
-use std::io::ErrorKind;
-use std::path::{Component, Path};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::{PergamonError, Result};
 use crate::pack::schema;
-use crate::pack::types::{BlobEncoding, DocumentInput, PackMeta, PackMetaInput};
+use crate::pack::types::{
+    BlobEncoding, DocType, DocumentInput, MAX_BLOB_RAW_BYTES, MAX_SOLID_BLOCK_RAW_BYTES, PackMeta,
+    PackMetaInput,
+};
+use crate::pack::verify;
+
+/// Deterministic PRNG seed (`"PERGDICT"`) for Algorithm-R Zstd dictionary reservoir sampling.
+const DICT_RESERVOIR_SEED: u64 = 0x5045_5247_4449_4354;
+
+/// Maximum number of document bodies retained in the dictionary training reservoir.
+const DICT_RESERVOIR_MAX_SAMPLES: usize = 4096;
+
+/// Maximum byte prefix copied per sampled document body (16 KiB -> <= 64 MiB worst-case RAM).
+const DICT_RESERVOIR_MAX_SAMPLE_BYTES: usize = 16 * 1024;
+
+/// Monotonic process-local counter for sibling temp file names.
+static WRITER_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Configuration for solid-block Zstd compression and dictionary training.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,46 +52,238 @@ impl Default for SolidBlockConfig {
     }
 }
 
+/// Deterministic Algorithm-R reservoir sampler for bounded-RAM Zstd dictionary training.
+struct ReservoirSampler {
+    rng_state: u64,
+    seen: u64,
+    samples: Vec<Vec<u8>>,
+}
+
+impl ReservoirSampler {
+    fn new() -> Self {
+        Self {
+            rng_state: DICT_RESERVOIR_SEED,
+            seen: 0,
+            samples: Vec::new(),
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.rng_state = self.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.rng_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn consider(&mut self, body: &[u8]) {
+        if body.is_empty() {
+            return;
+        }
+        self.seen += 1;
+        let capped = &body[..body.len().min(DICT_RESERVOIR_MAX_SAMPLE_BYTES)];
+        if self.samples.len() < DICT_RESERVOIR_MAX_SAMPLES {
+            self.samples.push(capped.to_vec());
+        } else {
+            let slot = (self.next_u64() % self.seen) as usize;
+            if slot < DICT_RESERVOIR_MAX_SAMPLES {
+                self.samples[slot] = capped.to_vec();
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.samples.clear();
+        self.samples.shrink_to_fit();
+    }
+}
+
 /// Streaming builder for `.perg` v1 archives.
+///
+/// Spools document inputs into a temporary sibling SQLite staging database instead of
+/// retaining all bodies in RAM, builds into a sibling `.building-*.tmp` file, writes
+/// complete bi-directional and `table:*` BLAKE3 integrity chunks, and atomically renames
+/// the finished archive into place on [`Self::finish`].
 pub struct PackWriter {
-    conn: Connection,
+    target_path: PathBuf,
+    building_path: PathBuf,
+    staging_path: PathBuf,
+    conn: Option<Connection>,
+    staging_conn: Option<Connection>,
     meta: PackMetaInput,
     config: SolidBlockConfig,
-    docs: Vec<DocumentInput>,
+    reservoir: ReservoirSampler,
+    doc_count: u64,
     blob_hashes: HashMap<[u8; 32], i64>,
     media_files: HashMap<String, [u8; 32]>,
+    map_files: HashMap<String, [u8; 32]>,
     raw_bytes: u64,
     compressed_bytes: u64,
+    deferred_err: Option<PergamonError>,
+    committed: bool,
+}
+
+impl Drop for PackWriter {
+    fn drop(&mut self) {
+        self.conn.take();
+        self.staging_conn.take();
+        remove_sqlite_file_and_sidecars(&self.staging_path);
+        if !self.committed {
+            remove_sqlite_file_and_sidecars(&self.building_path);
+        }
+    }
 }
 
 impl PackWriter {
-    /// Creates a fresh `.perg` archive at `path`, removing any existing file first.
+    /// Creates a fresh streaming `.perg` archive builder targeting `path`.
+    ///
+    /// Writes to sibling temporary files until [`Self::finish`] succeeds and atomically
+    /// renames the completed `.perg` into `path`.
     pub fn create(path: &Path, meta: PackMetaInput, config: SolidBlockConfig) -> Result<Self> {
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
+        let pid = std::process::id();
+        let seq = WRITER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let building_path = sibling_temp_path(path, &format!(".building-{pid}-{seq}.tmp"));
+        let staging_path = sibling_temp_path(path, &format!(".staging-{pid}-{seq}.tmp"));
+
+        remove_sqlite_file_and_sidecars(&building_path);
+        remove_sqlite_file_and_sidecars(&staging_path);
+
+        let conn = match Connection::open(&building_path) {
+            Ok(c) => c,
+            Err(err) => {
+                remove_sqlite_file_and_sidecars(&building_path);
+                return Err(err.into());
+            }
+        };
+
+        if let Err(err) = init_building_db(&conn) {
+            drop(conn);
+            remove_sqlite_file_and_sidecars(&building_path);
+            return Err(err);
         }
 
-        let conn = Connection::open(path)?;
-        schema::init_schema(&conn)?;
-        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let staging_conn = match Connection::open(&staging_path) {
+            Ok(c) => c,
+            Err(err) => {
+                drop(conn);
+                remove_sqlite_file_and_sidecars(&building_path);
+                remove_sqlite_file_and_sidecars(&staging_path);
+                return Err(err.into());
+            }
+        };
+
+        if let Err(err) = init_staging_db(&staging_conn) {
+            drop(staging_conn);
+            drop(conn);
+            remove_sqlite_file_and_sidecars(&building_path);
+            remove_sqlite_file_and_sidecars(&staging_path);
+            return Err(err);
+        }
 
         Ok(Self {
-            conn,
+            target_path: path.to_path_buf(),
+            building_path,
+            staging_path,
+            conn: Some(conn),
+            staging_conn: Some(staging_conn),
             meta,
             config,
-            docs: Vec::new(),
+            reservoir: ReservoirSampler::new(),
+            doc_count: 0,
             blob_hashes: HashMap::new(),
             media_files: HashMap::new(),
+            map_files: HashMap::new(),
             raw_bytes: 0,
             compressed_bytes: 0,
+            deferred_err: None,
+            committed: false,
         })
     }
 
-    /// Buffers a document to be sorted, compressed into solid blocks, and indexed on [`Self::finish`].
+    /// Spools a document into the on-disk staging database to be sorted, compressed into
+    /// solid blocks, and indexed on [`Self::finish`].
+    ///
+    /// Any I/O or SQLite error encountered while staging is recorded and returned at the
+    /// start of [`Self::finish`].
     pub fn add_document(&mut self, doc: DocumentInput) {
-        self.docs.push(doc);
+        if self.deferred_err.is_some() {
+            return;
+        }
+
+        if doc.body.len() > MAX_SOLID_BLOCK_RAW_BYTES {
+            self.deferred_err = Some(PergamonError::InvalidPack(format!(
+                "document '{}' body size {} exceeds maximum solid block size {} bytes",
+                doc.slug,
+                doc.body.len(),
+                MAX_SOLID_BLOCK_RAW_BYTES
+            )));
+            return;
+        }
+
+        if self.config.train_dict {
+            self.reservoir.consider(&doc.body);
+        }
+
+        let primary_taxon = doc.taxonomy.first().map(String::as_str).unwrap_or("");
+        let rank = doc_type_rank(doc.doc_type);
+        let taxonomy_json = match serde_json::to_string(&doc.taxonomy) {
+            Ok(s) => s,
+            Err(err) => {
+                self.deferred_err = Some(PergamonError::InvalidPack(format!(
+                    "failed to serialize taxonomy for '{}': {err}",
+                    doc.slug
+                )));
+                return;
+            }
+        };
+
+        let Some(staging) = self.staging_conn.as_ref() else {
+            self.deferred_err = Some(PergamonError::InvalidPack(
+                "staging database already closed".to_owned(),
+            ));
+            return;
+        };
+
+        let res = staging.execute(
+            "INSERT INTO staging_docs (
+                primary_taxon, doc_type_rank, slug, parent_slug, doc_type, title, subtitle,
+                author, published_year, language, summary, content_format, body, plain_text,
+                toc_json, metadata_json, word_count, taxonomy_json
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                ?15, ?16, ?17, ?18
+             )",
+            params![
+                primary_taxon,
+                rank,
+                &doc.slug,
+                &doc.parent_slug,
+                doc.doc_type.to_string(),
+                &doc.title,
+                &doc.subtitle,
+                &doc.author,
+                doc.published_year,
+                &doc.language,
+                &doc.summary,
+                doc.content_format.to_string(),
+                &doc.body,
+                &doc.plain_text,
+                &doc.toc_json,
+                &doc.metadata_json,
+                doc.word_count as i64,
+                &taxonomy_json,
+            ],
+        );
+
+        match res {
+            Ok(_) => {
+                self.doc_count += 1;
+            }
+            Err(err) => {
+                self.deferred_err = Some(PergamonError::Sqlite(err));
+            }
+        }
     }
 
     /// Stores a content-addressed media blob, deduplicating identical raw payloads via BLAKE3.
@@ -83,6 +293,14 @@ impl PackWriter {
         encoding: BlobEncoding,
         raw_data: &[u8],
     ) -> Result<i64> {
+        if raw_data.len() > MAX_BLOB_RAW_BYTES {
+            return Err(PergamonError::InvalidPack(format!(
+                "blob size {} exceeds maximum allowed {} bytes",
+                raw_data.len(),
+                MAX_BLOB_RAW_BYTES
+            )));
+        }
+
         let hash = blake3::hash(raw_data);
         let hash_bytes = *hash.as_bytes();
 
@@ -97,7 +315,8 @@ impl PackWriter {
         };
 
         let encoding_str = encoding.to_string();
-        self.conn.execute(
+        let conn = self.conn_ref()?;
+        conn.execute(
             "INSERT INTO blobs (hash, mime_type, encoding, dict_id, raw_size, data)
              VALUES (?1, ?2, ?3, NULL, ?4, ?5)",
             params![
@@ -108,10 +327,10 @@ impl PackWriter {
                 &stored_data,
             ],
         )?;
-        let blob_id = self.conn.last_insert_rowid();
+        let blob_id = conn.last_insert_rowid();
 
         let target = format!("blob:{blob_id}");
-        self.conn.execute(
+        conn.execute(
             "INSERT INTO integrity_chunks (target, blake3_hash) VALUES (?1, ?2)",
             params![target, &hash_bytes[..]],
         )?;
@@ -125,7 +344,8 @@ impl PackWriter {
 
     /// Maps a pack-relative asset path to an already-stored `blob_id`.
     pub fn map_asset_path(&mut self, path: &str, blob_id: i64) -> Result<()> {
-        self.conn.execute(
+        let conn = self.conn_ref()?;
+        conn.execute(
             "INSERT OR REPLACE INTO asset_paths (path, blob_id) VALUES (?1, ?2)",
             params![path, blob_id],
         )?;
@@ -139,7 +359,7 @@ impl PackWriter {
     /// Repeated registrations of the same `rel_path` with an identical `blake3_hash` are
     /// deduplicated; a conflicting hash for the same path returns an error.
     pub fn register_media_file(&mut self, rel_path: &str, blake3_hash: [u8; 32]) -> Result<()> {
-        if !is_safe_relative_media_path(rel_path) {
+        if !verify::is_safe_relative_media_path(rel_path) {
             return Err(PergamonError::InvalidPack(format!(
                 "unsafe media relative path '{rel_path}'"
             )));
@@ -155,7 +375,8 @@ impl PackWriter {
         }
 
         let target = format!("media:{rel_path}");
-        self.conn.execute(
+        let conn = self.conn_ref()?;
+        conn.execute(
             "INSERT INTO integrity_chunks (target, blake3_hash) VALUES (?1, ?2)",
             params![target, &blake3_hash[..]],
         )?;
@@ -163,31 +384,124 @@ impl PackWriter {
         Ok(())
     }
 
-    /// Sorts buffered documents, trains an optional Zstd dictionary, writes solid blocks,
-    /// populates document/FTS indexes, computes `root_hash`, and commits the `.perg` file.
+    /// Registers a sibling `.perg-map` or `.pmtiles` map archive file in `integrity_chunks`
+    /// under `target = "map:<map_filename>"` so [`Self::finish`] folds it into `root_hash`
+    /// and `verify_pack` verifies it via streaming BLAKE3.
+    ///
+    /// Repeated registrations of the same `map_filename` with an identical `blake3_hash` are
+    /// deduplicated; a conflicting hash returns an error.
+    pub fn register_map_file(&mut self, map_filename: &str, blake3_hash: [u8; 32]) -> Result<()> {
+        if !verify::is_safe_map_filename(map_filename) {
+            return Err(PergamonError::InvalidPack(format!(
+                "unsafe or invalid map filename '{map_filename}' (expected single filename ending in .perg-map or .pmtiles)"
+            )));
+        }
+
+        if let Some(&existing_hash) = self.map_files.get(map_filename) {
+            if existing_hash == blake3_hash {
+                return Ok(());
+            }
+            return Err(PergamonError::InvalidPack(format!(
+                "conflicting BLAKE3 hash for map file '{map_filename}'"
+            )));
+        }
+
+        let target = format!("map:{map_filename}");
+        let conn = self.conn_ref()?;
+        conn.execute(
+            "INSERT INTO integrity_chunks (target, blake3_hash) VALUES (?1, ?2)",
+            params![target, &blake3_hash[..]],
+        )?;
+        self.map_files.insert(map_filename.to_owned(), blake3_hash);
+        Ok(())
+    }
+
+    /// Sorts staged documents, trains an optional Zstd dictionary from the bounded reservoir,
+    /// streams documents into solid blocks and FTS5, optimizes FTS5, writes all `table:*`
+    /// integrity digests and `root_hash`, runs `ANALYZE`, commits, and atomically renames
+    /// the `.perg` file into place.
     pub fn finish(mut self) -> Result<PackMeta> {
-        self.docs.sort_by(|a, b| {
-            let ta = a.taxonomy.first().map(String::as_str).unwrap_or("");
-            let tb = b.taxonomy.first().map(String::as_str).unwrap_or("");
-            (ta, a.slug.as_str()).cmp(&(tb, b.slug.as_str()))
-        });
+        if let Some(err) = self.deferred_err.take() {
+            return Err(err);
+        }
 
-        let document_count = self.docs.len() as u64;
+        {
+            let staging = self.staging_conn_ref()?;
+            staging.execute_batch(
+                "COMMIT;\n\
+                 CREATE INDEX idx_staging_order
+                     ON staging_docs(primary_taxon, doc_type_rank, slug, seq_id);\n\
+                 BEGIN IMMEDIATE;",
+            )?;
+        }
+
         let dict = self.train_and_store_dict()?;
-        let doc_locations = self.write_solid_blocks(dict.as_ref())?;
-        self.write_documents_and_indexes(&doc_locations)?;
-        let root_hash = self.compute_root_hash()?;
+        // Release reservoir sample buffers before block compression begins.
+        self.reservoir.clear();
 
-        let meta = self.meta.into_meta(
-            document_count,
-            self.raw_bytes,
-            self.compressed_bytes,
-            root_hash,
-        );
-        meta.write_to_conn(&self.conn)?;
-        self.conn.execute_batch("COMMIT;")?;
+        self.stream_staged_documents(dict.as_ref())?;
+        self.resolve_pending_parents()?;
+
+        let meta = {
+            let conn = self.conn_ref()?;
+            conn.execute(
+                "INSERT INTO fts_documents(fts_documents) VALUES('optimize')",
+                [],
+            )?;
+
+            let mut meta = self.meta.clone().into_meta(
+                self.doc_count,
+                self.raw_bytes,
+                self.compressed_bytes,
+                String::new(),
+            );
+            meta.write_to_conn(conn)?;
+
+            let table_digests = verify::compute_all_table_digests(conn)?;
+            {
+                let mut chunk_stmt = conn.prepare(
+                    "INSERT INTO integrity_chunks (target, blake3_hash) VALUES (?1, ?2)",
+                )?;
+                for (target, digest) in table_digests {
+                    chunk_stmt.execute(params![target, digest.as_slice()])?;
+                }
+            }
+
+            let root_hash = verify::compute_root_hash(conn)?;
+            conn.execute(
+                "INSERT OR REPLACE INTO pack_meta (key, value) VALUES ('root_hash', ?1)",
+                params![&root_hash],
+            )?;
+            meta.root_hash = root_hash;
+
+            conn.execute_batch("ANALYZE;\nCOMMIT;")?;
+            meta
+        };
+
+        // Close SQLite connections before removing staging DB and atomically renaming output.
+        self.conn.take();
+        if let Some(staging) = self.staging_conn.take() {
+            let _ = staging.execute_batch("COMMIT;");
+            drop(staging);
+        }
+        remove_sqlite_file_and_sidecars(&self.staging_path);
+
+        std::fs::rename(&self.building_path, &self.target_path)?;
+        self.committed = true;
 
         Ok(meta)
+    }
+
+    fn conn_ref(&self) -> Result<&Connection> {
+        self.conn
+            .as_ref()
+            .ok_or_else(|| PergamonError::InvalidPack("pack writer connection closed".to_owned()))
+    }
+
+    fn staging_conn_ref(&self) -> Result<&Connection> {
+        self.staging_conn.as_ref().ok_or_else(|| {
+            PergamonError::InvalidPack("pack writer staging connection closed".to_owned())
+        })
     }
 
     fn train_and_store_dict(&self) -> Result<Option<(i64, Vec<u8>)>> {
@@ -195,13 +509,7 @@ impl PackWriter {
             return Ok(None);
         }
 
-        let samples: Vec<&[u8]> = self
-            .docs
-            .iter()
-            .filter(|doc| !doc.body.is_empty())
-            .map(|doc| doc.body.as_slice())
-            .collect();
-
+        let samples: Vec<&[u8]> = self.reservoir.samples.iter().map(Vec::as_slice).collect();
         let total_sample_bytes: usize = samples.iter().map(|s| s.len()).sum();
         if samples.len() < 4 || total_sample_bytes < 8192 {
             return Ok(None);
@@ -215,7 +523,7 @@ impl PackWriter {
         }
 
         let dict_id = 1_i64;
-        self.conn.execute(
+        self.conn_ref()?.execute(
             "INSERT INTO zstd_dicts (dict_id, dict) VALUES (?1, ?2)",
             params![dict_id, &dict_bytes],
         )?;
@@ -223,11 +531,14 @@ impl PackWriter {
         Ok(Some((dict_id, dict_bytes)))
     }
 
-    fn write_solid_blocks(
-        &mut self,
-        dict: Option<&(i64, Vec<u8>)>,
-    ) -> Result<Vec<Option<(i64, u64, u64)>>> {
-        let mut doc_locations = vec![None; self.docs.len()];
+    fn stream_staged_documents(&mut self, dict: Option<&(i64, Vec<u8>)>) -> Result<()> {
+        let conn = self.conn.as_ref().ok_or_else(|| {
+            PergamonError::InvalidPack("pack writer connection closed".to_owned())
+        })?;
+        let staging = self.staging_conn.as_ref().ok_or_else(|| {
+            PergamonError::InvalidPack("pack writer staging connection closed".to_owned())
+        })?;
+
         let mut dict_compressor = match dict {
             Some((_, dict_bytes)) => Some(
                 zstd::bulk::Compressor::with_dictionary(self.config.compression_level, dict_bytes)
@@ -236,177 +547,257 @@ impl PackWriter {
             None => None,
         };
         let dict_id = dict.map(|(id, _)| *id);
+        let effective_block_cap = self
+            .config
+            .target_block_bytes
+            .min(MAX_SOLID_BLOCK_RAW_BYTES);
 
-        let mut block_stmt = self.conn.prepare(
-            "INSERT INTO solid_blocks (dict_id, raw_size, blake3, data) VALUES (?1, ?2, ?3, ?4)",
+        let mut read_stmt = staging.prepare(
+            "SELECT slug, parent_slug, doc_type, title, subtitle, author, published_year,
+                    language, summary, content_format, body, plain_text, toc_json,
+                    metadata_json, word_count, taxonomy_json
+             FROM staging_docs
+             ORDER BY primary_taxon ASC, doc_type_rank ASC, slug ASC, seq_id ASC",
         )?;
-        let mut chunk_stmt = self
-            .conn
-            .prepare("INSERT INTO integrity_chunks (target, blake3_hash) VALUES (?1, ?2)")?;
+        let mut pending_parent_stmt = staging.prepare(
+            "INSERT INTO pending_parents (doc_id, slug, parent_slug) VALUES (?1, ?2, ?3)",
+        )?;
 
-        let mut current_buf: Vec<u8> = Vec::new();
-        let mut current_entries: Vec<(usize, u64, u64)> = Vec::new();
-
-        for (idx, doc) in self.docs.iter().enumerate() {
-            if doc.body.is_empty() {
-                continue;
-            }
-
-            if !current_buf.is_empty()
-                && current_buf.len() + doc.body.len() > self.config.target_block_bytes
-            {
-                let (raw_len, comp_len) = flush_block(
-                    &self.conn,
-                    &mut block_stmt,
-                    &mut chunk_stmt,
-                    &mut dict_compressor,
-                    dict_id,
-                    self.config.compression_level,
-                    &mut current_buf,
-                    &mut current_entries,
-                    &mut doc_locations,
-                )?;
-                self.raw_bytes += raw_len;
-                self.compressed_bytes += comp_len;
-            }
-
-            let offset = current_buf.len() as u64;
-            let length = doc.body.len() as u64;
-            current_buf.extend_from_slice(&doc.body);
-            current_entries.push((idx, offset, length));
-        }
-
-        if !current_buf.is_empty() {
-            let (raw_len, comp_len) = flush_block(
-                &self.conn,
-                &mut block_stmt,
-                &mut chunk_stmt,
-                &mut dict_compressor,
-                dict_id,
-                self.config.compression_level,
-                &mut current_buf,
-                &mut current_entries,
-                &mut doc_locations,
-            )?;
-            self.raw_bytes += raw_len;
-            self.compressed_bytes += comp_len;
-        }
-
-        Ok(doc_locations)
-    }
-
-    fn write_documents_and_indexes(&self, doc_locations: &[Option<(i64, u64, u64)>]) -> Result<()> {
-        let mut doc_stmt = self.conn.prepare(
+        let mut doc_stmt = conn.prepare(
             "INSERT INTO documents (
                 slug, parent_doc_id, doc_type, title, subtitle, author, published_year,
                 language, summary, content_format, block_id, block_offset, block_length,
                 toc_json, metadata_json, word_count
             ) VALUES (
                 ?1, NULL, ?2, ?3, ?4, ?5, ?6,
-                ?7, ?8, ?9, ?10, ?11, ?12,
-                ?13, ?14, ?15
+                ?7, ?8, ?9, NULL, NULL, NULL,
+                ?10, ?11, ?12
             )",
         )?;
-        let mut taxon_stmt = self.conn.prepare(
+        let mut update_doc_block_stmt = conn.prepare(
+            "UPDATE documents SET block_id = ?1, block_offset = ?2, block_length = ?3 WHERE doc_id = ?4",
+        )?;
+        let mut taxon_stmt = conn.prepare(
             "INSERT OR IGNORE INTO document_taxonomy (doc_id, taxon_slug) VALUES (?1, ?2)",
         )?;
-        let mut fts_stmt = self.conn.prepare(
+        let mut fts_stmt = conn.prepare(
             "INSERT INTO fts_documents (rowid, title, author, body_text, tags)
              VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
+        let mut block_stmt = conn.prepare(
+            "INSERT INTO solid_blocks (dict_id, raw_size, blake3, data) VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        let mut chunk_stmt =
+            conn.prepare("INSERT INTO integrity_chunks (target, blake3_hash) VALUES (?1, ?2)")?;
 
-        let mut slug_to_id: HashMap<&str, i64> = HashMap::with_capacity(self.docs.len());
-        let mut pending_parents: Vec<(i64, &str, &str)> = Vec::new();
+        let mut current_buf: Vec<u8> = Vec::new();
+        let mut current_entries: Vec<(i64, u64, u64)> = Vec::new();
+        let mut added_raw_bytes: u64 = 0;
+        let mut added_compressed_bytes: u64 = 0;
 
-        for (idx, doc) in self.docs.iter().enumerate() {
-            let (block_id, block_offset, block_length) = match doc_locations[idx] {
-                Some((id, offset, len)) => (Some(id), Some(offset as i64), Some(len as i64)),
-                None => (None, None, None),
-            };
+        let mut rows = read_stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let slug: String = row.get(0)?;
+            let parent_slug: Option<String> = row.get(1)?;
+            let doc_type: String = row.get(2)?;
+            let title: String = row.get(3)?;
+            let subtitle: Option<String> = row.get(4)?;
+            let author: Option<String> = row.get(5)?;
+            let published_year: Option<i64> = row.get(6)?;
+            let language: String = row.get(7)?;
+            let summary: Option<String> = row.get(8)?;
+            let content_format: String = row.get(9)?;
+            let body: Vec<u8> = row.get(10)?;
+            let plain_text: String = row.get(11)?;
+            let toc_json: Option<String> = row.get(12)?;
+            let metadata_json: Option<String> = row.get(13)?;
+            let word_count: i64 = row.get(14)?;
+            let taxonomy_json: String = row.get(15)?;
+
+            let taxonomy: Vec<String> = serde_json::from_str(&taxonomy_json).map_err(|err| {
+                PergamonError::InvalidPack(format!(
+                    "failed to deserialize staged taxonomy for '{slug}': {err}"
+                ))
+            })?;
 
             doc_stmt.execute(params![
-                &doc.slug,
-                doc.doc_type.to_string(),
-                &doc.title,
-                &doc.subtitle,
-                &doc.author,
-                doc.published_year,
-                &doc.language,
-                &doc.summary,
-                doc.content_format.to_string(),
-                block_id,
-                block_offset,
-                block_length,
-                &doc.toc_json,
-                &doc.metadata_json,
-                doc.word_count as i64,
+                &slug,
+                &doc_type,
+                &title,
+                &subtitle,
+                &author,
+                published_year,
+                &language,
+                &summary,
+                &content_format,
+                &toc_json,
+                &metadata_json,
+                word_count,
             ])?;
-            let doc_id = self.conn.last_insert_rowid();
-            slug_to_id.insert(doc.slug.as_str(), doc_id);
+            let doc_id = conn.last_insert_rowid();
 
-            if let Some(parent_slug) = doc.parent_slug.as_deref() {
-                pending_parents.push((doc_id, doc.slug.as_str(), parent_slug));
+            if let Some(ps) = parent_slug.as_deref() {
+                pending_parent_stmt.execute(params![doc_id, &slug, ps])?;
             }
 
-            for taxon in &doc.taxonomy {
+            for taxon in &taxonomy {
                 taxon_stmt.execute(params![doc_id, taxon])?;
             }
 
-            let tags = doc.taxonomy.join(" ");
+            let tags = taxonomy.join(" ");
             fts_stmt.execute(params![
                 doc_id,
-                &doc.title,
-                doc.author.as_deref().unwrap_or(""),
-                &doc.plain_text,
+                &title,
+                author.as_deref().unwrap_or(""),
+                &plain_text,
                 tags,
             ])?;
+
+            if !body.is_empty() {
+                if !current_buf.is_empty()
+                    && (current_buf.len() + body.len() > effective_block_cap
+                        || current_buf.len() + body.len() > MAX_SOLID_BLOCK_RAW_BYTES)
+                {
+                    let (raw_len, comp_len) = flush_block(
+                        conn,
+                        &mut block_stmt,
+                        &mut chunk_stmt,
+                        &mut update_doc_block_stmt,
+                        &mut dict_compressor,
+                        dict_id,
+                        self.config.compression_level,
+                        &mut current_buf,
+                        &mut current_entries,
+                    )?;
+                    added_raw_bytes += raw_len;
+                    added_compressed_bytes += comp_len;
+                }
+
+                let offset = current_buf.len() as u64;
+                let length = body.len() as u64;
+                current_buf.extend_from_slice(&body);
+                current_entries.push((doc_id, offset, length));
+            }
         }
 
-        let mut update_parent_stmt = self
-            .conn
-            .prepare("UPDATE documents SET parent_doc_id = ?1 WHERE doc_id = ?2")?;
-        for (doc_id, slug, parent_slug) in pending_parents {
-            let parent_id = slug_to_id.get(parent_slug).copied().ok_or_else(|| {
+        if !current_buf.is_empty() {
+            let (raw_len, comp_len) = flush_block(
+                conn,
+                &mut block_stmt,
+                &mut chunk_stmt,
+                &mut update_doc_block_stmt,
+                &mut dict_compressor,
+                dict_id,
+                self.config.compression_level,
+                &mut current_buf,
+                &mut current_entries,
+            )?;
+            added_raw_bytes += raw_len;
+            added_compressed_bytes += comp_len;
+        }
+
+        self.raw_bytes += added_raw_bytes;
+        self.compressed_bytes += added_compressed_bytes;
+        Ok(())
+    }
+
+    fn resolve_pending_parents(&self) -> Result<()> {
+        let conn = self.conn_ref()?;
+        let staging = self.staging_conn_ref()?;
+
+        let mut pending_stmt = staging
+            .prepare("SELECT doc_id, slug, parent_slug FROM pending_parents ORDER BY doc_id ASC")?;
+        let mut lookup_stmt = conn.prepare("SELECT doc_id FROM documents WHERE slug = ?1")?;
+        let mut update_stmt =
+            conn.prepare("UPDATE documents SET parent_doc_id = ?1 WHERE doc_id = ?2")?;
+
+        let mut rows = pending_stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let doc_id: i64 = row.get(0)?;
+            let slug: String = row.get(1)?;
+            let parent_slug: String = row.get(2)?;
+
+            let parent_id: Option<i64> = lookup_stmt
+                .query_row(params![&parent_slug], |r| r.get(0))
+                .optional()?;
+            let parent_id = parent_id.ok_or_else(|| {
                 PergamonError::InvalidPack(format!(
                     "document '{slug}' references unknown parent_slug '{parent_slug}'"
                 ))
             })?;
-            update_parent_stmt.execute(params![parent_id, doc_id])?;
+            update_stmt.execute(params![parent_id, doc_id])?;
         }
-
         Ok(())
-    }
-
-    fn compute_root_hash(&self) -> Result<String> {
-        let mut stmt = self.conn.prepare(
-            "SELECT target, blake3_hash FROM integrity_chunks ORDER BY target ASC, chunk_id ASC",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut hasher = blake3::Hasher::new();
-
-        while let Some(row) = rows.next()? {
-            let target: String = row.get(0)?;
-            let hash_bytes: Vec<u8> = row.get(1)?;
-            hasher.update(target.as_bytes());
-            hasher.update(&[0u8]);
-            hasher.update(&hash_bytes);
-        }
-
-        Ok(hasher.finalize().to_hex().to_string())
     }
 }
 
-/// Validates that a companion media path is non-empty, canonical, and stays strictly inside `.media/`.
-fn is_safe_relative_media_path(rel: &str) -> bool {
-    !rel.is_empty()
-        && !rel.contains('\\')
-        && !rel.contains('\0')
-        && rel
-            .split('/')
-            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
-        && Path::new(rel)
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)))
+fn doc_type_rank(doc_type: DocType) -> i64 {
+    match doc_type {
+        DocType::Book => 0,
+        DocType::Manual => 1,
+        DocType::Article => 2,
+        DocType::Chapter => 3,
+        DocType::Qa => 4,
+        DocType::Video => 5,
+        DocType::Place => 6,
+    }
+}
+
+fn init_building_db(conn: &Connection) -> Result<()> {
+    schema::init_schema(conn)?;
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    Ok(())
+}
+
+fn init_staging_db(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = OFF;\n\
+         PRAGMA synchronous = OFF;\n\
+         PRAGMA temp_store = FILE;\n\
+         PRAGMA cache_size = -2048;\n\
+         CREATE TABLE staging_docs (\n\
+             seq_id         INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+             primary_taxon  TEXT NOT NULL,\n\
+             doc_type_rank  INTEGER NOT NULL,\n\
+             slug           TEXT NOT NULL,\n\
+             parent_slug    TEXT,\n\
+             doc_type       TEXT NOT NULL,\n\
+             title          TEXT NOT NULL,\n\
+             subtitle       TEXT,\n\
+             author         TEXT,\n\
+             published_year INTEGER,\n\
+             language       TEXT NOT NULL,\n\
+             summary        TEXT,\n\
+             content_format TEXT NOT NULL,\n\
+             body           BLOB NOT NULL,\n\
+             plain_text     TEXT NOT NULL,\n\
+             toc_json       TEXT,\n\
+             metadata_json  TEXT,\n\
+             word_count     INTEGER NOT NULL,\n\
+             taxonomy_json  TEXT NOT NULL\n\
+         );\n\
+         CREATE TABLE pending_parents (\n\
+             doc_id      INTEGER NOT NULL,\n\
+             slug        TEXT NOT NULL,\n\
+             parent_slug TEXT NOT NULL\n\
+         );\n\
+         BEGIN IMMEDIATE;",
+    )?;
+    Ok(())
+}
+
+fn sibling_temp_path(target: &Path, suffix: &str) -> PathBuf {
+    let mut os: OsString = target.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn remove_sqlite_file_and_sidecars(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    for ext in ["-journal", "-wal", "-shm"] {
+        let sidecar = sibling_temp_path(path, ext);
+        let _ = std::fs::remove_file(sidecar);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -414,12 +805,12 @@ fn flush_block(
     conn: &Connection,
     block_stmt: &mut rusqlite::Statement<'_>,
     chunk_stmt: &mut rusqlite::Statement<'_>,
+    update_doc_block_stmt: &mut rusqlite::Statement<'_>,
     dict_compressor: &mut Option<zstd::bulk::Compressor<'_>>,
     dict_id: Option<i64>,
     compression_level: i32,
     current_buf: &mut Vec<u8>,
-    current_entries: &mut Vec<(usize, u64, u64)>,
-    doc_locations: &mut [Option<(i64, u64, u64)>],
+    current_entries: &mut Vec<(i64, u64, u64)>,
 ) -> Result<(u64, u64)> {
     let raw_len = current_buf.len() as u64;
     let block_hash = blake3::hash(current_buf);
@@ -443,8 +834,8 @@ fn flush_block(
     let target = format!("solid_block:{block_id}");
     chunk_stmt.execute(params![target, &block_hash.as_bytes()[..]])?;
 
-    for (doc_idx, offset, len) in current_entries.drain(..) {
-        doc_locations[doc_idx] = Some((block_id, offset, len));
+    for (doc_id, offset, len) in current_entries.drain(..) {
+        update_doc_block_stmt.execute(params![block_id, offset as i64, len as i64, doc_id])?;
     }
     current_buf.clear();
 
@@ -455,6 +846,8 @@ fn flush_block(
 mod tests {
     use super::*;
     use crate::pack::types::{ContentFormat, DocType, MediaTier};
+    use crate::pack::verify::{REQUIRED_TABLE_TARGETS, verify_pack};
+    use std::collections::HashSet;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -539,7 +932,7 @@ mod tests {
         let mut writer =
             PackWriter::create(&guard.path, sample_meta_input(), config).expect("create writer");
 
-        // 14 realistic multi-topic documents (~10+ KiB total so dict training activates).
+        // 13 realistic multi-topic documents (~10+ KiB total so dict training activates).
         let mut docs = vec![
             make_doc(
                 "water-guide",
@@ -697,6 +1090,10 @@ mod tests {
         );
         assert_eq!(meta.root_hash.len(), 64);
 
+        // Full verification must pass cleanly.
+        let report = verify_pack(&guard.path).expect("verify_pack");
+        assert!(report.is_ok(), "unexpected errors: {:?}", report.errors);
+
         // Inspect written SQLite database directly.
         let conn = schema::open_readonly(&guard.path, 2048).expect("open_readonly");
         let loaded_meta = PackMeta::read_from_conn(&conn).expect("read PackMeta");
@@ -802,12 +1199,13 @@ mod tests {
             .expect("fts match");
         assert_eq!(fts_id, expected_sodis_id);
 
-        // Verify integrity_chunks and root_hash match deterministic calculation.
+        // Verify integrity_chunks includes 1 blob + N solid blocks + 7 table:* digests.
         let mut stmt = conn
             .prepare("SELECT target, blake3_hash FROM integrity_chunks ORDER BY target ASC, chunk_id ASC")
             .expect("prepare integrity_chunks");
         let mut rows = stmt.query([]).expect("query integrity_chunks");
         let mut hasher = blake3::Hasher::new();
+        let mut targets = HashSet::new();
         let mut chunk_count = 0usize;
         while let Some(row) = rows.next().expect("next chunk") {
             let target: String = row.get(0).expect("target");
@@ -815,16 +1213,21 @@ mod tests {
             hasher.update(target.as_bytes());
             hasher.update(&[0u8]);
             hasher.update(&hash_bytes);
+            targets.insert(target);
             chunk_count += 1;
         }
-        assert_eq!(chunk_count, 1 + decompressed_blocks.len());
+        assert_eq!(
+            chunk_count,
+            1 + decompressed_blocks.len() + REQUIRED_TABLE_TARGETS.len()
+        );
+        for req in REQUIRED_TABLE_TARGETS {
+            assert!(targets.contains(req), "missing table digest {req}");
+        }
         assert_eq!(hasher.finalize().to_hex().to_string(), meta.root_hash);
     }
 
     #[test]
     fn register_media_file_validates_deduplicates_and_verifies() {
-        use crate::pack::verify::verify_pack;
-
         let guard = TempFileGuard::new("media_register");
         let mut media_root = guard.path.with_extension("").into_os_string();
         media_root.push(".media");
@@ -874,5 +1277,115 @@ mod tests {
         assert_eq!(report.media_files_checked, 1);
 
         let _ = std::fs::remove_dir_all(&media_dir);
+    }
+
+    #[test]
+    fn register_map_file_validates_deduplicates_and_verifies() {
+        let dir = std::env::temp_dir().join(format!(
+            "pergamon_writer_map_{}_{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let pack_path = dir.join("gazetteer.perg");
+        let map_filename = "alps.perg-map";
+        let map_bytes = b"PMTiles\x03synthetic-map-payload";
+        let map_hash = *blake3::hash(map_bytes).as_bytes();
+        std::fs::write(dir.join(map_filename), map_bytes).expect("write map file");
+
+        let mut writer =
+            PackWriter::create(&pack_path, sample_meta_input(), SolidBlockConfig::default())
+                .expect("create writer");
+
+        assert!(writer.register_map_file("", map_hash).is_err());
+        assert!(
+            writer
+                .register_map_file("../alps.perg-map", map_hash)
+                .is_err()
+        );
+        assert!(
+            writer
+                .register_map_file("sub/alps.perg-map", map_hash)
+                .is_err()
+        );
+        assert!(writer.register_map_file("alps.txt", map_hash).is_err());
+        assert!(writer.register_map_file(".perg-map", map_hash).is_err());
+
+        writer
+            .register_map_file(map_filename, map_hash)
+            .expect("register map 1");
+        writer
+            .register_map_file(map_filename, map_hash)
+            .expect("register map 2 (dedup)");
+
+        let mut bad_hash = map_hash;
+        bad_hash[0] ^= 0xAA;
+        assert!(writer.register_map_file(map_filename, bad_hash).is_err());
+
+        writer.finish().expect("finish pack");
+
+        let report = verify_pack(&pack_path).expect("verify pack");
+        assert!(report.is_ok(), "unexpected errors: {:?}", report.errors);
+        assert_eq!(report.media_files_checked, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aborted_writer_cleans_up_temp_files_without_clobbering_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "pergamon_writer_drop_{}_{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let pack_path = dir.join("existing.perg");
+        std::fs::write(&pack_path, b"original-good-pack").expect("write existing");
+
+        {
+            let mut writer =
+                PackWriter::create(&pack_path, sample_meta_input(), SolidBlockConfig::default())
+                    .expect("create writer");
+            writer.add_document(make_doc(
+                "draft-doc",
+                None,
+                DocType::Article,
+                "Draft",
+                "Unfinished draft",
+                &["water"],
+            ));
+            // Drop without calling finish().
+        }
+
+        // Original file is preserved untouched, and no .building/.staging temp files remain.
+        assert_eq!(
+            std::fs::read(&pack_path).expect("read existing"),
+            b"original-good-pack"
+        );
+        let remaining: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(remaining, vec!["existing.perg".to_owned()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reservoir_sampler_is_deterministic_and_bounded() {
+        let mut a = ReservoirSampler::new();
+        let mut b = ReservoirSampler::new();
+        for i in 0..5000u32 {
+            let sample = vec![(i % 251) as u8; 20_000];
+            a.consider(&sample);
+            b.consider(&sample);
+        }
+        assert_eq!(a.samples.len(), DICT_RESERVOIR_MAX_SAMPLES);
+        assert!(
+            a.samples
+                .iter()
+                .all(|s| s.len() == DICT_RESERVOIR_MAX_SAMPLE_BYTES)
+        );
+        assert_eq!(a.samples, b.samples);
     }
 }

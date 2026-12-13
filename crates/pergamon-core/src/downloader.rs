@@ -5,19 +5,22 @@
 //! byte-range requests with automatic mirror failover, verifies every file with streaming
 //! 64 KiB BLAKE3 hashing before atomic promotion, and generates a ready-to-boot `pergamon.toml`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::config::{Config, ConfigError, DEFAULT_CONFIG_FILENAME, HardwareProfile, KeeperTier};
+use crate::publish::{BencodeValue, bencode_encode, verifying_key_from_hex};
 
 /// Supported `ark-manifest.toml` schema version.
 pub const SUPPORTED_MANIFEST_VERSION: u32 = 1;
@@ -35,7 +38,16 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HEADER_LINES: usize = 128;
 
 /// Default local Keeper endpoint used when a manifest enables Keeper without an explicit URL.
-const DEFAULT_KEEPER_ENDPOINT: &str = "http://127.0.0.1:8081";
+const DEFAULT_KEEPER_ENDPOINT: &str = "http://127.0.0.1:11434";
+
+/// Domain separation prefix prepended to canonical Ed25519 `ArkManifest` signing payloads.
+const ARK_MANIFEST_SIGNING_DOMAIN: &[u8] = b"pergamon-ark-manifest-v1\n";
+
+/// Maximum stderr bytes captured from external `aria2c` invocations.
+const MAX_ARIA2_STDERR_BYTES: u64 = 16 * 1024;
+
+/// Monotonic sequence counter for isolated `aria2c` staging directories.
+static ARIA2_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Errors returned while parsing manifests, verifying files, or downloading over HTTP/WebSeed.
 #[derive(Debug, Error)]
@@ -112,6 +124,7 @@ pub enum DownloadError {
 pub enum ManifestFileKind {
     Pack,
     Map,
+    Media,
     Model,
 }
 
@@ -120,7 +133,7 @@ impl ManifestFileKind {
     #[must_use]
     pub const fn subdir(self) -> &'static str {
         match self {
-            Self::Pack | Self::Map => "packs",
+            Self::Pack | Self::Map | Self::Media => "packs",
             Self::Model => "models",
         }
     }
@@ -131,6 +144,7 @@ impl fmt::Display for ManifestFileKind {
         let s = match self {
             Self::Pack => "pack",
             Self::Map => "map",
+            Self::Media => "media",
             Self::Model => "model",
         };
         f.write_str(s)
@@ -171,7 +185,7 @@ impl ManifestFile {
             ));
         }
 
-        validate_safe_filename(&self.id, &self.filename)?;
+        self.validate_filename()?;
 
         if self.blake3.len() != 64 || !self.blake3.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(DownloadError::InvalidBlake3 {
@@ -181,7 +195,7 @@ impl ManifestFile {
         }
 
         if let Some(ref torrent) = self.torrent {
-            ParsedUrl::parse(torrent)?;
+            validate_torrent_ref(torrent)?;
         }
 
         if let Some(ref magnet) = self.magnet {
@@ -191,13 +205,23 @@ impl ManifestFile {
         Ok(())
     }
 
+    fn validate_filename(&self) -> Result<(), DownloadError> {
+        match self.kind {
+            ManifestFileKind::Pack | ManifestFileKind::Map | ManifestFileKind::Model => {
+                validate_safe_filename(&self.id, &self.filename)
+            }
+            ManifestFileKind::Media => validate_safe_media_filename(&self.id, &self.filename),
+        }
+    }
+
     /// Computes the validated destination path beneath `dest_dir`.
     ///
     /// - `Pack` -> `<dest>/packs/<filename>`
     /// - `Map` -> `<dest>/packs/<filename>`
+    /// - `Media` -> `<dest>/packs/<pack_stem>.media/<asset_filename>`
     /// - `Model` -> `<dest>/models/<filename>`
     pub fn dest_path(&self, dest_dir: &Path) -> Result<PathBuf, DownloadError> {
-        validate_safe_filename(&self.id, &self.filename)?;
+        self.validate_filename()?;
         Ok(dest_dir.join(self.kind.subdir()).join(&self.filename))
     }
 }
@@ -214,8 +238,21 @@ pub struct ArkManifest {
     #[serde(default)]
     pub regions: Vec<String>,
     pub keeper: Option<ManifestKeeperConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_signature: Option<String>,
     #[serde(default)]
     pub files: Vec<ManifestFile>,
+}
+
+/// Signs an [`ArkManifest`] with an Ed25519 [`SigningKey`] over its canonical Bencode payload,
+/// setting `catalog_public_key` and `catalog_signature`.
+pub fn sign_ark_manifest(manifest: &mut ArkManifest, signing_key: &SigningKey) {
+    let payload = canonical_ark_manifest_payload(manifest);
+    let signature = signing_key.sign(&payload);
+    manifest.catalog_public_key = Some(encode_hex_lower(&signing_key.verifying_key().to_bytes()));
+    manifest.catalog_signature = Some(encode_hex_lower(&signature.to_bytes()));
 }
 
 impl ArkManifest {
@@ -244,9 +281,11 @@ impl ArkManifest {
         let mut seen_destinations: HashSet<(ManifestFileKind, &str)> = HashSet::new();
         for file in &self.files {
             file.validate()?;
-            // Pack and Map share `<dest>/packs/`, so normalize kind for collision checks.
+            // Pack, Map, and Media share `<dest>/packs/`, so normalize kind for collision checks.
             let bucket = match file.kind {
-                ManifestFileKind::Pack | ManifestFileKind::Map => ManifestFileKind::Pack,
+                ManifestFileKind::Pack | ManifestFileKind::Map | ManifestFileKind::Media => {
+                    ManifestFileKind::Pack
+                }
                 ManifestFileKind::Model => ManifestFileKind::Model,
             };
             if !seen_destinations.insert((bucket, file.filename.as_str())) {
@@ -261,15 +300,83 @@ impl ArkManifest {
         Ok(())
     }
 
+    /// Verifies the optional Ed25519 signature on this manifest.
+    ///
+    /// - When `trusted_public_key_hex` is `Some(pk)`, a valid `catalog_signature` matching `pk`
+    ///   is **required** (and if `catalog_public_key` is present, it must also equal `pk`).
+    /// - When `trusted_public_key_hex` is `None`, if `catalog_signature` is present it is still
+    ///   verified strictly against `catalog_public_key`.
+    pub fn verify_signature(
+        &self,
+        trusted_public_key_hex: Option<&str>,
+    ) -> Result<(), DownloadError> {
+        match (trusted_public_key_hex, self.catalog_signature.as_deref()) {
+            (Some(trusted_hex), Some(sig_hex)) => {
+                let trusted_vk = verifying_key_from_hex(trusted_hex).map_err(|err| {
+                    DownloadError::InvalidManifest(format!("invalid trusted public key: {err}"))
+                })?;
+                if let Some(manifest_pk_hex) = self.catalog_public_key.as_deref() {
+                    let manifest_vk = verifying_key_from_hex(manifest_pk_hex).map_err(|err| {
+                        DownloadError::InvalidManifest(format!(
+                            "invalid manifest catalog_public_key: {err}"
+                        ))
+                    })?;
+                    if manifest_vk.to_bytes() != trusted_vk.to_bytes() {
+                        return Err(DownloadError::InvalidManifest(
+                            "manifest catalog_public_key does not match expected trusted public key"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                verify_manifest_sig_with_key(self, &trusted_vk, sig_hex)
+            }
+            (Some(_), None) => Err(DownloadError::InvalidManifest(
+                "manifest is missing required catalog_signature for trusted public key verification"
+                    .to_owned(),
+            )),
+            (None, Some(sig_hex)) => {
+                let pk_hex = self.catalog_public_key.as_deref().ok_or_else(|| {
+                    DownloadError::InvalidManifest(
+                        "manifest has catalog_signature but is missing catalog_public_key"
+                            .to_owned(),
+                    )
+                })?;
+                let vk = verifying_key_from_hex(pk_hex).map_err(|err| {
+                    DownloadError::InvalidManifest(format!(
+                        "invalid manifest catalog_public_key: {err}"
+                    ))
+                })?;
+                verify_manifest_sig_with_key(self, &vk, sig_hex)
+            }
+            (None, None) => Ok(()),
+        }
+    }
+
     /// Builds a ready-to-boot [`Config`] targeting `dest_dir`.
     pub fn build_server_config(&self, dest_dir: &Path) -> Result<Config, DownloadError> {
+        self.build_server_config_portable(Some(dest_dir))
+    }
+
+    /// Builds a ready-to-boot [`Config`] using portable relative paths (`./packs`, `./data`,
+    /// `./models`) when `target_mount_dir` is `None`, or `<target_mount_dir>/{packs,data,models}`
+    /// when a specific target mount point (e.g. `/mnt/pergamon`) is supplied.
+    pub fn build_server_config_portable(
+        &self,
+        target_mount_dir: Option<&Path>,
+    ) -> Result<Config, DownloadError> {
         let mut cfg = Config {
             profile: self.profile,
             ..Config::default()
         };
-        cfg.storage.packs_dir = dest_dir.join("packs");
-        cfg.storage.data_dir = dest_dir.join("data");
-        cfg.storage.models_dir = dest_dir.join("models");
+        if let Some(root) = target_mount_dir {
+            cfg.storage.packs_dir = root.join("packs");
+            cfg.storage.data_dir = root.join("data");
+            cfg.storage.models_dir = root.join("models");
+        } else {
+            cfg.storage.packs_dir = PathBuf::from("./packs");
+            cfg.storage.data_dir = PathBuf::from("./data");
+            cfg.storage.models_dir = PathBuf::from("./models");
+        }
 
         if let Some(ref mk) = self.keeper {
             cfg.keeper.enabled = mk.enabled;
@@ -288,6 +395,179 @@ impl ArkManifest {
         cfg.validate()?;
         Ok(cfg)
     }
+}
+
+fn canonical_ark_manifest_payload(manifest: &ArkManifest) -> Vec<u8> {
+    let files_bencode: Vec<BencodeValue> = manifest
+        .files
+        .iter()
+        .map(|f| {
+            let mut m = BTreeMap::new();
+            m.insert(
+                b"id".to_vec(),
+                BencodeValue::Bytes(f.id.as_bytes().to_vec()),
+            );
+            m.insert(
+                b"kind".to_vec(),
+                BencodeValue::Bytes(f.kind.to_string().into_bytes()),
+            );
+            m.insert(
+                b"filename".to_vec(),
+                BencodeValue::Bytes(f.filename.as_bytes().to_vec()),
+            );
+            m.insert(
+                b"size_bytes".to_vec(),
+                BencodeValue::Int(i64::try_from(f.size_bytes).unwrap_or(i64::MAX)),
+            );
+            m.insert(
+                b"blake3".to_vec(),
+                BencodeValue::Bytes(f.blake3.to_ascii_lowercase().into_bytes()),
+            );
+            BencodeValue::Dict(m)
+        })
+        .collect();
+
+    let mut root = BTreeMap::new();
+    root.insert(
+        b"manifest_version".to_vec(),
+        BencodeValue::Int(i64::from(manifest.manifest_version)),
+    );
+    root.insert(
+        b"profile".to_vec(),
+        BencodeValue::Bytes(manifest.profile.to_string().into_bytes()),
+    );
+    root.insert(b"files".to_vec(), BencodeValue::List(files_bencode));
+
+    let encoded = bencode_encode(&BencodeValue::Dict(root));
+    let mut payload = Vec::with_capacity(ARK_MANIFEST_SIGNING_DOMAIN.len() + encoded.len());
+    payload.extend_from_slice(ARK_MANIFEST_SIGNING_DOMAIN);
+    payload.extend_from_slice(&encoded);
+    payload
+}
+
+fn verify_manifest_sig_with_key(
+    manifest: &ArkManifest,
+    vk: &ed25519_dalek::VerifyingKey,
+    sig_hex: &str,
+) -> Result<(), DownloadError> {
+    let sig_bytes = decode_hex_64(sig_hex)?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    let payload = canonical_ark_manifest_payload(manifest);
+    vk.verify_strict(&payload, &sig).map_err(|_| {
+        DownloadError::InvalidManifest("Ed25519 manifest signature verification failed".to_owned())
+    })
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex_64(hex: &str) -> Result<[u8; 64], DownloadError> {
+    let trimmed = hex.trim();
+    if trimmed.len() != 128 {
+        return Err(DownloadError::InvalidManifest(format!(
+            "invalid Ed25519 signature length: expected 128 hex chars, got {}",
+            trimmed.len()
+        )));
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = [0u8; 64];
+    for i in 0..64 {
+        let hi = decode_hex_nibble(bytes[i * 2])?;
+        let lo = decode_hex_nibble(bytes[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn decode_hex_nibble(b: u8) -> Result<u8, DownloadError> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(DownloadError::InvalidManifest(format!(
+            "invalid hex byte 0x{b:02X} in Ed25519 signature"
+        ))),
+    }
+}
+
+/// Validates a two-segment companion media filename (`<pack_stem>.media/<asset_filename>`).
+fn validate_safe_media_filename(id: &str, filename: &str) -> Result<(), DownloadError> {
+    let err = |reason: &str| DownloadError::InvalidFilename {
+        id: id.to_owned(),
+        filename: filename.to_owned(),
+        reason: reason.to_owned(),
+    };
+
+    if filename.contains('\\') || filename.contains('\0') {
+        return Err(err(
+            "media filename must not contain backslashes or NUL bytes",
+        ));
+    }
+
+    let mut segments = filename.split('/');
+    let (Some(dir_seg), Some(file_seg), None) = (segments.next(), segments.next(), segments.next())
+    else {
+        return Err(err(
+            "media filename must have exact two-segment form '<pack_stem>.media/<asset_filename>'",
+        ));
+    };
+
+    validate_safe_filename(id, dir_seg)?;
+    validate_safe_filename(id, file_seg)?;
+
+    if !dir_seg.ends_with(".media") || dir_seg.len() <= ".media".len() {
+        return Err(err(
+            "media directory segment must end with '.media' and have a non-empty pack stem",
+        ));
+    }
+
+    Ok(())
+}
+
+/// Validates a torrent reference: accepts an `http(s)://` URL or a safe relative `.torrent` filename.
+fn validate_torrent_ref(torrent: &str) -> Result<(), DownloadError> {
+    if strip_prefix_ascii_ci(torrent, "http://").is_some()
+        || strip_prefix_ascii_ci(torrent, "https://").is_some()
+    {
+        ParsedUrl::parse(torrent)?;
+        return Ok(());
+    }
+
+    let invalid = |reason: &str| DownloadError::InvalidUrl {
+        url: torrent.to_owned(),
+        reason: reason.to_owned(),
+    };
+
+    if torrent.is_empty()
+        || torrent.starts_with('-')
+        || torrent.contains(':')
+        || torrent.contains('\\')
+        || torrent.contains("..")
+        || torrent
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || !torrent.to_ascii_lowercase().ends_with(".torrent")
+    {
+        return Err(invalid(
+            "torrent must be an http(s):// URL or a safe relative .torrent filename",
+        ));
+    }
+
+    let comps_ok = Path::new(torrent)
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)));
+    let seg_count = torrent.split('/').count();
+    if !comps_ok || seg_count == 0 || seg_count > 2 {
+        return Err(invalid("unsafe relative .torrent path"));
+    }
+    Ok(())
 }
 
 /// Validates that `filename` is a single safe path segment without traversal or separators.
@@ -459,7 +739,18 @@ pub fn verify_manifest(
     manifest: &ArkManifest,
     dest_dir: &Path,
 ) -> Result<Vec<FileVerifyOutcome>, DownloadError> {
+    verify_manifest_with_key(manifest, dest_dir, None)
+}
+
+/// Verifies every file listed in `manifest` on `dest_dir` after validating the manifest and
+/// verifying its Ed25519 signature against `expected_public_key` when provided.
+pub fn verify_manifest_with_key(
+    manifest: &ArkManifest,
+    dest_dir: &Path,
+    expected_public_key: Option<&str>,
+) -> Result<Vec<FileVerifyOutcome>, DownloadError> {
     manifest.validate()?;
+    manifest.verify_signature(expected_public_key)?;
 
     let mut results = Vec::with_capacity(manifest.files.len());
     for entry in &manifest.files {
@@ -499,13 +790,32 @@ pub fn download_manifest(
 pub fn download_manifest_with_hook<F>(
     manifest: &ArkManifest,
     opts: &DownloadOptions,
-    mut on_file_complete: F,
+    on_file_complete: F,
 ) -> Result<DownloadReport, DownloadError>
 where
     F: FnMut(&FileDownloadOutcome),
 {
-    // Validate the entire manifest BEFORE touching the filesystem or network.
+    download_manifest_verified(manifest, opts, None, Some(&opts.dest_dir), on_file_complete)
+}
+
+/// Downloads and verifies every file in `manifest` after enforcing optional Ed25519 signature
+/// authentication (`expected_public_key`) and writing portable or mount-targeted `pergamon.toml`.
+///
+/// When `target_mount_dir` is `None`, the generated `pergamon.toml` uses portable relative
+/// `./packs`, `./data`, `./models` paths instead of baking the host machine's mount path.
+pub fn download_manifest_verified<F>(
+    manifest: &ArkManifest,
+    opts: &DownloadOptions,
+    expected_public_key: Option<&str>,
+    target_mount_dir: Option<&Path>,
+    mut on_progress: F,
+) -> Result<DownloadReport, DownloadError>
+where
+    F: FnMut(&FileDownloadOutcome),
+{
+    // Validate the entire manifest AND Ed25519 signature BEFORE touching filesystem or network.
     manifest.validate()?;
+    manifest.verify_signature(expected_public_key)?;
     if opts.timeout_secs == 0 {
         return Err(DownloadError::InvalidManifest(
             "timeout_secs must be greater than 0".to_owned(),
@@ -521,12 +831,12 @@ where
     let mut outcomes = Vec::with_capacity(manifest.files.len());
     for entry in &manifest.files {
         let outcome = download_manifest_file(entry, opts, timeout)?;
-        on_file_complete(&outcome);
+        on_progress(&outcome);
         outcomes.push(outcome);
     }
 
     let config_written = if opts.write_config {
-        let cfg = manifest.build_server_config(&opts.dest_dir)?;
+        let cfg = manifest.build_server_config_portable(target_mount_dir)?;
         let rendered = cfg.to_toml_pretty()?;
         let config_path = opts.dest_dir.join(DEFAULT_CONFIG_FILENAME);
         write_atomic_file(&config_path, rendered.as_bytes())?;
@@ -597,12 +907,9 @@ fn download_manifest_file(
     if opts.prefer_torrent_cmd {
         let bt_source = entry.torrent.as_deref().or(entry.magnet.as_deref());
         if let Some(source) = bt_source {
-            match try_torrent_command(source, &part_path, entry, timeout) {
+            match try_torrent_command(source, &dest_path, entry, timeout) {
                 Ok(outcome) => return Ok(outcome),
                 Err(err) => {
-                    if should_discard_part_on_error(&err) {
-                        let _ = fs::remove_file(&part_path);
-                    }
                     failures.push(format!("torrent({source}): {err}"));
                 }
             }
@@ -1012,7 +1319,7 @@ fn download_http_url(
         let response = read_http_response_head(&mut reader, &current_url.raw)?;
 
         match response.status {
-            301 | 302 | 307 | 308 => {
+            301 | 302 | 303 | 307 | 308 => {
                 if redirect_count == MAX_REDIRECTS {
                     return Err(DownloadError::TooManyRedirects {
                         url: current_url.raw,
@@ -1604,14 +1911,10 @@ fn run_curl_once(
         })
     })?;
 
-    let stderr_handle = child.stderr.take().map(|mut stderr| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let mut limited = (&mut stderr).take(16 * 1024);
-            let _ = limited.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).trim().to_owned()
-        })
-    });
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|stderr| std::thread::spawn(move || drain_bounded_stderr(stderr, 16 * 1024)));
 
     let mut part_file = if initial_offset > 0 {
         OpenOptions::new()
@@ -1698,31 +2001,154 @@ fn run_curl_once(
     })
 }
 
+/// RAII cleanup guard for an isolated `aria2c` staging directory.
+struct Aria2StagingDirGuard {
+    path: PathBuf,
+}
+
+impl Aria2StagingDirGuard {
+    fn create(parent: &Path, entry_id: &str) -> Result<Self, DownloadError> {
+        let safe_id: String = entry_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(32)
+            .collect();
+        let pid = std::process::id();
+        let seq = ARIA2_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = parent.join(format!(".aria2-tmp-{safe_id}-{pid}-{seq}"));
+        fs::create_dir_all(&dir)?;
+        Ok(Self { path: dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Aria2StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Reads up to `max_bytes` from a child stderr stream for diagnostic reporting and drains
+/// any remaining bytes into `io::sink()` so the child process never receives `SIGPIPE`/`EPIPE`.
+fn drain_bounded_stderr<R: Read>(mut stderr: R, max_bytes: u64) -> String {
+    let mut buf = Vec::new();
+    {
+        let mut limited = (&mut stderr).take(max_bytes);
+        let _ = limited.read_to_end(&mut buf);
+    }
+    let _ = io::copy(&mut stderr, &mut io::sink());
+    String::from_utf8_lossy(&buf).trim().to_owned()
+}
+
+/// Finds the single regular downloaded file inside an isolated `aria2c` staging directory,
+/// rejecting symlinks, subdirectories, empty directories, or multi-file torrent trees
+/// (while ignoring non-symlink `*.aria2` control files if present).
+fn find_single_staged_regular_file(
+    staging_dir: &Path,
+    source: &str,
+) -> Result<PathBuf, DownloadError> {
+    let mut found: Option<PathBuf> = None;
+    for item in fs::read_dir(staging_dir)? {
+        let item = item?;
+        let path = item.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(DownloadError::HttpProtocol {
+                url: source.to_owned(),
+                reason: format!(
+                    "aria2c staging directory contained symlink '{}'",
+                    path.display()
+                ),
+            });
+        }
+        if meta.is_dir() {
+            return Err(DownloadError::HttpProtocol {
+                url: source.to_owned(),
+                reason: format!(
+                    "aria2c produced multi-file directory '{}' instead of a single file",
+                    path.display()
+                ),
+            });
+        }
+        if !meta.is_file() {
+            return Err(DownloadError::HttpProtocol {
+                url: source.to_owned(),
+                reason: format!(
+                    "aria2c produced non-regular filesystem entry '{}'",
+                    path.display()
+                ),
+            });
+        }
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("aria2"))
+        {
+            continue;
+        }
+        if found.is_some() {
+            return Err(DownloadError::HttpProtocol {
+                url: source.to_owned(),
+                reason: "aria2c produced multiple files in staging directory".to_owned(),
+            });
+        }
+        found = Some(path);
+    }
+
+    found.ok_or_else(|| DownloadError::HttpProtocol {
+        url: source.to_owned(),
+        reason: "aria2c completed without writing any file in staging directory".to_owned(),
+    })
+}
+
 fn try_torrent_command(
     source: &str,
-    part_path: &Path,
+    dest_path: &Path,
     entry: &ManifestFile,
     timeout: Duration,
 ) -> Result<FileDownloadOutcome, DownloadError> {
     if source.starts_with("magnet:?") {
         validate_magnet_uri(source)?;
-    } else {
+    } else if strip_prefix_ascii_ci(source, "http://").is_some()
+        || strip_prefix_ascii_ci(source, "https://").is_some()
+    {
         ParsedUrl::parse(source)?;
+    } else {
+        validate_torrent_ref(source)?;
+        if !Path::new(source).is_file() {
+            return Err(DownloadError::HttpProtocol {
+                url: source.to_owned(),
+                reason: format!("local .torrent file '{source}' does not exist"),
+            });
+        }
     }
 
-    let parent = part_path.parent().ok_or_else(|| {
-        DownloadError::InvalidManifest("destination part path has no parent directory".to_owned())
+    let parent = dest_path.parent().ok_or_else(|| {
+        DownloadError::InvalidManifest("destination path has no parent directory".to_owned())
     })?;
-    let part_name = part_path.file_name().ok_or_else(|| {
-        DownloadError::InvalidManifest("destination part path has no filename".to_owned())
-    })?;
+    let staging = Aria2StagingDirGuard::create(parent, &entry.id)?;
 
-    let timeout_str = timeout.as_secs().max(1).to_string();
-    let initial_len = part_path.metadata().map(|m| m.len()).unwrap_or(0);
+    let timeout_secs = timeout.as_secs().max(1);
+    let timeout_str = timeout_secs.to_string();
+    let bt_stop_timeout = format!("--bt-stop-timeout={timeout_secs}");
 
-    let output = Command::new("aria2c")
+    let mut child = Command::new("aria2c")
         .args([
+            "--no-conf=true",
+            "--follow-torrent=mem",
+            "--bt-save-metadata=false",
+            "--auto-save-interval=0",
             "--seed-time=0",
+            "--max-overall-upload-limit=1K",
             "--continue=true",
             "--allow-overwrite=true",
             "--file-allocation=none",
@@ -1730,47 +2156,41 @@ fn try_torrent_command(
             &timeout_str,
             "--timeout",
             &timeout_str,
+            &bt_stop_timeout,
             "--dir",
         ])
-        .arg(parent)
-        .arg("--out")
-        .arg(part_name)
+        .arg(staging.path())
         .arg("--")
         .arg(source)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .output()
+        .spawn()
         .map_err(|err| DownloadError::HttpProtocol {
             url: source.to_owned(),
             reason: format!("aria2c unavailable: {err}"),
         })?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        std::thread::spawn(move || drain_bounded_stderr(stderr, MAX_ARIA2_STDERR_BYTES))
+    });
+
+    let status = child.wait()?;
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if !status.success() {
         return Err(DownloadError::HttpProtocol {
             url: source.to_owned(),
-            reason: format!("aria2c exited with {}: {stderr}", output.status),
+            reason: format!("aria2c exited with {status}: {stderr}"),
         });
     }
 
-    let dest_path = entry.dest_path(parent.parent().unwrap_or(parent))?;
-    let final_len = fs::metadata(part_path)?.len();
-    let resumed = initial_len > 0 && final_len >= initial_len;
-    let bytes_downloaded = if resumed {
-        final_len.saturating_sub(initial_len)
-    } else {
-        final_len
-    };
+    let staged_file = find_single_staged_regular_file(staging.path(), source)?;
+    let final_len = fs::metadata(&staged_file)?.len();
 
-    verify_and_promote_part(
-        entry,
-        source,
-        part_path,
-        &dest_path,
-        resumed,
-        bytes_downloaded,
-    )
+    verify_and_promote_part(entry, source, &staged_file, dest_path, false, final_len)
 }
 
 #[cfg(test)]
@@ -2119,6 +2539,8 @@ mod tests {
                 model: Some("qwen.gguf".to_owned()),
                 timeout_secs: Some(90),
             }),
+            catalog_public_key: None,
+            catalog_signature: None,
             files: vec![
                 ManifestFile {
                     id: "hesperian".to_owned(),
@@ -2238,6 +2660,8 @@ mod tests {
             languages: vec![],
             regions: vec![],
             keeper: None,
+            catalog_public_key: None,
+            catalog_signature: None,
             files: vec![ManifestFile {
                 id: "med".to_owned(),
                 kind: ManifestFileKind::Pack,
@@ -2304,6 +2728,8 @@ mod tests {
             languages: vec![],
             regions: vec![],
             keeper: None,
+            catalog_public_key: None,
+            catalog_signature: None,
             files: vec![ManifestFile {
                 id: "no-range".to_owned(),
                 kind: ManifestFileKind::Pack,
@@ -2366,6 +2792,8 @@ mod tests {
             languages: vec![],
             regions: vec![],
             keeper: None,
+            catalog_public_key: None,
+            catalog_signature: None,
             files: vec![ManifestFile {
                 id: "core-pack".to_owned(),
                 kind: ManifestFileKind::Pack,
@@ -2423,6 +2851,8 @@ mod tests {
             languages: vec![],
             regions: vec![],
             keeper: None,
+            catalog_public_key: None,
+            catalog_signature: None,
             files: vec![ManifestFile {
                 id: "tampered".to_owned(),
                 kind: ManifestFileKind::Pack,
@@ -2469,6 +2899,8 @@ mod tests {
             languages: vec![],
             regions: vec![],
             keeper: None,
+            catalog_public_key: None,
+            catalog_signature: None,
             files: vec![ManifestFile {
                 id: "cached".to_owned(),
                 kind: ManifestFileKind::Pack,
@@ -2524,6 +2956,8 @@ mod tests {
                 languages: vec![],
                 regions: vec![],
                 keeper: None,
+                catalog_public_key: None,
+                catalog_signature: None,
                 files: vec![ManifestFile {
                     id: "evil".to_owned(),
                     kind: ManifestFileKind::Pack,
@@ -2580,6 +3014,8 @@ mod tests {
             languages: vec![],
             regions: vec![],
             keeper: None,
+            catalog_public_key: None,
+            catalog_signature: None,
             files: vec![ManifestFile {
                 id: "chunked".to_owned(),
                 kind: ManifestFileKind::Pack,
@@ -2861,6 +3297,8 @@ magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
             languages: vec![],
             regions: vec![],
             keeper: None,
+            catalog_public_key: None,
+            catalog_signature: None,
             files: vec![ManifestFile {
                 id: "flaky".to_owned(),
                 kind: ManifestFileKind::Pack,
@@ -3012,6 +3450,8 @@ magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
                 languages: vec![],
                 regions: vec![],
                 keeper: None,
+                catalog_public_key: None,
+                catalog_signature: None,
                 files: vec![ManifestFile {
                     id: format!("oversized-{label}"),
                     kind: ManifestFileKind::Pack,
@@ -3069,6 +3509,227 @@ magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
             sink.len() <= expected_size,
             "sink received {} bytes, exceeding size_bytes={expected_size}",
             sink.len()
+        );
+    }
+
+    #[test]
+    fn media_manifest_entries_validate_two_segment_paths_and_download() {
+        let clip_bytes = make_payload(12_345, 0x51);
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/videos.media/clip.mp4".to_owned(),
+            MockRoute::Bytes {
+                data: clip_bytes.clone(),
+                support_range: true,
+            },
+        );
+        let server = MockHttpServer::start(routes);
+
+        // Reject invalid media paths before any I/O.
+        for bad in [
+            "clip.mp4",
+            "notmedia/clip.mp4",
+            ".media/clip.mp4",
+            "videos.media/sub/clip.mp4",
+            "../videos.media/clip.mp4",
+            "videos.media/../clip.mp4",
+            "videos.media\\clip.mp4",
+        ] {
+            let entry = ManifestFile {
+                id: "bad-media".to_owned(),
+                kind: ManifestFileKind::Media,
+                filename: bad.to_owned(),
+                size_bytes: clip_bytes.len() as u64,
+                blake3: blake3_hex(&clip_bytes),
+                urls: vec![server.url("/videos.media/clip.mp4")],
+                torrent: None,
+                magnet: None,
+            };
+            assert!(
+                matches!(entry.validate(), Err(DownloadError::InvalidFilename { .. })),
+                "expected InvalidFilename for '{bad}'"
+            );
+        }
+
+        let tmp = TempDir::new("media-dl");
+        let manifest = ArkManifest {
+            manifest_version: 1,
+            profile: HardwareProfile::Pi3,
+            storage_budget_gb: None,
+            media_tier: None,
+            languages: vec![],
+            regions: vec![],
+            keeper: None,
+            catalog_public_key: None,
+            catalog_signature: None,
+            files: vec![ManifestFile {
+                id: "clip-1".to_owned(),
+                kind: ManifestFileKind::Media,
+                filename: "videos.media/clip.mp4".to_owned(),
+                size_bytes: clip_bytes.len() as u64,
+                blake3: blake3_hex(&clip_bytes),
+                urls: vec![server.url("/videos.media/clip.mp4")],
+                torrent: None,
+                magnet: None,
+            }],
+        };
+
+        let opts = DownloadOptions::new(tmp.path.clone());
+        let report = download_manifest(&manifest, &opts).expect("media download succeeds");
+        assert_eq!(
+            report.outcomes[0].dest_path,
+            tmp.path.join("packs/videos.media/clip.mp4")
+        );
+        assert_eq!(
+            fs::read(tmp.path.join("packs/videos.media/clip.mp4")).unwrap(),
+            clip_bytes
+        );
+    }
+
+    #[test]
+    fn ed25519_signed_manifest_verification_and_portable_config() {
+        use crate::publish::{generate_signing_keypair, signing_key_from_hex};
+
+        let payload = make_payload(8192, 0x3A);
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/signed.perg".to_owned(),
+            MockRoute::Redirect {
+                status: 303,
+                location: "/real/signed.perg".to_owned(),
+            },
+        );
+        routes.insert(
+            "/real/signed.perg".to_owned(),
+            MockRoute::Bytes {
+                data: payload.clone(),
+                support_range: true,
+            },
+        );
+        let server = MockHttpServer::start(routes);
+
+        let kp = generate_signing_keypair();
+        let sk = signing_key_from_hex(&kp.signing_key_hex).expect("signing key");
+        let other_kp = generate_signing_keypair();
+
+        let mut manifest = ArkManifest {
+            manifest_version: 1,
+            profile: HardwareProfile::Pi4,
+            storage_budget_gb: None,
+            media_tier: None,
+            languages: vec!["en".to_owned()],
+            regions: vec![],
+            keeper: Some(ManifestKeeperConfig {
+                enabled: true,
+                tier: Some(KeeperTier::Tier2),
+                endpoint: None,
+                model: Some("qwen.gguf".to_owned()),
+                timeout_secs: None,
+            }),
+            catalog_public_key: None,
+            catalog_signature: None,
+            files: vec![ManifestFile {
+                id: "signed-pack".to_owned(),
+                kind: ManifestFileKind::Pack,
+                filename: "signed.perg".to_owned(),
+                size_bytes: payload.len() as u64,
+                blake3: blake3_hex(&payload),
+                urls: vec![server.url("/signed.perg")],
+                torrent: Some("signed.perg.torrent".to_owned()),
+                magnet: None,
+            }],
+        };
+
+        // Unsigned manifest rejected when trusted public key is supplied (zero network I/O).
+        let tmp_fail = TempDir::new("unsigned-reject");
+        let opts_fail = DownloadOptions::new(tmp_fail.path.clone());
+        assert!(
+            download_manifest_verified(
+                &manifest,
+                &opts_fail,
+                Some(&kp.verifying_key_hex),
+                None,
+                |_| {}
+            )
+            .is_err()
+        );
+        assert_eq!(server.requests(), 0);
+
+        // Sign and verify with matching key + portable relative paths + 303 redirect.
+        sign_ark_manifest(&mut manifest, &sk);
+        manifest
+            .verify_signature(Some(&kp.verifying_key_hex))
+            .expect("valid signature");
+        assert!(
+            manifest
+                .verify_signature(Some(&other_kp.verifying_key_hex))
+                .is_err()
+        );
+
+        let tmp = TempDir::new("signed-ok");
+        let opts = DownloadOptions::new(tmp.path.clone());
+        let report =
+            download_manifest_verified(&manifest, &opts, Some(&kp.verifying_key_hex), None, |_| {})
+                .expect("signed download with 303 redirect succeeds");
+
+        let cfg_path = report.config_written.expect("config written");
+        let cfg = Config::from_file(&cfg_path).expect("parse generated config");
+        assert_eq!(cfg.storage.packs_dir, PathBuf::from("./packs"));
+        assert_eq!(cfg.storage.data_dir, PathBuf::from("./data"));
+        assert_eq!(cfg.storage.models_dir, PathBuf::from("./models"));
+        assert_eq!(
+            cfg.keeper.endpoint.as_deref(),
+            Some("http://127.0.0.1:11434")
+        );
+
+        // verify_manifest_with_key passes on disk with matching key and fails on tamper.
+        let outcomes = verify_manifest_with_key(&manifest, &tmp.path, Some(&kp.verifying_key_hex))
+            .expect("verify with key");
+        assert!(matches!(outcomes[0].status, VerifyStatus::Verified { .. }));
+
+        let mut tampered = manifest.clone();
+        tampered.files[0].size_bytes += 1;
+        assert!(
+            tampered
+                .verify_signature(Some(&kp.verifying_key_hex))
+                .is_err()
+        );
+        assert!(tampered.verify_signature(None).is_err());
+    }
+
+    #[test]
+    fn aria2_staging_helper_accepts_single_regular_file_and_rejects_multi_or_dir() {
+        let tmp = TempDir::new("aria2-staging");
+
+        // Empty dir rejected.
+        assert!(find_single_staged_regular_file(&tmp.path, "magnet:?xt=urn:btih:0").is_err());
+
+        // Single regular file accepted (even alongside a trailing .aria2 control file).
+        let file1 = tmp.path.join("pack.perg");
+        fs::write(&file1, b"ok").unwrap();
+        fs::write(tmp.path.join("pack.perg.aria2"), b"ctrl").unwrap();
+        let found = find_single_staged_regular_file(&tmp.path, "magnet:?xt=urn:btih:0")
+            .expect("single file ok");
+        assert_eq!(found, file1);
+
+        // Second file rejected.
+        fs::write(tmp.path.join("extra.bin"), b"extra").unwrap();
+        assert!(find_single_staged_regular_file(&tmp.path, "magnet:?xt=urn:btih:0").is_err());
+
+        // Subdirectory rejected.
+        let tmp_dir = TempDir::new("aria2-staging-dir");
+        fs::create_dir_all(tmp_dir.path.join("nested")).unwrap();
+        assert!(find_single_staged_regular_file(&tmp_dir.path, "magnet:?xt=urn:btih:0").is_err());
+
+        // drain_bounded_stderr captures at most cap bytes AND drains the full stream to EOF.
+        let big = vec![b'x'; 40_000];
+        let mut cursor = io::Cursor::new(big.as_slice());
+        let captured = drain_bounded_stderr(&mut cursor, 16 * 1024);
+        assert_eq!(captured.len(), 16 * 1024);
+        assert_eq!(
+            cursor.position() as usize,
+            big.len(),
+            "stderr stream must be completely drained to prevent child SIGPIPE"
         );
     }
 }

@@ -29,8 +29,8 @@ const CHUNK_SIZE: usize = 64 * 1024;
 /// Zstd compression level for [`ColdCodec::ZstdMax`].
 const COLD_ZSTD_LEVEL: i32 = 22;
 
-/// Zstd long-distance matching window log (2^27 = 128 MiB) for [`ColdCodec::ZstdMax`].
-const COLD_ZSTD_WINDOW_LOG: u32 = 27;
+/// Zstd long-distance matching window log (2^25 = 32 MiB) for [`ColdCodec::ZstdMax`].
+const COLD_ZSTD_WINDOW_LOG: u32 = 25;
 
 /// Reserved codec ID for future LZMA2 support.
 const CODEC_ID_LZMA2: u8 = 2;

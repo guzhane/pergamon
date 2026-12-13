@@ -1,8 +1,9 @@
 # Pergamon example configuration
 # Copy to `pergamon.toml` in your working directory or pass via `--config <path>`.
 # Environment overrides: PERGAMON_PROFILE, PERGAMON_BIND, PERGAMON_PORT,
-# PERGAMON_PACKS_DIR, PERGAMON_DATA_DIR, PERGAMON_MODELS_DIR,
-# PERGAMON_KEEPER_ENABLED, PERGAMON_KEEPER_ENDPOINT, PERGAMON_KEEPER_MODEL.
+# PERGAMON_ADMIN_TOKEN, PERGAMON_PACKS_DIR, PERGAMON_DATA_DIR, PERGAMON_MODELS_DIR,
+# PERGAMON_KEEPER_ENABLED, PERGAMON_KEEPER_TIER, PERGAMON_KEEPER_ENDPOINT,
+# PERGAMON_KEEPER_MODEL, PERGAMON_KEEPER_EMBEDDING_ENDPOINT, PERGAMON_KEEPER_EMBEDDING_MODEL.
 
 # Hardware profile presets:
 #   "pi-zero" -> 1 thread,  1 MiB SQLite cache,  2 MiB block LRU,  6 open packs, tier0
@@ -17,6 +18,8 @@ bind = "0.0.0.0"
 port = 8080
 # Optional override for profile worker thread count:
 # worker_threads = 2
+# Optional shared secret token gating /admin/* routes (recommended for hotspot/appliance deployments):
+# admin_token = "change-me-to-a-long-random-token"
 
 [storage]
 packs_dir = "./packs"
@@ -33,6 +36,9 @@ enabled = false
 # tier = "tier2"
 # endpoint = "http://127.0.0.1:11434"
 # model = "qwen2.5:1.5b"
+# Optional dedicated embedding endpoint & model for Tier 3/4 hybrid semantic search:
+# embedding_endpoint = "http://127.0.0.1:11435"
+# embedding_model = "bge-small-en-v1.5"
 timeout_secs = 60
 
 # Quick-access survival strip rendered on the Pergamon home page.
