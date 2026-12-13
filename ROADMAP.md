@@ -361,7 +361,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 - **Priority**: `P0` · **Size**: `L` · **Depends on**: `PGM-701`, `PGM-703`, `PGM-706`
 - **Scope**: Enforce zero-buffering CSRF protection, global CSP/`nosniff`, and optional `[server] admin_token` auth; upgrade `PackRegistry` to catalog all packs behind a bounded LRU `PackReader` pool + `SharedBlockCache`; offload sync I/O via `spawn_blocking`; stream `/upload` (with HTTP `206` `/uploads/{id}/raw`) and `/admin/sync/*`; inline base64 diagrams in field-sheet exports; add captive-portal probe redirects, `/admin` disk usage, and E-Ink/typography fixes.
 
-### `[ ]` PGM-708 — `pergamon build-vec` CLI Builder, Redacted `config show`, `pergamon-get` Ed25519 Flags & End-to-End Tests
+### `[x]` PGM-708 — `pergamon build-vec` CLI Builder, Redacted `config show`, `pergamon-get` Ed25519 Flags & End-to-End Tests
 - **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-701`, `PGM-705`, `PGM-707`
 - **Scope**: Redact `admin_token` in `pergamon config show`, add `pergamon build-vec` CLI subcommand to generate verified `.perg-vec` sidecars against local `/v1/embeddings` servers, and wire `--public-key` and `--target-mount` flags into `pergamon-get` with end-to-end integration tests.
 

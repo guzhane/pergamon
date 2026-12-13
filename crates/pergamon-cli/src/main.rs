@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use pergamon_build::builder::{BuildOptions, BuildStats};
+use pergamon_build::distill::distill_html;
 use pergamon_build::folder::build_folder_pack;
 use pergamon_build::gutenberg::build_gutenberg_pack;
 use pergamon_build::manuals::build_manuals_pack;
@@ -13,18 +14,28 @@ use pergamon_build::maps::build_maps_pack;
 use pergamon_build::stackexchange::build_stackexchange_pack;
 use pergamon_build::video::build_video_pack;
 use pergamon_build::wikipedia::build_wikipedia_pack;
-use pergamon_core::config::{Config, HardwareProfile};
+use pergamon_core::config::{Config, HardwareProfile, KeeperTier};
 use pergamon_core::library::LibraryDb;
 use pergamon_core::library::sync::{ExportOptions, default_source_node, peek_delta_blake3_hex};
 use pergamon_core::pack::cold::{ColdCodec, pack_cold, unpack_cold};
-use pergamon_core::pack::types::{MediaTier, PackMetaInput};
+use pergamon_core::pack::reader::PackReader;
+use pergamon_core::pack::schema as pack_schema;
+use pergamon_core::pack::types::{ContentFormat, DocumentRecord, MediaTier, PackMetaInput};
 use pergamon_core::pack::verify::verify_pack;
 use pergamon_core::pack::writer::SolidBlockConfig;
 use pergamon_core::publish::{
     DEFAULT_PIECE_LENGTH, PublishOptions, generate_signing_keypair, publish_directory,
     signing_key_from_hex,
 };
+use pergamon_core::vec_sidecar::{MAX_DIM, MIN_DIM, VecSidecarReader, VecSidecarWriter};
+use pergamon_server::keeper::client::KeeperClient;
 use tracing_subscriber::EnvFilter;
+
+const DEFAULT_VEC_CHUNK_WORDS: usize = 180;
+const DEFAULT_VEC_BATCH_SIZE: usize = 16;
+const VEC_DOC_PAGE_SIZE: i64 = 256;
+const MAX_VEC_TOKEN_CHARS: usize = 128;
+const MAX_VEC_CHUNK_CHARS: usize = 4096;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -56,6 +67,8 @@ enum Commands {
         #[command(subcommand)]
         source: BuildSource,
     },
+    /// Build a quantized .perg-vec embedding sidecar for a .perg pack (Tier 3/4 hybrid search).
+    BuildVec(BuildVecArgs),
     /// Export or import offline sneakernet .perg-delta sync bundles.
     Sync {
         #[command(subcommand)]
@@ -131,6 +144,33 @@ struct UnpackColdArgs {
     /// Output .perg pack file path.
     #[arg(long, value_name = "OUT.perg")]
     output: PathBuf,
+}
+
+#[derive(Args, Debug, Clone)]
+struct BuildVecArgs {
+    /// Input .perg pack file path.
+    #[arg(long, value_name = "PACK.perg")]
+    pack: PathBuf,
+
+    /// Output .perg-vec sidecar file path (defaults to replacing .perg with .perg-vec).
+    #[arg(long, value_name = "PACK.perg-vec")]
+    output: Option<PathBuf>,
+
+    /// OpenAI-compatible HTTP embeddings endpoint (e.g. http://127.0.0.1:11434).
+    #[arg(long, value_name = "HTTP_URL")]
+    endpoint: String,
+
+    /// Embedding model identifier sent to /v1/embeddings and recorded in the sidecar header.
+    #[arg(long, value_name = "MODEL")]
+    model: String,
+
+    /// Maximum number of words per chunk.
+    #[arg(long, default_value_t = DEFAULT_VEC_CHUNK_WORDS, value_name = "WORDS")]
+    chunk_words: usize,
+
+    /// Number of text chunks sent per /v1/embeddings batch request.
+    #[arg(long, default_value_t = DEFAULT_VEC_BATCH_SIZE, value_name = "N")]
+    batch_size: usize,
 }
 
 #[derive(Subcommand, Debug)]
@@ -318,17 +358,22 @@ fn init_tracing() {
         .try_init();
 }
 
-fn print_resolved_config(cfg: &Config) -> Result<(), Box<dyn std::error::Error>> {
-    println!("# Effective hardware profile: {}", cfg.profile);
-    println!(
-        "# Effective worker_threads={}, sqlite_cache_kb={}, block_lru_mb={}, max_open_packs={}, keeper_tier={}",
+fn format_resolved_config(cfg: &Config) -> Result<String, Box<dyn std::error::Error>> {
+    let header = format!(
+        "# Effective hardware profile: {}\n# Effective worker_threads={}, sqlite_cache_kb={}, block_lru_mb={}, max_open_packs={}, keeper_tier={}\n",
+        cfg.profile,
         cfg.effective_worker_threads(),
         cfg.effective_sqlite_cache_kb(),
         cfg.effective_block_lru_mb(),
         cfg.effective_max_open_packs(),
         cfg.effective_keeper_tier(),
     );
-    print!("{}", cfg.to_toml_pretty()?);
+    let body = cfg.to_toml_redacted()?;
+    Ok(format!("{header}{body}"))
+}
+
+fn print_resolved_config(cfg: &Config) -> Result<(), Box<dyn std::error::Error>> {
+    print!("{}", format_resolved_config(cfg)?);
     Ok(())
 }
 
@@ -643,6 +688,419 @@ fn run_unpack_cold(args: UnpackColdArgs) -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BuildVecReport {
+    pack_id: String,
+    model: String,
+    dim: usize,
+    docs_indexed: usize,
+    chunks_written: usize,
+    output_path: PathBuf,
+}
+
+fn default_vec_output_path(pack_path: &Path) -> PathBuf {
+    if pack_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("perg"))
+    {
+        pack_path.with_extension("perg-vec")
+    } else {
+        let mut os = pack_path.as_os_str().to_os_string();
+        os.push(".perg-vec");
+        PathBuf::from(os)
+    }
+}
+
+fn collapse_whitespace(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for word in input.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+fn extract_document_text(doc: &DocumentRecord, body_bytes: &[u8]) -> String {
+    let raw_body = String::from_utf8_lossy(body_bytes);
+    let body_plain = match doc.content_format {
+        ContentFormat::Html | ContentFormat::PdfRef | ContentFormat::VideoRef => {
+            distill_html(&raw_body).plain_text
+        }
+        ContentFormat::Markdown => collapse_whitespace(&raw_body),
+    };
+    let body_trimmed = body_plain.trim();
+    let title = doc.title.trim();
+
+    if !body_trimmed.is_empty() {
+        if !title.is_empty() && !starts_with_ascii_case_insensitive(body_trimmed, title) {
+            format!("{title}\n{body_trimmed}")
+        } else {
+            body_trimmed.to_owned()
+        }
+    } else if let Some(summary) = doc
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !title.is_empty() && !starts_with_ascii_case_insensitive(summary, title) {
+            format!("{title}\n{summary}")
+        } else {
+            summary.to_owned()
+        }
+    } else {
+        title.to_owned()
+    }
+}
+
+fn starts_with_ascii_case_insensitive(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &s[..byte_idx],
+        None => s,
+    }
+}
+
+fn chunk_text(text: &str, chunk_words: usize) -> Vec<String> {
+    if chunk_words == 0 {
+        return Vec::new();
+    }
+
+    let max_chunk_chars = chunk_words
+        .saturating_mul(16)
+        .clamp(MAX_VEC_TOKEN_CHARS, MAX_VEC_CHUNK_CHARS);
+
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut words_in_chunk = 0usize;
+    let mut chars_in_chunk = 0usize;
+
+    for raw_tok in text.split_whitespace() {
+        let tok = truncate_chars(raw_tok, MAX_VEC_TOKEN_CHARS);
+        if tok.is_empty() {
+            continue;
+        }
+        let tok_chars = tok.chars().count();
+
+        if !current.is_empty()
+            && (words_in_chunk >= chunk_words || chars_in_chunk + 1 + tok_chars > max_chunk_chars)
+        {
+            chunks.push(std::mem::take(&mut current));
+            words_in_chunk = 0;
+            chars_in_chunk = 0;
+        }
+
+        if !current.is_empty() {
+            current.push(' ');
+            chars_in_chunk += 1;
+        }
+        current.push_str(tok);
+        words_in_chunk += 1;
+        chars_in_chunk += tok_chars;
+    }
+
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+
+    chunks
+}
+
+fn normalize_model_name(raw: &str) -> String {
+    let basename = raw
+        .trim()
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or("");
+    let mut s = basename.to_ascii_lowercase();
+    loop {
+        if let Some(stripped) = s.strip_suffix(".gguf") {
+            s = stripped.to_owned();
+        } else if let Some(stripped) = s.strip_suffix(":latest") {
+            s = stripped.to_owned();
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn validate_embedding_vec(
+    doc_id: i64,
+    chunk_idx: u16,
+    vec: &[f32],
+    expected_dim: Option<usize>,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let dim = vec.len();
+    if !(MIN_DIM..=MAX_DIM).contains(&dim) {
+        return Err(format!(
+            "embedding dimension {dim} for doc_id={doc_id} chunk={chunk_idx} is out of supported range {MIN_DIM}..={MAX_DIM}"
+        )
+        .into());
+    }
+    if let Some(expected) = expected_dim
+        && dim != expected
+    {
+        return Err(format!(
+            "embedding dimension mismatch for doc_id={doc_id} chunk={chunk_idx}: expected {expected}, got {dim}"
+        )
+        .into());
+    }
+    if !vec.iter().all(|v| v.is_finite()) {
+        return Err(format!(
+            "embedding for doc_id={doc_id} chunk={chunk_idx} contains non-finite (NaN/Inf) value"
+        )
+        .into());
+    }
+    let max_abs = vec.iter().copied().map(f32::abs).fold(0.0_f32, f32::max);
+    if max_abs == 0.0 || (max_abs / 127.0) == 0.0 {
+        return Err(
+            format!("embedding for doc_id={doc_id} chunk={chunk_idx} has zero norm").into(),
+        );
+    }
+    Ok(dim)
+}
+
+async fn flush_embedding_batch(
+    client: &KeeperClient,
+    model: &str,
+    pending: &mut Vec<(i64, u16, String)>,
+    writer: &mut Option<VecSidecarWriter>,
+    expected_dim: &mut Option<usize>,
+    chunks_written: &mut usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+
+    let inputs: Vec<String> = pending.iter().map(|(_, _, text)| text.clone()).collect();
+    let (model_used, embeddings) = client
+        .embed(&inputs)
+        .await
+        .map_err(|err| format!("embedding request failed: {err}"))?;
+
+    if normalize_model_name(&model_used) != normalize_model_name(model) {
+        return Err(format!(
+            "embedding server reported model '{model_used}', which does not match requested --model '{model}'"
+        )
+        .into());
+    }
+
+    if embeddings.len() != pending.len() {
+        return Err(format!(
+            "embedding response count mismatch: expected {}, got {}",
+            pending.len(),
+            embeddings.len()
+        )
+        .into());
+    }
+
+    for ((doc_id, chunk_idx, excerpt), vec) in pending.drain(..).zip(embeddings) {
+        let dim = validate_embedding_vec(doc_id, chunk_idx, &vec, *expected_dim)?;
+        if expected_dim.is_none() {
+            *expected_dim = Some(dim);
+        }
+        let sidecar = writer.get_or_insert_with(|| VecSidecarWriter::new(dim, model));
+        sidecar.add_embedding(doc_id, chunk_idx, &excerpt, &vec)?;
+        *chunks_written += 1;
+    }
+
+    Ok(())
+}
+
+async fn build_vec_sidecar(
+    args: &BuildVecArgs,
+) -> Result<BuildVecReport, Box<dyn std::error::Error>> {
+    if args.chunk_words == 0 {
+        return Err("--chunk-words must be at least 1".into());
+    }
+    if args.batch_size == 0 {
+        return Err("--batch-size must be at least 1".into());
+    }
+
+    let model = args.model.trim().to_owned();
+    if model.is_empty() {
+        return Err("--model must not be empty".into());
+    }
+    if model.len() > usize::from(u16::MAX) {
+        return Err(format!("--model exceeds maximum length of {} bytes", u16::MAX).into());
+    }
+    if normalize_model_name(&model).is_empty() {
+        return Err(
+            format!("invalid --model '{model}': normalized model identifier is empty").into(),
+        );
+    }
+
+    let endpoint = args.endpoint.trim().to_owned();
+    let mut cfg = Config::default();
+    cfg.keeper.enabled = true;
+    cfg.keeper.tier = Some(KeeperTier::Tier3);
+    cfg.keeper.endpoint = Some(endpoint.clone());
+    cfg.keeper.embedding_endpoint = Some(endpoint);
+    cfg.keeper.embedding_model = Some(model.clone());
+    cfg.validate()?;
+
+    let output_path = args
+        .output
+        .clone()
+        .unwrap_or_else(|| default_vec_output_path(&args.pack));
+    if output_path.is_dir() {
+        return Err(format!(
+            "--output '{}' is a directory, expected a .perg-vec file path",
+            output_path.display()
+        )
+        .into());
+    }
+
+    let reader = PackReader::open(&args.pack, 2048, 4)?;
+    let pack_id = reader.meta().pack_id.clone();
+    let list_conn = pack_schema::open_readonly(&args.pack, 512)?;
+    let client = KeeperClient::from_config(&cfg);
+
+    let mut pending: Vec<(i64, u16, String)> = Vec::with_capacity(args.batch_size.min(256));
+    let mut writer: Option<VecSidecarWriter> = None;
+    let mut expected_dim: Option<usize> = None;
+    let mut docs_indexed = 0usize;
+    let mut chunks_written = 0usize;
+    let mut last_doc_id: Option<i64> = None;
+
+    loop {
+        let page: Vec<(i64, String)> = {
+            let mut batch = Vec::new();
+            match last_doc_id {
+                None => {
+                    let mut stmt = list_conn.prepare(
+                        "SELECT doc_id, slug FROM documents ORDER BY doc_id ASC LIMIT ?1",
+                    )?;
+                    let mut rows = stmt.query([VEC_DOC_PAGE_SIZE])?;
+                    while let Some(row) = rows.next()? {
+                        batch.push((row.get::<_, i64>(0)?, row.get::<_, String>(1)?));
+                    }
+                }
+                Some(cursor) => {
+                    let mut stmt = list_conn.prepare(
+                        "SELECT doc_id, slug FROM documents WHERE doc_id > ?1 ORDER BY doc_id ASC LIMIT ?2",
+                    )?;
+                    let mut rows = stmt.query([cursor, VEC_DOC_PAGE_SIZE])?;
+                    while let Some(row) = rows.next()? {
+                        batch.push((row.get::<_, i64>(0)?, row.get::<_, String>(1)?));
+                    }
+                }
+            }
+            batch
+        };
+
+        if page.is_empty() {
+            break;
+        }
+
+        for (doc_id, slug) in page {
+            last_doc_id = Some(doc_id);
+            let doc = reader.get_document_by_slug(&slug)?;
+            let body_bytes = reader.read_document_body(&doc)?;
+            let plain_text = extract_document_text(&doc, &body_bytes);
+            let chunks = chunk_text(&plain_text, args.chunk_words);
+            if chunks.is_empty() {
+                continue;
+            }
+            docs_indexed += 1;
+
+            for (idx, chunk) in chunks.into_iter().enumerate() {
+                let Ok(chunk_idx) = u16::try_from(idx) else {
+                    break;
+                };
+                pending.push((doc.doc_id, chunk_idx, chunk));
+                if pending.len() >= args.batch_size {
+                    flush_embedding_batch(
+                        &client,
+                        &model,
+                        &mut pending,
+                        &mut writer,
+                        &mut expected_dim,
+                        &mut chunks_written,
+                    )
+                    .await?;
+                }
+            }
+        }
+    }
+
+    flush_embedding_batch(
+        &client,
+        &model,
+        &mut pending,
+        &mut writer,
+        &mut expected_dim,
+        &mut chunks_written,
+    )
+    .await?;
+
+    let sidecar_writer = writer.ok_or_else(|| {
+        format!("pack '{pack_id}' produced no indexable text chunks; cannot write .perg-vec")
+    })?;
+
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    sidecar_writer.write_to_file(&output_path)?;
+    drop(sidecar_writer);
+    drop(reader);
+    drop(list_conn);
+
+    let verified = VecSidecarReader::open(&output_path)?;
+    if !verified.matches_model(&model) {
+        return Err(format!(
+            "verified sidecar model '{}' does not match requested model '{model}'",
+            verified.model_name()
+        )
+        .into());
+    }
+    if verified.len() != chunks_written || Some(verified.dim()) != expected_dim {
+        return Err(format!(
+            "verified sidecar metadata mismatch: expected {chunks_written} chunks of dim {:?}, got {} chunks of dim {}",
+            expected_dim,
+            verified.len(),
+            verified.dim()
+        )
+        .into());
+    }
+
+    Ok(BuildVecReport {
+        pack_id,
+        model: verified.model_name().to_owned(),
+        dim: verified.dim(),
+        docs_indexed,
+        chunks_written,
+        output_path,
+    })
+}
+
+fn run_build_vec(args: BuildVecArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let report = runtime.block_on(build_vec_sidecar(&args))?;
+    println!(
+        "Built {} (pack_id={}, model={}, dim={}, docs={}, chunks={})",
+        report.output_path.display(),
+        report.pack_id,
+        report.model,
+        report.dim,
+        report.docs_indexed,
+        report.chunks_written,
+    );
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Commands::Serve(args) => {
@@ -679,6 +1137,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         },
         Commands::Verify { path } => verify_path(&path)?,
         Commands::Build { source } => build_pack(source)?,
+        Commands::BuildVec(args) => run_build_vec(args)?,
         Commands::Sync { action } => run_sync(action)?,
         Commands::Publish(args) => run_publish(args)?,
         Commands::PackCold(args) => run_pack_cold(args)?,
@@ -1465,6 +1924,802 @@ mod tests {
                 .expect("fetch stored svg asset");
             assert_eq!(mime, "image/svg+xml");
             assert!(!svg_bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn config_show_redacts_admin_token_while_preserving_other_fields() {
+        let mut cfg = Config {
+            profile: HardwareProfile::Pi4,
+            ..Config::default()
+        };
+        cfg.server.bind = "127.0.0.1".to_owned();
+        cfg.server.port = 9091;
+        cfg.server.admin_token = Some("super-secret-admin-token-98765".to_owned());
+        cfg.storage.packs_dir = PathBuf::from("/mnt/pergamon/packs");
+
+        let rendered = format_resolved_config(&cfg).expect("format resolved config");
+        assert!(
+            !rendered.contains("super-secret-admin-token-98765"),
+            "admin_token secret must never appear in config show output:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("admin_token = \"<redacted>\""),
+            "expected redacted placeholder in output:\n{rendered}"
+        );
+        assert!(rendered.contains("# Effective hardware profile: pi4"));
+        assert!(rendered.contains("bind = \"127.0.0.1\""));
+        assert!(rendered.contains("port = 9091"));
+        assert!(rendered.contains("/mnt/pergamon/packs"));
+
+        // When no admin_token is configured, no placeholder should be emitted.
+        cfg.server.admin_token = None;
+        let rendered_no_secret =
+            format_resolved_config(&cfg).expect("format resolved config without token");
+        assert!(!rendered_no_secret.contains("admin_token"));
+    }
+
+    #[test]
+    fn parses_build_vec_defaults_and_flags() {
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "build-vec",
+            "--pack",
+            "/mnt/packs/survival.perg",
+            "--endpoint",
+            "http://127.0.0.1:11434",
+            "--model",
+            "bge-small-en-v1.5",
+        ])
+        .expect("parse build-vec defaults");
+
+        match cli.command {
+            Commands::BuildVec(args) => {
+                assert_eq!(args.pack, PathBuf::from("/mnt/packs/survival.perg"));
+                assert_eq!(args.output, None);
+                assert_eq!(args.endpoint, "http://127.0.0.1:11434");
+                assert_eq!(args.model, "bge-small-en-v1.5");
+                assert_eq!(args.chunk_words, 180);
+                assert_eq!(args.batch_size, 16);
+            }
+            other => panic!("expected BuildVec, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "build-vec",
+            "--pack",
+            "/mnt/packs/survival.perg",
+            "--output",
+            "/tmp/custom.perg-vec",
+            "--endpoint",
+            "http://127.0.0.1:8081",
+            "--model",
+            "nomic-embed-text",
+            "--chunk-words",
+            "120",
+            "--batch-size",
+            "8",
+        ])
+        .expect("parse build-vec all flags");
+
+        match cli.command {
+            Commands::BuildVec(args) => {
+                assert_eq!(args.output, Some(PathBuf::from("/tmp/custom.perg-vec")));
+                assert_eq!(args.chunk_words, 120);
+                assert_eq!(args.batch_size, 8);
+            }
+            other => panic!("expected BuildVec, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn default_vec_output_path_handles_perg_and_other_extensions() {
+        assert_eq!(
+            default_vec_output_path(Path::new("/mnt/packs/medical.perg")),
+            PathBuf::from("/mnt/packs/medical.perg-vec")
+        );
+        assert_eq!(
+            default_vec_output_path(Path::new("/mnt/packs/en.wiki.perg")),
+            PathBuf::from("/mnt/packs/en.wiki.perg-vec")
+        );
+        assert_eq!(
+            default_vec_output_path(Path::new("/mnt/packs/custom.archive")),
+            PathBuf::from("/mnt/packs/custom.archive.perg-vec")
+        );
+        assert_eq!(
+            default_vec_output_path(Path::new("/mnt/packs/noext")),
+            PathBuf::from("/mnt/packs/noext.perg-vec")
+        );
+        assert_eq!(
+            default_vec_output_path(Path::new("/tmp/my.dir/pack")),
+            PathBuf::from("/tmp/my.dir/pack.perg-vec")
+        );
+        assert_eq!(
+            default_vec_output_path(Path::new("/tmp/my.dir/foo.PERG")),
+            PathBuf::from("/tmp/my.dir/foo.perg-vec")
+        );
+    }
+
+    #[test]
+    fn chunk_text_respects_word_and_char_caps() {
+        assert!(chunk_text("   \n\t  ", 10).is_empty());
+
+        let words: Vec<String> = (1..=25).map(|i| format!("word{i}")).collect();
+        let chunks = chunk_text(&words.join(" "), 10);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].split_whitespace().count(), 10);
+        assert_eq!(chunks[1].split_whitespace().count(), 10);
+        assert_eq!(chunks[2].split_whitespace().count(), 5);
+
+        let giant_token = "x".repeat(10_000);
+        let capped = chunk_text(&format!("prefix {giant_token} suffix"), 10);
+        assert!(!capped.is_empty());
+        for c in &capped {
+            assert!(c.chars().count() <= MAX_VEC_CHUNK_CHARS);
+            for tok in c.split_whitespace() {
+                assert!(tok.chars().count() <= MAX_VEC_TOKEN_CHARS);
+            }
+        }
+
+        let emoji_token = "🔥".repeat(200);
+        let cjk_token = "中文".repeat(200);
+        let utf8_chunks = chunk_text(&format!("{emoji_token} {cjk_token}"), 10);
+        assert!(!utf8_chunks.is_empty());
+        for c in &utf8_chunks {
+            assert!(c.chars().count() <= MAX_VEC_CHUNK_CHARS);
+            for tok in c.split_whitespace() {
+                assert_eq!(tok.chars().count(), MAX_VEC_TOKEN_CHARS);
+            }
+        }
+    }
+
+    #[test]
+    fn validate_embedding_vec_rejects_bad_dims_and_non_finite() {
+        assert!(validate_embedding_vec(1, 0, &[], None).is_err());
+        assert!(validate_embedding_vec(1, 0, &vec![0.1; MAX_DIM + 1], None).is_err());
+        assert!(validate_embedding_vec(1, 0, &[0.1, 0.2, 0.3], Some(4)).is_err());
+        assert!(validate_embedding_vec(1, 0, &[0.1, f32::NAN, 0.3], Some(3)).is_err());
+        assert!(validate_embedding_vec(1, 0, &[0.1, f32::INFINITY, 0.3], Some(3)).is_err());
+        assert!(validate_embedding_vec(1, 0, &[0.1, f32::NEG_INFINITY, 0.3], Some(3)).is_err());
+        let zero_err = validate_embedding_vec(1, 0, &[0.0, 0.0, 0.0, 0.0], Some(4))
+            .expect_err("all-zero vector must be rejected");
+        assert!(zero_err.to_string().contains("zero norm"));
+        let subnormal_err =
+            validate_embedding_vec(1, 0, &[f32::MIN_POSITIVE * 1e-10, 0.0, 0.0, 0.0], Some(4))
+                .expect_err("subnormal-to-zero vector must be rejected");
+        assert!(subnormal_err.to_string().contains("zero norm"));
+        assert_eq!(
+            validate_embedding_vec(1, 0, &[0.1, -0.2, 0.3, 0.0], Some(4)).expect("valid vec"),
+            4
+        );
+    }
+
+    mod build_vec_e2e_tests {
+        use super::super::*;
+        use pergamon_core::pack::types::{ContentFormat, DocType, DocumentInput, PackMetaInput};
+        use pergamon_core::pack::writer::{PackWriter, SolidBlockConfig};
+        use std::fs;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Mutex;
+
+        static E2E_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        struct Scratch(PathBuf);
+
+        impl Scratch {
+            fn new(name: &str) -> Self {
+                let seq = E2E_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let dir = std::env::temp_dir().join(format!(
+                    "pergamon_cli_build_vec_{name}_{}_{seq}",
+                    std::process::id()
+                ));
+                fs::create_dir_all(&dir).expect("create scratch dir");
+                Self(dir)
+            }
+        }
+
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn build_sample_pack(path: &Path) {
+            let meta = PackMetaInput {
+                pack_id: "vec-e2e-pack".to_owned(),
+                title: "Vector E2E Pack".to_owned(),
+                description: "Fixture pack for build-vec end-to-end testing".to_owned(),
+                source_url: "https://example.org/vec-e2e".to_owned(),
+                license: "CC0-1.0".to_owned(),
+                language: "en".to_owned(),
+                media_tier: MediaTier::Text,
+                created_at: "2026-12-13T00:00:00Z".to_owned(),
+            };
+            let config = SolidBlockConfig {
+                train_dict: false,
+                ..SolidBlockConfig::default()
+            };
+            let mut writer = PackWriter::create(path, meta, config).expect("create pack");
+
+            writer.add_document(DocumentInput {
+                slug: "water-purification".to_owned(),
+                parent_slug: None,
+                doc_type: DocType::Article,
+                title: "Water Purification".to_owned(),
+                subtitle: None,
+                author: None,
+                published_year: None,
+                language: "en".to_owned(),
+                summary: Some("Boiling and filtering water.".to_owned()),
+                content_format: ContentFormat::Html,
+                body: b"<article><h1>Water Purification</h1><script>evil()</script><p>Boil murky water vigorously and pass through a ceramic filter before drinking.</p></article>".to_vec(),
+                plain_text: "Water Purification Boil murky water vigorously and pass through a ceramic filter before drinking.".to_owned(),
+                toc_json: None,
+                metadata_json: None,
+                word_count: 14,
+                taxonomy: vec!["water".to_owned()],
+            });
+
+            // Long enough to split into 2 chunks when --chunk-words 12 is used.
+            writer.add_document(DocumentInput {
+                slug: "solar-battery-sizing".to_owned(),
+                parent_slug: None,
+                doc_type: DocType::Manual,
+                title: "Solar Battery Sizing".to_owned(),
+                subtitle: None,
+                author: None,
+                published_year: None,
+                language: "en".to_owned(),
+                summary: Some("Off-grid photovoltaic storage.".to_owned()),
+                content_format: ContentFormat::Markdown,
+                body: b"Solar photovoltaic arrays charge off-grid lithium iron phosphate battery banks during daylight hours. Calculate daily watt-hour load carefully and size the charge controller for peak solar current.".to_vec(),
+                plain_text: "Solar photovoltaic arrays charge off-grid lithium iron phosphate battery banks during daylight hours. Calculate daily watt-hour load carefully and size the charge controller for peak solar current.".to_owned(),
+                toc_json: None,
+                metadata_json: None,
+                word_count: 27,
+                taxonomy: vec!["energy/solar-wind".to_owned()],
+            });
+
+            writer.add_document(DocumentInput {
+                slug: "emergency-splinting".to_owned(),
+                parent_slug: None,
+                doc_type: DocType::Article,
+                title: "Emergency Splinting".to_owned(),
+                subtitle: None,
+                author: None,
+                published_year: None,
+                language: "en".to_owned(),
+                summary: Some("Immobilizing fractures.".to_owned()),
+                content_format: ContentFormat::Html,
+                body: b"<article><p>Pad the rigid splint well and immobilize the fracture above and below the injured joint.</p></article>".to_vec(),
+                plain_text: "Emergency Splinting Pad the rigid splint well and immobilize the fracture above and below the injured joint.".to_owned(),
+                toc_json: None,
+                metadata_json: None,
+                word_count: 18,
+                taxonomy: vec!["medicine".to_owned()],
+            });
+
+            writer.finish().expect("finish pack");
+        }
+
+        fn parse_json_string(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+            if bytes.get(start) != Some(&b'"') {
+                return None;
+            }
+            let mut out = String::new();
+            let mut i = start + 1;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'"' => return Some((out, i + 1)),
+                    b'\\' => {
+                        i += 1;
+                        let esc = *bytes.get(i)?;
+                        match esc {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            _ => out.push(esc as char),
+                        }
+                        i += 1;
+                    }
+                    _ => {
+                        let rest = std::str::from_utf8(&bytes[i..]).ok()?;
+                        let ch = rest.chars().next()?;
+                        out.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+            }
+            None
+        }
+
+        fn parse_embeddings_request(body: &str) -> (String, Vec<String>) {
+            let bytes = body.as_bytes();
+            let model_key = body.find("\"model\":").expect("model field in request");
+            let mut pos = model_key + "\"model\":".len();
+            while bytes.get(pos).is_some_and(u8::is_ascii_whitespace) {
+                pos += 1;
+            }
+            let (model, _) = parse_json_string(bytes, pos).expect("parse model string");
+
+            let input_key = body.find("\"input\":").expect("input field in request");
+            let mut ipos = input_key + "\"input\":".len();
+            while bytes.get(ipos).is_some_and(u8::is_ascii_whitespace) {
+                ipos += 1;
+            }
+            assert_eq!(bytes.get(ipos), Some(&b'['), "expected input JSON array");
+            ipos += 1;
+
+            let mut inputs = Vec::new();
+            loop {
+                while bytes
+                    .get(ipos)
+                    .is_some_and(|b| b.is_ascii_whitespace() || *b == b',')
+                {
+                    ipos += 1;
+                }
+                if bytes.get(ipos) == Some(&b']') {
+                    break;
+                }
+                let (s, next) = parse_json_string(bytes, ipos).expect("parse input item");
+                inputs.push(s);
+                ipos = next;
+            }
+
+            (model, inputs)
+        }
+
+        async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, String, String) {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut tmp).await.expect("read request");
+                assert!(n > 0, "unexpected EOF while reading HTTP headers");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+            };
+            let head_str = std::str::from_utf8(&buf[..header_end]).expect("utf8 headers");
+            let mut lines = head_str.lines();
+            let req_line = lines.next().expect("request line");
+            let mut parts = req_line.split_whitespace();
+            let method = parts.next().expect("method").to_owned();
+            let path = parts.next().expect("path").to_owned();
+
+            let mut content_len = 0usize;
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().expect("parse content-length");
+                }
+            }
+
+            let body_start = header_end + 4;
+            while buf.len() < body_start + content_len {
+                let n = stream.read(&mut tmp).await.expect("read body");
+                assert!(n > 0, "unexpected EOF while reading HTTP body");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let body = String::from_utf8(buf[body_start..body_start + content_len].to_vec())
+                .expect("utf8");
+            (method, path, body)
+        }
+
+        fn deterministic_vector_for_chunk(text: &str) -> [f32; 4] {
+            let lower = text.to_ascii_lowercase();
+            if lower.contains("solar")
+                || lower.contains("battery")
+                || lower.contains("photovoltaic")
+            {
+                [0.95, 0.05, 0.0, 0.0]
+            } else if lower.contains("water") || lower.contains("boil") || lower.contains("filter")
+            {
+                [0.05, 0.95, 0.0, 0.0]
+            } else if lower.contains("splint")
+                || lower.contains("fracture")
+                || lower.contains("joint")
+            {
+                [0.0, 0.0, 0.95, 0.05]
+            } else {
+                [0.0, 0.0, 0.05, 0.95]
+            }
+        }
+
+        #[tokio::test]
+        async fn build_vec_end_to_end_against_mock_embeddings_server() {
+            let scratch = Scratch::new("success");
+            let pack_path = scratch.0.join("field-manual.perg");
+            build_sample_pack(&pack_path);
+
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock embeddings server");
+            let addr = listener.local_addr().expect("mock addr");
+
+            let observed_requests =
+                Arc::new(Mutex::new(Vec::<(String, String, String, usize)>::new()));
+            let observed_bg = Arc::clone(&observed_requests);
+
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let (method, path, body) = read_http_request(&mut stream).await;
+                    let (model, inputs) = parse_embeddings_request(&body);
+                    observed_bg.lock().await.push((
+                        method.clone(),
+                        path.clone(),
+                        model.clone(),
+                        inputs.len(),
+                    ));
+
+                    let mut data_items = Vec::with_capacity(inputs.len());
+                    for (idx, chunk) in inputs.iter().enumerate() {
+                        assert!(
+                            !chunk.contains("evil()"),
+                            "script tag contents must be stripped before embedding: {chunk}"
+                        );
+                        let v = deterministic_vector_for_chunk(chunk);
+                        data_items.push(format!(
+                            r#"{{"index":{idx},"embedding":[{},{},{},{}]}}"#,
+                            v[0], v[1], v[2], v[3]
+                        ));
+                    }
+                    let resp_body = format!(
+                        r#"{{"object":"list","model":"{model}","data":[{}]}}"#,
+                        data_items.join(",")
+                    );
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    stream
+                        .write_all(response.as_bytes())
+                        .await
+                        .expect("write response");
+                    let _ = stream.shutdown().await;
+                }
+            });
+
+            let args = BuildVecArgs {
+                pack: pack_path.clone(),
+                output: None,
+                endpoint: format!("http://{addr}"),
+                model: "bge-small-en-v1.5".to_owned(),
+                chunk_words: 12,
+                batch_size: 2,
+            };
+
+            let report = build_vec_sidecar(&args)
+                .await
+                .expect("build-vec should succeed end-to-end");
+            server.abort();
+
+            let expected_output = pack_path.with_extension("perg-vec");
+            assert_eq!(report.output_path, expected_output);
+            assert_eq!(report.pack_id, "vec-e2e-pack");
+            assert_eq!(report.model, "bge-small-en-v1.5");
+            assert_eq!(report.dim, 4);
+            assert_eq!(report.docs_indexed, 3);
+            assert!(
+                report.chunks_written >= 5,
+                "expected multi-chunk splitting across 3 docs, got {}",
+                report.chunks_written
+            );
+
+            let reqs = observed_requests.lock().await;
+            assert!(
+                reqs.len() >= 3,
+                "expected multiple batched HTTP requests with batch_size=2, got {}",
+                reqs.len()
+            );
+            for (method, path, model, batch_len) in reqs.iter() {
+                assert_eq!(method, "POST");
+                assert_eq!(path, "/v1/embeddings");
+                assert_eq!(model, "bge-small-en-v1.5");
+                assert!(*batch_len >= 1 && *batch_len <= 2);
+            }
+
+            let sidecar = VecSidecarReader::open(&expected_output).expect("open built .perg-vec");
+            assert!(sidecar.matches_model("bge-small-en-v1.5"));
+            assert!(sidecar.matches_model("BGE-SMALL-EN-V1.5.gguf"));
+            assert!(sidecar.matches_model("bge-small-en-v1.5:latest"));
+            assert_eq!(sidecar.dim(), 4);
+            assert_eq!(sidecar.len(), report.chunks_written);
+
+            let pack_reader = PackReader::open(&pack_path, 1024, 4).expect("open pack");
+            let solar_doc = pack_reader
+                .get_document_by_slug("solar-battery-sizing")
+                .expect("solar doc");
+            let water_doc = pack_reader
+                .get_document_by_slug("water-purification")
+                .expect("water doc");
+            let splint_doc = pack_reader
+                .get_document_by_slug("emergency-splinting")
+                .expect("splint doc");
+
+            let solar_hits = sidecar.search(&[0.98, 0.02, 0.0, 0.0], 1);
+            assert_eq!(solar_hits.len(), 1);
+            assert_eq!(solar_hits[0].doc_id, solar_doc.doc_id);
+
+            let water_hits = sidecar.search(&[0.02, 0.98, 0.0, 0.0], 1);
+            assert_eq!(water_hits.len(), 1);
+            assert_eq!(water_hits[0].doc_id, water_doc.doc_id);
+
+            let splint_hits = sidecar.search(&[0.0, 0.0, 0.98, 0.02], 1);
+            assert_eq!(splint_hits.len(), 1);
+            assert_eq!(splint_hits[0].doc_id, splint_doc.doc_id);
+        }
+
+        #[tokio::test]
+        async fn build_vec_rejects_invalid_flags_and_dimension_mismatch() {
+            let scratch = Scratch::new("errors");
+            let pack_path = scratch.0.join("sample.perg");
+            build_sample_pack(&pack_path);
+
+            let bad_chunk = BuildVecArgs {
+                pack: pack_path.clone(),
+                output: None,
+                endpoint: "http://127.0.0.1:11434".to_owned(),
+                model: "bge-small-en-v1.5".to_owned(),
+                chunk_words: 0,
+                batch_size: 16,
+            };
+            assert!(build_vec_sidecar(&bad_chunk).await.is_err());
+
+            let bad_batch = BuildVecArgs {
+                chunk_words: 180,
+                batch_size: 0,
+                ..bad_chunk.clone()
+            };
+            assert!(build_vec_sidecar(&bad_batch).await.is_err());
+
+            let bad_scheme = BuildVecArgs {
+                chunk_words: 180,
+                batch_size: 16,
+                endpoint: "https://127.0.0.1:11434".to_owned(),
+                ..bad_chunk.clone()
+            };
+            let scheme_err = build_vec_sidecar(&bad_scheme)
+                .await
+                .expect_err("non-http endpoint must fail Config::validate");
+            assert!(scheme_err.to_string().contains("http://"));
+
+            // Spin up a server whose second batch returns mismatched vector dimensions.
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+            let addr = listener.local_addr().expect("addr");
+            let batch_counter = Arc::new(AtomicUsize::new(0));
+            let batch_bg = Arc::clone(&batch_counter);
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let (_method, _path, body) = read_http_request(&mut stream).await;
+                    let (model, inputs) = parse_embeddings_request(&body);
+                    let call_num = batch_bg.fetch_add(1, Ordering::Relaxed);
+                    let vec_json = if call_num == 0 {
+                        "[1.0, 0.0, 0.0, 0.0]"
+                    } else {
+                        "[1.0, 0.0]"
+                    };
+                    let items: Vec<String> = (0..inputs.len())
+                        .map(|idx| format!(r#"{{"index":{idx},"embedding":{vec_json}}}"#))
+                        .collect();
+                    let resp_body = format!(
+                        r#"{{"object":"list","model":"{model}","data":[{}]}}"#,
+                        items.join(",")
+                    );
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+
+            let out_path = scratch.0.join("should-not-exist.perg-vec");
+            let mismatch_args = BuildVecArgs {
+                pack: pack_path,
+                output: Some(out_path.clone()),
+                endpoint: format!("http://{addr}"),
+                model: "bge-small-en-v1.5".to_owned(),
+                chunk_words: 12,
+                batch_size: 1,
+            };
+
+            let err = build_vec_sidecar(&mismatch_args)
+                .await
+                .expect_err("dimension mismatch must fail");
+            server.abort();
+            assert!(
+                err.to_string().contains("dimension mismatch"),
+                "unexpected error: {err}"
+            );
+            assert!(
+                !out_path.exists(),
+                "failed build-vec must not leave partial .perg-vec on disk"
+            );
+        }
+
+        #[tokio::test]
+        async fn build_vec_rejects_empty_pack_dir_output_model_mismatch_and_zero_norm() {
+            let scratch = Scratch::new("edge_cases");
+
+            // 1. Upfront validation rejects empty normalized --model, >u16::MAX --model, and dir --output.
+            let sample_pack = scratch.0.join("sample.perg");
+            build_sample_pack(&sample_pack);
+            let out_dir = scratch.0.join("existing-dir");
+            fs::create_dir_all(&out_dir).expect("create output dir");
+
+            let bad_norm_model = BuildVecArgs {
+                pack: sample_pack.clone(),
+                output: None,
+                endpoint: "http://127.0.0.1:11434".to_owned(),
+                model: ".gguf".to_owned(),
+                chunk_words: 180,
+                batch_size: 16,
+            };
+            let err = build_vec_sidecar(&bad_norm_model)
+                .await
+                .expect_err("empty normalized model must fail");
+            assert!(err.to_string().contains("normalized model identifier"));
+
+            let huge_model = BuildVecArgs {
+                model: "a".repeat(usize::from(u16::MAX) + 1),
+                ..bad_norm_model.clone()
+            };
+            let err = build_vec_sidecar(&huge_model)
+                .await
+                .expect_err("oversized model must fail");
+            assert!(err.to_string().contains("exceeds maximum length"));
+
+            let dir_output = BuildVecArgs {
+                model: "bge-small-en-v1.5".to_owned(),
+                output: Some(out_dir),
+                ..bad_norm_model.clone()
+            };
+            let err = build_vec_sidecar(&dir_output)
+                .await
+                .expect_err("directory --output must fail upfront");
+            assert!(err.to_string().contains("is a directory"));
+
+            // 2. Empty pack (0 docs) fails cleanly without writing a sidecar.
+            let empty_pack = scratch.0.join("empty.perg");
+            let meta = PackMetaInput {
+                pack_id: "empty-pack".to_owned(),
+                title: "Empty Pack".to_owned(),
+                description: String::new(),
+                source_url: String::new(),
+                license: "CC0-1.0".to_owned(),
+                language: "en".to_owned(),
+                media_tier: MediaTier::Text,
+                created_at: "2026-12-13T00:00:00Z".to_owned(),
+            };
+            let writer = PackWriter::create(
+                &empty_pack,
+                meta,
+                SolidBlockConfig {
+                    train_dict: false,
+                    ..SolidBlockConfig::default()
+                },
+            )
+            .expect("create empty pack");
+            writer.finish().expect("finish empty pack");
+
+            let empty_out = scratch.0.join("empty.perg-vec");
+            let empty_args = BuildVecArgs {
+                pack: empty_pack,
+                output: Some(empty_out.clone()),
+                endpoint: "http://127.0.0.1:11434".to_owned(),
+                model: "bge-small-en-v1.5".to_owned(),
+                chunk_words: 180,
+                batch_size: 16,
+            };
+            let err = build_vec_sidecar(&empty_args)
+                .await
+                .expect_err("empty pack must fail");
+            assert!(err.to_string().contains("no indexable text chunks"));
+            assert!(!empty_out.exists());
+
+            // 3. Server returning a mismatched "model" field fails immediately.
+            let listener_model = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+            let addr_model = listener_model.local_addr().expect("addr");
+            let server_model = tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener_model.accept().await {
+                    let (_m, _p, body) = read_http_request(&mut stream).await;
+                    let (_req_model, inputs) = parse_embeddings_request(&body);
+                    let items: Vec<String> = (0..inputs.len())
+                        .map(|idx| format!(r#"{{"index":{idx},"embedding":[1.0, 0.0, 0.0, 0.0]}}"#))
+                        .collect();
+                    let resp_body = format!(
+                        r#"{{"object":"list","model":"totally-different-model","data":[{}]}}"#,
+                        items.join(",")
+                    );
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+
+            let mismatch_out = scratch.0.join("model-mismatch.perg-vec");
+            let mismatch_args = BuildVecArgs {
+                pack: sample_pack.clone(),
+                output: Some(mismatch_out.clone()),
+                endpoint: format!("http://{addr_model}"),
+                model: "bge-small-en-v1.5".to_owned(),
+                chunk_words: 180,
+                batch_size: 16,
+            };
+            let err = build_vec_sidecar(&mismatch_args)
+                .await
+                .expect_err("mismatched server model must fail");
+            server_model.abort();
+            assert!(
+                err.to_string().contains("does not match requested --model"),
+                "unexpected error: {err}"
+            );
+            assert!(!mismatch_out.exists());
+
+            // 4. Server returning a zero-norm vector fails cleanly without writing a sidecar.
+            let listener_zero = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+            let addr_zero = listener_zero.local_addr().expect("addr");
+            let server_zero = tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener_zero.accept().await {
+                    let (_m, _p, body) = read_http_request(&mut stream).await;
+                    let (req_model, inputs) = parse_embeddings_request(&body);
+                    let items: Vec<String> = (0..inputs.len())
+                        .map(|idx| format!(r#"{{"index":{idx},"embedding":[0.0, 0.0, 0.0, 0.0]}}"#))
+                        .collect();
+                    let resp_body = format!(
+                        r#"{{"object":"list","model":"{req_model}","data":[{}]}}"#,
+                        items.join(",")
+                    );
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+
+            let zero_out = scratch.0.join("zero-norm.perg-vec");
+            let zero_args = BuildVecArgs {
+                pack: sample_pack,
+                output: Some(zero_out.clone()),
+                endpoint: format!("http://{addr_zero}"),
+                model: "bge-small-en-v1.5".to_owned(),
+                chunk_words: 180,
+                batch_size: 16,
+            };
+            let err = build_vec_sidecar(&zero_args)
+                .await
+                .expect_err("zero-norm vector must fail");
+            server_zero.abort();
+            assert!(
+                err.to_string().contains("zero norm"),
+                "unexpected error: {err}"
+            );
+            assert!(!zero_out.exists());
         }
     }
 }
