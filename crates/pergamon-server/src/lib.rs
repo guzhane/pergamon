@@ -8,6 +8,7 @@ use pergamon_core::library::LibraryDb;
 use tokio::net::TcpListener;
 
 pub mod bookmarks_routes;
+pub mod keeper;
 pub mod maps_routes;
 pub mod media_routes;
 pub mod notes_routes;
@@ -24,6 +25,7 @@ pub mod wiki_routes;
 pub async fn serve(cfg: Config) -> Result<()> {
     let registry = registry::PackRegistry::new(&cfg)?;
     let library = Arc::new(LibraryDb::open(&cfg.storage.data_dir.join("library.db"))?);
+    let keeper = Arc::new(keeper::client::KeeperClient::from_config(&cfg));
     let bind_addr = cfg.server.bind.clone();
     let bind_port = cfg.server.port;
 
@@ -31,6 +33,7 @@ pub async fn serve(cfg: Config) -> Result<()> {
         config: cfg,
         registry,
         library,
+        keeper,
     });
     let router = routes::build_router(state);
 

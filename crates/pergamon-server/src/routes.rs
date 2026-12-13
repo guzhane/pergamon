@@ -9,7 +9,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Form, Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -18,9 +18,11 @@ use pergamon_core::error::PergamonError;
 use pergamon_core::library::LibraryDb;
 use pergamon_core::library::annotations::{Annotation, apply_inline_highlights};
 use pergamon_core::library::bookmarks::JumpBackInItem;
+use pergamon_core::models::{DetectedModel, scan_models_dir, verify_model_blake3};
 use pergamon_core::pack::types::{DocType, DocumentRecord};
 use pergamon_core::taxonomy::{CIVILIZATION_PILLARS, find_pillar};
 
+use crate::keeper::client::KeeperClient;
 use crate::registry::{MountedPack, PackRegistry};
 use crate::search::{self, FederatedHit, SearchParams};
 use crate::theme::{ARCHIVAL_CSS, LOGO_SVG, MANROPE_700_WOFF2, Theme};
@@ -35,6 +37,7 @@ pub struct AppState {
     pub config: Config,
     pub registry: PackRegistry,
     pub library: Arc<LibraryDb>,
+    pub keeper: Arc<KeeperClient>,
 }
 
 /// Builds the complete Pergamon HTTP router.
@@ -55,6 +58,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/theme", get(theme_handler))
         .route("/admin", get(admin_handler))
         .route("/admin/rescan", post(admin_rescan_handler))
+        .route("/admin/models/verify", post(admin_models_verify_handler))
         .route("/health", get(health_handler))
         .merge(profiles_routes::router())
         .merge(bookmarks_routes::router())
@@ -64,6 +68,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(crate::sync_routes::router())
         .merge(crate::media_routes::router())
         .merge(crate::maps_routes::router())
+        .merge(crate::keeper::routes::router())
         .with_state(state)
 }
 
@@ -124,6 +129,7 @@ struct PillarView {
 struct SearchTemplate {
     theme: Theme,
     active_profile: Option<String>,
+    keeper_available: bool,
     query: String,
     selected_pack: String,
     selected_taxon: String,
@@ -282,12 +288,16 @@ impl ChapterLinkView {
 struct AdminTemplate {
     theme: Theme,
     active_profile: Option<String>,
+    keeper_available: bool,
     pack_count: usize,
     total_documents: u64,
     profile: String,
     rss_mb: String,
     packs_dir: String,
     packs: Vec<AdminPackView>,
+    models_dir: String,
+    models: Vec<AdminModelView>,
+    model_msg: Option<String>,
     sync_msg: Option<String>,
 }
 
@@ -299,6 +309,59 @@ struct AdminPackView {
     media_tier: String,
     license: String,
     root_hash_short: String,
+}
+
+struct AdminModelView {
+    filename: String,
+    name: String,
+    size_human: String,
+    gguf_version: u32,
+    tensor_count: u64,
+    tier: String,
+    role: String,
+    estimated_ram_mb: u64,
+    recommended_flags: String,
+    has_expected_blake3: bool,
+    expected_blake3_short: String,
+    verify_state: String,
+}
+
+impl AdminModelView {
+    fn from_detected(
+        model: DetectedModel,
+        verified_file: Option<&str>,
+        verified_state: Option<&str>,
+    ) -> Self {
+        let verify_state = if verified_file == Some(model.filename.as_str()) {
+            match verified_state {
+                Some("ok") => "ok".to_owned(),
+                Some("mismatch") => "mismatch".to_owned(),
+                Some("computed") => "computed".to_owned(),
+                _ => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        let (has_expected_blake3, expected_blake3_short) = match model.expected_blake3 {
+            Some(ref hash) if !hash.trim().is_empty() => (true, shorten_hash(hash.trim())),
+            _ => (false, String::new()),
+        };
+
+        Self {
+            filename: model.filename,
+            name: model.name,
+            size_human: format_bytes_human(model.size_bytes),
+            gguf_version: model.gguf_version,
+            tensor_count: model.tensor_count,
+            tier: model.tier.to_string(),
+            role: model.role.to_string(),
+            estimated_ram_mb: model.estimated_ram_mb,
+            recommended_flags: model.recommended_flags,
+            has_expected_blake3,
+            expected_blake3_short,
+            verify_state,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -328,6 +391,17 @@ struct ThemeQueryParams {
 struct AdminQueryParams {
     #[serde(default)]
     sync_msg: Option<String>,
+    #[serde(default)]
+    model_msg: Option<String>,
+    #[serde(default)]
+    verified_file: Option<String>,
+    #[serde(default)]
+    verified_state: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct VerifyModelForm {
+    filename: String,
 }
 
 async fn home_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -426,9 +500,12 @@ async fn search_handler(
         })
         .collect();
 
+    let keeper_available = state.keeper.is_available().await;
+
     render_template(&SearchTemplate {
         theme,
         active_profile,
+        keeper_available,
         query: params.q,
         selected_pack: params.pack,
         selected_taxon: params.taxon,
@@ -793,22 +870,13 @@ async fn admin_handler(
 ) -> Response {
     let theme = theme_from_headers(&headers);
     let active_profile = profiles_routes::active_profile_name(&state, &headers);
+    let keeper_available = state.keeper.is_available().await;
     let mounted = state.registry.list_packs();
     let total_documents = state.registry.total_documents();
-    let sync_msg = query.sync_msg.and_then(|raw| {
-        let cleaned: String = raw
-            .trim()
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(300)
-            .collect();
-        let trimmed = cleaned.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_owned())
-        }
-    });
+    let sync_msg = sanitize_admin_msg(query.sync_msg);
+    let model_msg = sanitize_admin_msg(query.model_msg);
+    let verified_file = sanitize_admin_msg(query.verified_file);
+    let verified_state = sanitize_admin_msg(query.verified_state);
 
     let packs = mounted
         .iter()
@@ -826,16 +894,135 @@ async fn admin_handler(
         })
         .collect();
 
+    let models_dir_path = state.config.storage.models_dir.clone();
+    let models_dir = models_dir_path.display().to_string();
+    let detected_models = tokio::task::spawn_blocking(move || scan_models_dir(&models_dir_path))
+        .await
+        .ok()
+        .and_then(|res| match res {
+            Ok(list) => Some(list),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to scan offline models directory");
+                None
+            }
+        })
+        .unwrap_or_default();
+
+    let models = detected_models
+        .into_iter()
+        .map(|m| {
+            AdminModelView::from_detected(m, verified_file.as_deref(), verified_state.as_deref())
+        })
+        .collect();
+
     render_template(&AdminTemplate {
         theme,
         active_profile,
+        keeper_available,
         pack_count: mounted.len(),
         total_documents,
         profile: state.config.profile.to_string(),
         rss_mb: read_process_rss_mb(),
         packs_dir: state.registry.packs_dir().display().to_string(),
         packs,
+        models_dir,
+        models,
+        model_msg,
         sync_msg,
+    })
+}
+
+async fn admin_models_verify_handler(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<VerifyModelForm>,
+) -> Response {
+    let filename = form.filename.trim().to_owned();
+    let models_dir = state.config.storage.models_dir.clone();
+
+    let outcome = tokio::task::spawn_blocking(move || -> (String, String) {
+        let models = match scan_models_dir(&models_dir) {
+            Ok(list) => list,
+            Err(err) => {
+                return (
+                    String::new(),
+                    format!("Failed to scan models directory: {err}"),
+                );
+            }
+        };
+        let Some(model) = models.into_iter().find(|m| m.filename == filename) else {
+            return (
+                String::new(),
+                format!("Model '{filename}' was not found in the models directory."),
+            );
+        };
+
+        match verify_model_blake3(&model) {
+            Ok((digest, Some(true))) => (
+                "ok".to_owned(),
+                format!(
+                    "Verified {}: BLAKE3 matches manifest ({}).",
+                    model.filename,
+                    shorten_hash(&digest)
+                ),
+            ),
+            Ok((digest, Some(false))) => (
+                "mismatch".to_owned(),
+                format!(
+                    "FAILED verification for {}: BLAKE3 mismatch (computed {}).",
+                    model.filename,
+                    shorten_hash(&digest)
+                ),
+            ),
+            Ok((digest, None)) => (
+                "computed".to_owned(),
+                format!(
+                    "Computed BLAKE3 for {}: {} (no expected_blake3 in sidecar .toml manifest).",
+                    model.filename, digest
+                ),
+            ),
+            Err(err) => (
+                String::new(),
+                format!("Failed to verify {}: {err}", model.filename),
+            ),
+        }
+    })
+    .await;
+
+    let (verified_state, msg) = match outcome {
+        Ok(res) => res,
+        Err(err) => (
+            String::new(),
+            format!("Model verification task failed: {err}"),
+        ),
+    };
+
+    let target = if verified_state.is_empty() {
+        format!("/admin?model_msg={}", percent_encode(&msg))
+    } else {
+        format!(
+            "/admin?verified_file={}&verified_state={}&model_msg={}",
+            percent_encode(form.filename.trim()),
+            percent_encode(&verified_state),
+            percent_encode(&msg)
+        )
+    };
+    Redirect::to(&target).into_response()
+}
+
+fn sanitize_admin_msg(raw: Option<String>) -> Option<String> {
+    raw.and_then(|value| {
+        let cleaned: String = value
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(300)
+            .collect();
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
     })
 }
 
@@ -1391,6 +1578,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.storage.packs_dir = dir.to_path_buf();
         cfg.storage.data_dir = dir.join("data");
+        cfg.storage.models_dir = dir.join("models");
         cfg.storage.sqlite_cache_kb = Some(512);
         cfg.storage.block_lru_mb = Some(1);
         cfg.storage.max_open_packs = Some(10);
@@ -1399,10 +1587,12 @@ mod tests {
         let library = Arc::new(
             LibraryDb::open(&cfg.storage.data_dir.join("library.db")).expect("open library.db"),
         );
+        let keeper = Arc::new(KeeperClient::from_config(&cfg));
         let state = Arc::new(AppState {
             config: cfg,
             registry,
             library,
+            keeper,
         });
         let router = build_router(state);
 
@@ -2164,6 +2354,67 @@ mod tests {
             read_video.header("location"),
             Some("/video/vid-pack/solar-still-demo")
         );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn admin_lists_offline_gguf_models_and_verifies_blake3() {
+        let guard = TempDirGuard::new("admin_models");
+        let models_dir = guard.path.join("models");
+        std::fs::create_dir_all(&models_dir).expect("create models dir");
+
+        let mut model_bytes = pergamon_core::models::build_minimal_gguf_header(3, 128, 16).to_vec();
+        model_bytes.extend_from_slice(b"synthetic gguf tensor payload");
+        let expected_hash = blake3::hash(&model_bytes).to_hex().to_string();
+
+        std::fs::write(models_dir.join("qwen2.5-1.5b-q4.gguf"), &model_bytes)
+            .expect("write gguf model");
+        std::fs::write(
+            models_dir.join("qwen2.5-1.5b-q4.toml"),
+            format!(
+                "name = \"Qwen 2.5 1.5B Field\"\ntier = \"tier2\"\nram_mb = 1536\nexpected_blake3 = \"{expected_hash}\"\n"
+            ),
+        )
+        .expect("write model sidecar manifest");
+
+        let (addr, server_task) = spawn_test_server(&guard.path).await;
+
+        let admin = send_http(addr, "GET /admin HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert_eq!(admin.status, 200);
+        let admin_html = admin.body_str();
+        assert!(admin_html.contains("Offline AI Models"));
+        assert!(admin_html.contains("qwen2.5-1.5b-q4.gguf"));
+        assert!(admin_html.contains("Qwen 2.5 1.5B Field"));
+        assert!(admin_html.contains("tier2"));
+        assert!(admin_html.contains("~1536 MB RAM"));
+        assert!(admin_html.contains("llama-server -m qwen2.5-1.5b-q4.gguf"));
+        assert!(admin_html.contains("action=\"/admin/models/verify\""));
+
+        let verify = post_form(
+            addr,
+            "/admin/models/verify",
+            "filename=qwen2.5-1.5b-q4.gguf",
+            None,
+        )
+        .await;
+        assert_eq!(verify.status, 303);
+        let loc = verify
+            .header("location")
+            .expect("verify redirect location")
+            .to_owned();
+        assert!(loc.starts_with("/admin?"));
+        assert!(loc.contains("verified_state=ok"));
+
+        let after_verify = send_http(
+            addr,
+            &format!("GET {loc} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(after_verify.status, 200);
+        let after_html = after_verify.body_str();
+        assert!(after_html.contains("BLAKE3 Verified"));
+        assert!(after_html.contains("BLAKE3 matches manifest"));
 
         server_task.abort();
     }

@@ -773,6 +773,7 @@ mod tests {
         let library = Arc::new(LibraryDb::open_in_memory().expect("open in-memory library db"));
 
         let state = Arc::new(AppState {
+            keeper: Arc::new(crate::keeper::client::KeeperClient::from_config(&cfg)),
             config: cfg,
             registry,
             library,

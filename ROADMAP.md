@@ -271,7 +271,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
   - Every Keeper answer cites verifiable mounted documents or explicitly states no source was found.
   - Tier 1 prompt stays within a strict 512–1024 token context so `Qwen2.5-0.5B` runs smoothly on Pi 3.
 
-### `[ ]` PGM-503 — Library Keeper Web UI (SSE Streaming + E-Ink Fallback)
+### `[x]` PGM-503 — Library Keeper Web UI (SSE Streaming + E-Ink Fallback)
 - **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-502`, `PGM-304`
 - **Scope**: Build `/keeper` chat view and inline "Ask the Keeper" search sidebar with SSE token streaming on modern browsers, plain HTML form POST fallback on e-ink/no-JS browsers, clickable citations, and a **"Save to Notes / Local Wiki"** button.
 - **Acceptance Criteria**:

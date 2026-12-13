@@ -486,6 +486,7 @@ mod tests {
             LibraryDb::open(&cfg.storage.data_dir.join("library.db")).expect("open library.db"),
         );
         let state = Arc::new(AppState {
+            keeper: Arc::new(crate::keeper::client::KeeperClient::from_config(&cfg)),
             config: cfg,
             registry,
             library,

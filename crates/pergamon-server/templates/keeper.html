@@ -1,0 +1,559 @@
+{% extends "base.html" %}
+
+{% block title %}Library Keeper · Pergamon{% endblock %}
+{% block nav_keeper %}<a class="nav-btn" href="/keeper" aria-current="page">Keeper</a>{% endblock %}
+{% block menu_keeper %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endblock %}
+
+{% block content %}
+<div class="wrap" style="max-width: 880px;">
+  <style>
+    .keeper-banner {
+      padding: 14px 18px;
+      margin-bottom: 18px;
+      background: var(--emergency-soft);
+      border: 2px solid var(--emergency-border);
+      border-left: 4px solid var(--emergency);
+      border-radius: var(--radius-md);
+      color: var(--ink);
+    }
+    .keeper-banner-head {
+      font-size: 0.75rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--emergency);
+      margin-bottom: 4px;
+    }
+    .keeper-answer-prose p {
+      margin: 0 0 12px;
+      line-height: 1.7;
+    }
+    .keeper-answer-prose p:last-child {
+      margin-bottom: 0;
+    }
+    .keeper-cite-ref {
+      display: inline-block;
+      padding: 0 4px;
+      margin: 0 1px;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      background: var(--surface-subtle);
+      color: var(--accent);
+      font-family: var(--font-mono);
+      font-size: 0.8125rem;
+      font-weight: 600;
+      text-decoration: none;
+    }
+    .keeper-cite-ref:hover {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+    }
+    .keeper-cite-card {
+      padding: 14px 16px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+    }
+    .keeper-cite-grid {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .keeper-save-bar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 18px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+    }
+  </style>
+
+  <div class="page-head">
+    <div>
+      <h1 class="page-title">Library Keeper</h1>
+      <p class="page-sub">Offline grounded reference assistant &mdash; answers strictly from your mounted Pergamon library with citations.</p>
+    </div>
+    <div class="reader-top-actions">
+      <span class="pill pill-ok">Online</span>
+      <span class="pill mono">{{ tier }}</span>
+      <span class="pill mono" id="keeper-model-pill">{{ model_label }}</span>
+    </div>
+  </div>
+
+  {% if let Some(err) = error %}
+  <div class="form-alert" role="alert" id="keeper-error-alert">{{ err }}</div>
+  {% else %}
+  <div class="form-alert" role="alert" id="keeper-error-alert" hidden></div>
+  {% endif %}
+
+  <section class="card" aria-labelledby="keeper-ask-heading">
+    <div class="section-label" id="keeper-ask-heading">Ask the Library</div>
+    <form id="keeper-form" action="/keeper" method="post" class="profile-form">
+      <div class="form-field">
+        <label class="form-label" for="keeper-question-input">Question</label>
+        <textarea
+          id="keeper-question-input"
+          name="question"
+          class="text-input"
+          rows="3"
+          maxlength="2000"
+          placeholder="Ask a question grounded in your mounted manuals, books, and local field notes..."
+          required
+        >{{ question }}</textarea>
+        <span class="form-hint">Every claim is grounded in retrieved library passages. Works with or without JavaScript.</span>
+      </div>
+      <div class="reader-top-actions">
+        <button type="submit" id="keeper-submit-btn" class="btn btn-primary">Ask Keeper</button>
+        <span class="form-hint" id="keeper-stream-status" role="status" aria-live="polite"></span>
+      </div>
+    </form>
+  </section>
+
+  <div id="keeper-result-area" style="margin-top: 22px;"{% if !has_answer %} hidden{% endif %}>
+    <div id="keeper-safety-slot">
+      {% if let Some(banner) = safety_banner %}
+      <aside class="keeper-banner" role="alert" aria-label="Safety Verification Banner">
+        <div class="keeper-banner-head">Safety Verification Notice &middot; {{ banner.domain }}</div>
+        <p>{{ banner.message }}</p>
+      </aside>
+      {% endif %}
+    </div>
+
+    <section class="card" aria-labelledby="keeper-answer-heading">
+      <div class="page-head" style="margin-bottom: 12px;">
+        <div class="section-label" id="keeper-answer-heading" style="margin-bottom: 0;">Grounded Answer</div>
+        <span class="recent-meta" id="keeper-answer-meta">{% if has_answer %}{{ tier }} &middot; {{ answer_model }}{% endif %}</span>
+      </div>
+
+      <div id="keeper-answer-body" class="prose keeper-answer-prose">
+        {% if has_answer %}{{ answer_html|safe }}{% endif %}
+      </div>
+
+      <div id="keeper-save-actions" class="keeper-save-bar"{% if !has_answer %} hidden{% endif %}>
+        <form id="keeper-save-wiki-form" action="/keeper/save-wiki" method="post" style="display: inline;">
+          <input type="hidden" name="question" value="{{ question }}">
+          <input type="hidden" name="answer" value="{{ answer_raw }}">
+          <input type="hidden" name="citations_json" value="{{ citations_json }}">
+          <button type="submit" class="btn btn-sm btn-primary">Save to Local Wiki</button>
+        </form>
+
+        {% if is_signed_in %}
+        <form id="keeper-save-note-form" action="/keeper/save-note" method="post" style="display: inline;">
+          <input type="hidden" name="question" value="{{ question }}">
+          <input type="hidden" name="answer" value="{{ answer_raw }}">
+          <input type="hidden" name="pack_id" value="{{ note_pack_id }}">
+          <input type="hidden" name="slug" value="{{ note_slug }}">
+          <input type="hidden" name="doc_title" value="{{ note_doc_title }}">
+          <input type="hidden" name="citations_json" value="{{ citations_json }}">
+          <button type="submit" class="btn btn-sm">Save to Margin Notes</button>
+        </form>
+        {% else %}
+        <a class="btn btn-sm" href="/profiles">Sign in to Save to Margin Notes</a>
+        {% endif %}
+      </div>
+    </section>
+
+    <section style="margin-top: 20px;" aria-labelledby="keeper-sources-heading">
+      <div class="section-label" id="keeper-sources-heading">Cited Sources</div>
+      <div id="keeper-citations" class="keeper-cite-grid">
+        {% if passages.is_empty() %}
+        <p class="empty-state" style="padding: 8px 0;">No matching source passages were cited for this answer.</p>
+        {% else %}
+        {% for p in passages %}
+        <article class="keeper-cite-card">
+          <div class="catalog-meta" style="margin-bottom: 4px;">
+            <span class="pill mono">[{{ p.index }}]</span>
+            <span>{{ p.pack_title }}</span>
+            <span>&middot;</span>
+            <span class="mono">{{ p.slug }}</span>
+          </div>
+          <h3 style="font-size: 1rem; margin-bottom: 6px;">
+            {% if let Some(href) = p.safe_href %}
+            <a href="{{ href }}">{{ p.title }}</a>
+            {% else %}
+            {{ p.title }}
+            {% endif %}
+          </h3>
+          <p class="catalog-excerpt" style="font-size: 0.875rem;">{{ p.excerpt }}</p>
+        </article>
+        {% endfor %}
+        {% endif %}
+      </div>
+    </section>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  if (!window.fetch || !window.ReadableStream || !window.TextDecoder) {
+    return;
+  }
+
+  var form = document.getElementById("keeper-form");
+  var input = document.getElementById("keeper-question-input");
+  var submitBtn = document.getElementById("keeper-submit-btn");
+  var statusEl = document.getElementById("keeper-stream-status");
+  var errorEl = document.getElementById("keeper-error-alert");
+  var resultArea = document.getElementById("keeper-result-area");
+  var safetySlot = document.getElementById("keeper-safety-slot");
+  var answerBody = document.getElementById("keeper-answer-body");
+  var answerMeta = document.getElementById("keeper-answer-meta");
+  var modelPill = document.getElementById("keeper-model-pill");
+  var citationsEl = document.getElementById("keeper-citations");
+  var saveActions = document.getElementById("keeper-save-actions");
+  var wikiForm = document.getElementById("keeper-save-wiki-form");
+  var noteForm = document.getElementById("keeper-save-note-form");
+
+  if (!form || !input || !submitBtn || !resultArea || !answerBody || !citationsEl) {
+    return;
+  }
+
+  function isSafeRelativeHref(href) {
+    if (typeof href !== "string" || href.length <= 1) return false;
+    if (href.charAt(0) !== "/" || href.charAt(1) === "/") return false;
+    return !/[\s\\()"'<>\u0000-\u001F\u007F]/.test(href);
+  }
+
+  function showError(msg) {
+    if (!errorEl) return;
+    errorEl.textContent = msg;
+    errorEl.hidden = false;
+  }
+
+  function clearError() {
+    if (!errorEl) return;
+    errorEl.textContent = "";
+    errorEl.hidden = true;
+  }
+
+  function renderSafetyBanner(banner) {
+    if (!safetySlot) return;
+    safetySlot.replaceChildren();
+    if (!banner || !banner.message) return;
+
+    var aside = document.createElement("aside");
+    aside.className = "keeper-banner";
+    aside.setAttribute("role", "alert");
+    aside.setAttribute("aria-label", "Safety Verification Banner");
+
+    var head = document.createElement("div");
+    head.className = "keeper-banner-head";
+    head.textContent = "Safety Verification Notice \u00B7 " + (banner.domain || "safety");
+
+    var p = document.createElement("p");
+    p.textContent = banner.message;
+
+    aside.appendChild(head);
+    aside.appendChild(p);
+    safetySlot.appendChild(aside);
+  }
+
+  function renderCitations(passages) {
+    citationsEl.replaceChildren();
+    if (!Array.isArray(passages) || passages.length === 0) {
+      var empty = document.createElement("p");
+      empty.className = "empty-state";
+      empty.style.padding = "8px 0";
+      empty.textContent = "No matching source passages were cited for this answer.";
+      citationsEl.appendChild(empty);
+      return;
+    }
+
+    for (var i = 0; i < passages.length; i++) {
+      var item = passages[i];
+      var card = document.createElement("article");
+      card.className = "keeper-cite-card";
+
+      var meta = document.createElement("div");
+      meta.className = "catalog-meta";
+      meta.style.marginBottom = "4px";
+
+      var idxPill = document.createElement("span");
+      idxPill.className = "pill mono";
+      idxPill.textContent = "[" + String(item.index || (i + 1)) + "]";
+      meta.appendChild(idxPill);
+
+      var packSpan = document.createElement("span");
+      packSpan.textContent = item.pack_title || "";
+      meta.appendChild(packSpan);
+
+      if (item.slug) {
+        var dot = document.createElement("span");
+        dot.textContent = "\u00B7";
+        meta.appendChild(dot);
+
+        var slugSpan = document.createElement("span");
+        slugSpan.className = "mono";
+        slugSpan.textContent = item.slug;
+        meta.appendChild(slugSpan);
+      }
+
+      var h3 = document.createElement("h3");
+      h3.style.fontSize = "1rem";
+      h3.style.marginBottom = "6px";
+
+      if (isSafeRelativeHref(item.href)) {
+        var link = document.createElement("a");
+        link.setAttribute("href", item.href);
+        link.textContent = item.title || item.slug || "Source";
+        h3.appendChild(link);
+      } else {
+        h3.textContent = item.title || item.slug || "Source";
+      }
+
+      var excerpt = document.createElement("p");
+      excerpt.className = "catalog-excerpt";
+      excerpt.style.fontSize = "0.875rem";
+      excerpt.textContent = item.excerpt || "";
+
+      card.appendChild(meta);
+      card.appendChild(h3);
+      card.appendChild(excerpt);
+      citationsEl.appendChild(card);
+    }
+  }
+
+  function appendLineWithCitations(parent, text, hrefByIndex) {
+    var re = /\[(\d+)\]/g;
+    var lastIdx = 0;
+    var match;
+    while ((match = re.exec(text)) !== null) {
+      if (match.index > lastIdx) {
+        parent.appendChild(document.createTextNode(text.slice(lastIdx, match.index)));
+      }
+      var num = Number(match[1]);
+      var href = hrefByIndex[num];
+      if (href && isSafeRelativeHref(href)) {
+        var a = document.createElement("a");
+        a.className = "keeper-cite-ref";
+        a.setAttribute("href", href);
+        a.textContent = match[0];
+        parent.appendChild(a);
+      } else {
+        parent.appendChild(document.createTextNode(match[0]));
+      }
+      lastIdx = re.lastIndex;
+    }
+    if (lastIdx < text.length) {
+      parent.appendChild(document.createTextNode(text.slice(lastIdx)));
+    }
+  }
+
+  function renderAnswerText(rawText, hrefByIndex) {
+    answerBody.replaceChildren();
+    var blocks = rawText.split(/\n{2,}/);
+    for (var i = 0; i < blocks.length; i++) {
+      var block = blocks[i];
+      if (!block) continue;
+      var p = document.createElement("p");
+      var lines = block.split("\n");
+      for (var j = 0; j < lines.length; j++) {
+        if (j > 0) {
+          p.appendChild(document.createElement("br"));
+        }
+        appendLineWithCitations(p, lines[j], hrefByIndex);
+      }
+      answerBody.appendChild(p);
+    }
+  }
+
+  function setFormField(targetForm, name, value) {
+    if (!targetForm) return;
+    var field = targetForm.querySelector('input[name="' + name + '"]');
+    if (field) {
+      field.value = value;
+    }
+  }
+
+  function updateSaveForms(question, answer, passages) {
+    var compactCitations = [];
+    var primaryPack = "keeper";
+    var primarySlug = "keeper-note";
+    var primaryTitle = question || "Library Keeper Answer";
+    var foundReadPassage = false;
+
+    if (Array.isArray(passages)) {
+      for (var i = 0; i < passages.length; i++) {
+        var p = passages[i];
+        compactCitations.push({
+          index: p.index || (i + 1),
+          pack_title: p.pack_title || "",
+          title: p.title || "",
+          href: isSafeRelativeHref(p.href) ? p.href : ""
+        });
+        if (!foundReadPassage && isSafeRelativeHref(p.href) && p.href.indexOf("/read/") === 0 && p.pack_id && p.slug) {
+          primaryPack = p.pack_id;
+          primarySlug = p.slug;
+          primaryTitle = p.title || primaryTitle;
+          foundReadPassage = true;
+        }
+      }
+    }
+
+    var citationsJson = JSON.stringify(compactCitations);
+    setFormField(wikiForm, "question", question);
+    setFormField(wikiForm, "answer", answer);
+    setFormField(wikiForm, "citations_json", citationsJson);
+
+    setFormField(noteForm, "question", question);
+    setFormField(noteForm, "answer", answer);
+    setFormField(noteForm, "pack_id", primaryPack);
+    setFormField(noteForm, "slug", primarySlug);
+    setFormField(noteForm, "doc_title", primaryTitle);
+    setFormField(noteForm, "citations_json", citationsJson);
+  }
+
+  form.addEventListener("submit", function (evt) {
+    var question = input.value.trim();
+    if (!question) {
+      return;
+    }
+    evt.preventDefault();
+    clearError();
+
+    submitBtn.disabled = true;
+    if (statusEl) statusEl.textContent = "Searching mounted library...";
+    if (safetySlot) safetySlot.replaceChildren();
+    answerBody.replaceChildren();
+    if (answerMeta) answerMeta.textContent = "";
+    citationsEl.replaceChildren();
+    if (saveActions) saveActions.hidden = true;
+
+    var currentPassages = [];
+    var hrefByIndex = {};
+    var fullAnswer = "";
+    var receivedDone = false;
+    var streamFailed = false;
+
+    fetch("/keeper/stream", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept": "text/event-stream"
+      },
+      body: new URLSearchParams({ question: question }).toString()
+    }).then(function (response) {
+      if (!response.ok || !response.body) {
+        return response.text().then(function (txt) {
+          throw new Error(txt || ("Keeper request failed with HTTP " + response.status));
+        });
+      }
+
+      resultArea.hidden = false;
+      answerBody.replaceChildren();
+      if (statusEl) statusEl.textContent = "Streaming grounded answer...";
+
+      var reader = response.body.getReader();
+      var decoder = new TextDecoder("utf-8");
+      var buffer = "";
+
+      function handleEvent(eventName, dataLines) {
+        if (!dataLines.length) return;
+        var payloadStr = dataLines.join("\n");
+        var payload;
+        try {
+          payload = JSON.parse(payloadStr);
+        } catch (_err) {
+          return;
+        }
+
+        if (eventName === "meta") {
+          currentPassages = Array.isArray(payload.passages) ? payload.passages : [];
+          hrefByIndex = {};
+          for (var i = 0; i < currentPassages.length; i++) {
+            var p = currentPassages[i];
+            if (p && p.index && isSafeRelativeHref(p.href)) {
+              hrefByIndex[Number(p.index)] = p.href;
+            }
+          }
+          renderSafetyBanner(payload.safety_banner || null);
+          renderCitations(currentPassages);
+          var metaText = (payload.tier || "") + (payload.model ? (" \u00B7 " + payload.model) : "");
+          if (answerMeta) answerMeta.textContent = metaText;
+          if (modelPill && payload.model) modelPill.textContent = payload.model;
+        } else if (eventName === "token") {
+          if (typeof payload.text === "string" && payload.text.length > 0) {
+            fullAnswer += payload.text;
+            renderAnswerText(fullAnswer, hrefByIndex);
+          }
+        } else if (eventName === "error") {
+          streamFailed = true;
+          showError(payload.message || "Keeper streaming error.");
+          if (saveActions) saveActions.hidden = true;
+          if (statusEl) statusEl.textContent = "";
+        } else if (eventName === "done") {
+          receivedDone = true;
+          if (!streamFailed) {
+            updateSaveForms(question, fullAnswer, currentPassages);
+            if (saveActions && fullAnswer.trim().length > 0) {
+              saveActions.hidden = false;
+            }
+            if (statusEl) statusEl.textContent = "Answer complete.";
+          }
+        }
+      }
+
+      function processBuffer(flushFinal) {
+        buffer = buffer.replace(/\r\n/g, "\n");
+        var boundary;
+        while ((boundary = buffer.indexOf("\n\n")) !== -1) {
+          var rawEvent = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          dispatchRawEvent(rawEvent);
+        }
+        if (flushFinal && buffer.trim().length > 0) {
+          dispatchRawEvent(buffer);
+          buffer = "";
+        }
+      }
+
+      function dispatchRawEvent(rawEvent) {
+        var lines = rawEvent.split("\n");
+        var eventName = "message";
+        var dataLines = [];
+        for (var i = 0; i < lines.length; i++) {
+          var line = lines[i];
+          if (!line || line.charAt(0) === ":") continue;
+          if (line.indexOf("event:") === 0) {
+            eventName = line.slice(6).trim();
+          } else if (line.indexOf("data:") === 0) {
+            dataLines.push(line.slice(5).trim());
+          }
+        }
+        handleEvent(eventName, dataLines);
+      }
+
+      function pump() {
+        return reader.read().then(function (step) {
+          if (step.done) {
+            buffer += decoder.decode();
+            processBuffer(true);
+            if (!streamFailed && !receivedDone) {
+              if (fullAnswer.trim().length > 0) {
+                updateSaveForms(question, fullAnswer, currentPassages);
+                if (saveActions) saveActions.hidden = false;
+              }
+              if (statusEl) statusEl.textContent = "Answer complete.";
+            }
+            return;
+          }
+          buffer += decoder.decode(step.value, { stream: true });
+          processBuffer(false);
+          return pump();
+        });
+      }
+
+      return pump();
+    }).catch(function (err) {
+      showError(err && err.message ? err.message : "Failed to contact Library Keeper.");
+      if (statusEl) statusEl.textContent = "";
+    }).finally(function () {
+      submitBtn.disabled = false;
+    });
+  });
+})();
+</script>
+{% endblock %}

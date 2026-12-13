@@ -1,0 +1,1585 @@
+//! Library Keeper web UI routes (SSE streaming + zero-JS POST fallback) (PGM-503).
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::fmt::Write as _;
+use std::io::ErrorKind;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use askama::Template;
+use axum::body::{Body, Bytes};
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use axum::{Form, Router};
+use futures_core::Stream;
+use pergamon_core::error::PergamonError;
+use pergamon_core::library::annotations::{
+    MAX_DOC_TITLE_CHARS, MAX_NOTE_BODY_CHARS, MAX_PACK_ID_CHARS, MAX_SLUG_CHARS,
+    MAX_TEXT_QUOTE_CHARS, NewAnnotation,
+};
+use pergamon_core::library::wiki::{DEFAULT_WIKI_AUTHOR, MAX_WIKI_SLUG_LEN, slugify_wiki_title};
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+
+use crate::keeper::rag::{self, RetrievedPassage, SafetyBanner};
+use crate::profiles_routes;
+use crate::routes::{AppState, theme_from_headers};
+use crate::theme::Theme;
+
+/// Maximum accepted request body size for `POST /keeper/stream` (32 KiB).
+const MAX_STREAM_REQUEST_BYTES: usize = 32 * 1024;
+
+/// Maximum question length in Unicode scalar values.
+const MAX_QUESTION_CHARS: usize = 2000;
+
+/// Minimal 404 body returned whenever Keeper is unconfigured or offline.
+const KEEPER_UNAVAILABLE_HTML: &str = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+<title>Not Found · Pergamon</title></head><body><h1>404 Not Found</h1>\
+<p>The requested page is not available.</p><p><a href=\"/\">Return to Library</a></p></body></html>";
+
+/// Returns the sub-router for the Library Keeper web UI, SSE stream, and save actions.
+pub fn router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/keeper", get(keeper_get_handler).post(keeper_post_handler))
+        .route("/keeper/stream", post(keeper_stream_handler))
+        .route("/keeper/save-wiki", post(keeper_save_wiki_handler))
+        .route("/keeper/save-note", post(keeper_save_note_handler))
+}
+
+#[derive(Template)]
+#[template(path = "keeper.html")]
+struct KeeperTemplate {
+    theme: Theme,
+    active_profile: Option<String>,
+    is_signed_in: bool,
+    tier: String,
+    model_label: String,
+    question: String,
+    has_answer: bool,
+    answer_html: String,
+    answer_raw: String,
+    answer_model: String,
+    safety_banner: Option<SafetyBanner>,
+    passages: Vec<KeeperPassageView>,
+    citations_json: String,
+    note_pack_id: String,
+    note_slug: String,
+    note_doc_title: String,
+    error: Option<String>,
+}
+
+struct KeeperPassageView {
+    index: usize,
+    pack_title: String,
+    slug: String,
+    title: String,
+    safe_href: Option<String>,
+    excerpt: String,
+}
+
+impl From<&RetrievedPassage> for KeeperPassageView {
+    fn from(p: &RetrievedPassage) -> Self {
+        Self {
+            index: p.index,
+            pack_title: p.pack_title.clone(),
+            slug: p.slug.clone(),
+            title: p.title.clone(),
+            safe_href: is_safe_relative_href(&p.href).then(|| p.href.clone()),
+            excerpt: p.excerpt.clone(),
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct KeeperQueryParams {
+    #[serde(default)]
+    q: String,
+}
+
+#[derive(Deserialize)]
+struct KeeperAskForm {
+    #[serde(default)]
+    question: String,
+}
+
+#[derive(Deserialize)]
+struct SaveWikiForm {
+    #[serde(default)]
+    question: String,
+    #[serde(default)]
+    answer: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    citations_json: String,
+}
+
+#[derive(Deserialize)]
+struct SaveNoteForm {
+    #[serde(default)]
+    question: String,
+    #[serde(default)]
+    answer: String,
+    #[serde(default)]
+    pack_id: String,
+    #[serde(default)]
+    slug: String,
+    #[serde(default)]
+    doc_title: String,
+    #[serde(default)]
+    citations_json: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SavedCitation {
+    index: usize,
+    #[serde(default)]
+    pack_title: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    href: String,
+}
+
+#[derive(Serialize)]
+struct SseMetaPayload {
+    passages: Vec<RetrievedPassage>,
+    safety_banner: Option<SafetyBanner>,
+    tier: String,
+    model: String,
+}
+
+#[derive(Serialize)]
+struct SseTokenPayload {
+    text: String,
+}
+
+#[derive(Serialize)]
+struct SseErrorPayload {
+    message: String,
+}
+
+async fn keeper_get_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<KeeperQueryParams>,
+) -> Response {
+    let status = state.keeper.status().await;
+    if !status.online {
+        return keeper_not_found();
+    }
+
+    let theme = theme_from_headers(&headers);
+    let current = profiles_routes::current_profile(&state, &headers);
+    let is_signed_in = current.is_some();
+    let active_profile = current.map(|p| p.display_name);
+    let question = sanitize_question(&query.q);
+    let model_label = status.model.unwrap_or_else(|| "local-model".to_owned());
+
+    render_template(
+        StatusCode::OK,
+        &KeeperTemplate {
+            theme,
+            active_profile,
+            is_signed_in,
+            tier: status.tier.to_string(),
+            model_label,
+            question,
+            has_answer: false,
+            answer_html: String::new(),
+            answer_raw: String::new(),
+            answer_model: String::new(),
+            safety_banner: None,
+            passages: Vec::new(),
+            citations_json: "[]".to_owned(),
+            note_pack_id: "keeper".to_owned(),
+            note_slug: "keeper-note".to_owned(),
+            note_doc_title: "Library Keeper Answer".to_owned(),
+            error: None,
+        },
+    )
+}
+
+async fn keeper_post_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<KeeperAskForm>,
+) -> Response {
+    let status = state.keeper.status().await;
+    if !status.online {
+        return keeper_not_found();
+    }
+
+    let theme = theme_from_headers(&headers);
+    let current = profiles_routes::current_profile(&state, &headers);
+    let is_signed_in = current.is_some();
+    let active_profile = current.map(|p| p.display_name);
+    let question = sanitize_question(&form.question);
+    let default_model = status.model.unwrap_or_else(|| "local-model".to_owned());
+
+    if question.is_empty() {
+        return render_template(
+            StatusCode::BAD_REQUEST,
+            &KeeperTemplate {
+                theme,
+                active_profile,
+                is_signed_in,
+                tier: status.tier.to_string(),
+                model_label: default_model,
+                question,
+                has_answer: false,
+                answer_html: String::new(),
+                answer_raw: String::new(),
+                answer_model: String::new(),
+                safety_banner: None,
+                passages: Vec::new(),
+                citations_json: "[]".to_owned(),
+                note_pack_id: "keeper".to_owned(),
+                note_slug: "keeper-note".to_owned(),
+                note_doc_title: "Library Keeper Answer".to_owned(),
+                error: Some("Please enter a question to ask the Library Keeper.".to_owned()),
+            },
+        );
+    }
+
+    match rag::ask_keeper(&state.registry, &state.library, &state.keeper, &question).await {
+        Ok(result) => {
+            let answer_html = render_answer_with_citations_html(&result.answer, &result.passages);
+            let answer_model = if result.model.trim().is_empty() {
+                default_model.clone()
+            } else {
+                result.model.clone()
+            };
+            let saved_citations = to_saved_citations(&result.passages);
+            let citations_json =
+                serde_json::to_string(&saved_citations).unwrap_or_else(|_| "[]".to_owned());
+            let (note_pack_id, note_slug, note_doc_title) =
+                resolve_note_target(&result.passages, &question);
+            let passage_views: Vec<KeeperPassageView> = result
+                .passages
+                .iter()
+                .map(KeeperPassageView::from)
+                .collect();
+
+            render_template(
+                StatusCode::OK,
+                &KeeperTemplate {
+                    theme,
+                    active_profile,
+                    is_signed_in,
+                    tier: result.tier.to_string(),
+                    model_label: answer_model.clone(),
+                    question,
+                    has_answer: true,
+                    answer_html,
+                    answer_raw: result.answer,
+                    answer_model,
+                    safety_banner: result.safety_banner,
+                    passages: passage_views,
+                    citations_json,
+                    note_pack_id,
+                    note_slug,
+                    note_doc_title,
+                    error: None,
+                },
+            )
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "Keeper request failed");
+            render_template(
+                StatusCode::BAD_GATEWAY,
+                &KeeperTemplate {
+                    theme,
+                    active_profile,
+                    is_signed_in,
+                    tier: status.tier.to_string(),
+                    model_label: default_model,
+                    question,
+                    has_answer: false,
+                    answer_html: String::new(),
+                    answer_raw: String::new(),
+                    answer_model: String::new(),
+                    safety_banner: None,
+                    passages: Vec::new(),
+                    citations_json: "[]".to_owned(),
+                    note_pack_id: "keeper".to_owned(),
+                    note_slug: "keeper-note".to_owned(),
+                    note_doc_title: "Library Keeper Answer".to_owned(),
+                    error: Some(format!("Library Keeper could not answer right now: {err}")),
+                },
+            )
+        }
+    }
+}
+
+async fn keeper_stream_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let status = state.keeper.status().await;
+    if !status.online {
+        return keeper_not_found();
+    }
+
+    if body.len() > MAX_STREAM_REQUEST_BYTES {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "Request body too large").into_response();
+    }
+
+    let raw_question = match parse_stream_question(&headers, &body) {
+        Ok(q) => q,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+    let question = sanitize_question(&raw_question);
+    if question.is_empty() {
+        return (StatusCode::BAD_REQUEST, "Question must not be empty").into_response();
+    }
+
+    let (passages, safety_banner, rx) =
+        match rag::ask_keeper_stream(&state.registry, &state.library, &state.keeper, &question)
+            .await
+        {
+            Ok(parts) => parts,
+            Err(err) => {
+                tracing::warn!(error = %err, "Keeper stream request failed");
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    format!("Library Keeper error: {err}"),
+                )
+                    .into_response();
+            }
+        };
+
+    let meta_payload = SseMetaPayload {
+        passages,
+        safety_banner,
+        tier: status.tier.to_string(),
+        model: status.model.unwrap_or_else(|| "local-model".to_owned()),
+    };
+    let meta_json = serde_json::to_string(&meta_payload).unwrap_or_else(|_| "{}".to_owned());
+    let meta_frame = Bytes::from(format!("event: meta\ndata: {meta_json}\n\n"));
+
+    let stream = KeeperSseStream {
+        meta_frame: Some(meta_frame),
+        rx,
+        done_sent: false,
+    };
+
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream; charset=utf-8"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-cache, no-store"),
+            ),
+            (
+                header::HeaderName::from_static("x-accel-buffering"),
+                HeaderValue::from_static("no"),
+            ),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+async fn keeper_save_wiki_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<SaveWikiForm>,
+) -> Response {
+    if !state.keeper.is_available().await {
+        return keeper_not_found();
+    }
+
+    let question = sanitize_question(&form.question);
+    let answer = form.answer.trim();
+    if question.is_empty() && answer.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Cannot save an empty Keeper answer to the wiki.",
+        )
+            .into_response();
+    }
+
+    let title_source = if !form.title.trim().is_empty() {
+        form.title.trim().to_owned()
+    } else if !question.is_empty() {
+        format!("Keeper: {question}")
+    } else {
+        "Library Keeper Note".to_owned()
+    };
+    let title = truncate_chars(&title_source, 160);
+
+    let citations: Vec<SavedCitation> =
+        serde_json::from_str(&form.citations_json).unwrap_or_default();
+    let body_md = build_wiki_markdown(&question, answer, &citations);
+
+    let author = profiles_routes::active_profile_name(&state, &headers)
+        .unwrap_or_else(|| DEFAULT_WIKI_AUTHOR.to_owned());
+    let taxonomy = vec!["keeper".to_owned()];
+
+    match state.library.create_wiki_article(
+        &title,
+        None,
+        &body_md,
+        &author,
+        &taxonomy,
+        "Saved from Library Keeper",
+    ) {
+        Ok(created) => Redirect::to(&format!("/wiki/{}", created.article.slug)).into_response(),
+        Err(PergamonError::Io(io_err)) if io_err.kind() == ErrorKind::AlreadyExists => {
+            let unique_slug = build_unique_wiki_slug(&title, &body_md);
+            match state.library.create_wiki_article(
+                &title,
+                Some(&unique_slug),
+                &body_md,
+                &author,
+                &taxonomy,
+                "Saved from Library Keeper",
+            ) {
+                Ok(created) => {
+                    Redirect::to(&format!("/wiki/{}", created.article.slug)).into_response()
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "failed to save Keeper answer to wiki after slug retry");
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Could not save Keeper answer to Local Wiki.",
+                    )
+                        .into_response()
+                }
+            }
+        }
+        Err(PergamonError::Io(io_err)) if io_err.kind() == ErrorKind::InvalidInput => {
+            (StatusCode::BAD_REQUEST, io_err.to_string()).into_response()
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "failed to save Keeper answer to wiki");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not save Keeper answer to Local Wiki.",
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn keeper_save_note_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<SaveNoteForm>,
+) -> Response {
+    if !state.keeper.is_available().await {
+        return keeper_not_found();
+    }
+
+    let Some(profile) = profiles_routes::current_profile(&state, &headers) else {
+        return Redirect::to("/profiles").into_response();
+    };
+
+    let question = sanitize_question(&form.question);
+    let answer = form.answer.trim();
+    if question.is_empty() && answer.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Cannot save an empty Keeper answer to Margin Notes.",
+        )
+            .into_response();
+    }
+
+    let citations: Vec<SavedCitation> =
+        serde_json::from_str(&form.citations_json).unwrap_or_default();
+
+    let pack_id = {
+        let trimmed = form.pack_id.trim();
+        let val = if trimmed.is_empty() {
+            "keeper"
+        } else {
+            trimmed
+        };
+        truncate_chars(val, MAX_PACK_ID_CHARS)
+    };
+    let slug = {
+        let trimmed = form.slug.trim();
+        let fallback = slugify_wiki_title(&question);
+        let val = if !trimmed.is_empty() {
+            trimmed
+        } else if !fallback.is_empty() {
+            fallback.as_str()
+        } else {
+            "keeper-note"
+        };
+        truncate_chars(val, MAX_SLUG_CHARS)
+    };
+    let doc_title = {
+        let trimmed = form.doc_title.trim();
+        let val = if !trimmed.is_empty() {
+            trimmed
+        } else if !question.is_empty() {
+            question.as_str()
+        } else {
+            "Library Keeper Answer"
+        };
+        truncate_chars(val, MAX_DOC_TITLE_CHARS)
+    };
+
+    let text_quote = if question.is_empty() {
+        String::new()
+    } else {
+        truncate_chars(&format!("Keeper Q: {question}"), MAX_TEXT_QUOTE_CHARS)
+    };
+
+    let mut full_note = answer.to_owned();
+    if !citations.is_empty() {
+        if !full_note.is_empty() {
+            full_note.push_str("\n\n");
+        }
+        full_note.push_str("Sources:\n");
+        for cite in &citations {
+            let _ = writeln!(
+                full_note,
+                "[{}] {} ({})",
+                cite.index,
+                cite.title.trim(),
+                cite.pack_title.trim()
+            );
+        }
+    }
+    let note_body = truncate_chars(full_note.trim(), MAX_NOTE_BODY_CHARS);
+
+    let input = NewAnnotation {
+        profile_id: profile.profile_id,
+        pack_id,
+        slug,
+        doc_title,
+        text_quote,
+        prefix: String::new(),
+        suffix: String::new(),
+        note_body,
+        color: "blue".to_owned(),
+        is_public: false,
+    };
+
+    match state.library.create_annotation(input) {
+        Ok(_) => Redirect::to("/notes").into_response(),
+        Err(PergamonError::Io(io_err)) if io_err.kind() == ErrorKind::InvalidInput => {
+            (StatusCode::BAD_REQUEST, io_err.to_string()).into_response()
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "failed to save Keeper answer to margin notes");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not save Keeper answer to Margin Notes.",
+            )
+                .into_response()
+        }
+    }
+}
+
+struct KeeperSseStream {
+    meta_frame: Option<Bytes>,
+    rx: mpsc::Receiver<std::result::Result<String, String>>,
+    done_sent: bool,
+}
+
+impl Stream for KeeperSseStream {
+    type Item = std::result::Result<Bytes, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(frame) = self.meta_frame.take() {
+            return Poll::Ready(Some(Ok(frame)));
+        }
+        if self.done_sent {
+            return Poll::Ready(None);
+        }
+
+        match self.rx.poll_recv(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(Ok(text))) => {
+                let data = serde_json::to_string(&SseTokenPayload { text })
+                    .unwrap_or_else(|_| "{\"text\":\"\"}".to_owned());
+                let frame = format!("event: token\ndata: {data}\n\n");
+                Poll::Ready(Some(Ok(Bytes::from(frame))))
+            }
+            Poll::Ready(Some(Err(message))) => {
+                self.done_sent = true;
+                let data = serde_json::to_string(&SseErrorPayload { message })
+                    .unwrap_or_else(|_| "{\"message\":\"stream error\"}".to_owned());
+                let frame = format!("event: error\ndata: {data}\n\n");
+                Poll::Ready(Some(Ok(Bytes::from(frame))))
+            }
+            Poll::Ready(None) => {
+                self.done_sent = true;
+                Poll::Ready(Some(Ok(Bytes::from_static(b"event: done\ndata: {}\n\n"))))
+            }
+        }
+    }
+}
+
+fn keeper_not_found() -> Response {
+    (StatusCode::NOT_FOUND, Html(KEEPER_UNAVAILABLE_HTML)).into_response()
+}
+
+fn render_template<T: Template>(status: StatusCode, tmpl: &T) -> Response {
+    match tmpl.render() {
+        Ok(html) => (status, Html(html)).into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "Keeper template render failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
+        }
+    }
+}
+
+fn sanitize_question(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .take(MAX_QUESTION_CHARS)
+        .collect();
+    cleaned.trim().to_owned()
+}
+
+fn parse_stream_question(headers: &HeaderMap, body: &[u8]) -> std::result::Result<String, String> {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if content_type.contains("application/json")
+        || (!content_type.contains("application/x-www-form-urlencoded")
+            && body.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'{'))
+    {
+        let payload: KeeperAskForm =
+            serde_json::from_slice(body).map_err(|err| format!("Invalid JSON body: {err}"))?;
+        return Ok(payload.question);
+    }
+
+    let raw_str =
+        std::str::from_utf8(body).map_err(|_| "Request body must be valid UTF-8".to_owned())?;
+    for pair in raw_str.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if percent_decode_form(k) == "question" {
+            return Ok(percent_decode_form(v));
+        }
+    }
+
+    Err("Missing 'question' field".to_owned())
+}
+
+fn percent_decode_form(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (from_hex(bytes[i + 1]), from_hex(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const fn from_hex(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_safe_relative_href(href: &str) -> bool {
+    href.len() > 1
+        && href.starts_with('/')
+        && !href.starts_with("//")
+        && !href.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '\\' | '(' | ')' | '"' | '\'' | '<' | '>')
+        })
+}
+
+fn render_answer_with_citations_html(answer: &str, passages: &[RetrievedPassage]) -> String {
+    let href_by_index: HashMap<usize, &str> = passages
+        .iter()
+        .filter(|p| is_safe_relative_href(&p.href))
+        .map(|p| (p.index, p.href.as_str()))
+        .collect();
+
+    let normalized = answer.replace("\r\n", "\n");
+    let mut out = String::with_capacity(normalized.len() + 64);
+
+    for block in normalized.split("\n\n") {
+        let trimmed = block.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        out.push_str("<p>");
+        for (line_idx, line) in trimmed.split('\n').enumerate() {
+            if line_idx > 0 {
+                out.push_str("<br>");
+            }
+            write_line_with_citations_html(&mut out, line, &href_by_index);
+        }
+        out.push_str("</p>");
+    }
+
+    if out.is_empty() {
+        out.push_str("<p></p>");
+    }
+
+    out
+}
+
+fn write_line_with_citations_html(
+    out: &mut String,
+    line: &str,
+    href_by_index: &HashMap<usize, &str>,
+) {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        if bytes[i] == b'[' {
+            let mut j = i + 1;
+            while j < len && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1
+                && j < len
+                && bytes[j] == b']'
+                && let Ok(num) = line[i + 1..j].parse::<usize>()
+                && let Some(&href) = href_by_index.get(&num)
+            {
+                let _ = write!(
+                    out,
+                    "<a class=\"keeper-cite-ref\" href=\"{}\">[{num}]</a>",
+                    escape_html(href)
+                );
+                i = j + 1;
+                continue;
+            }
+        }
+
+        let ch = line[i..].chars().next().unwrap_or(' ');
+        push_escaped_char(out, ch);
+        i += ch.len_utf8();
+    }
+}
+
+fn escape_html(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        push_escaped_char(&mut escaped, ch);
+    }
+    escaped
+}
+
+fn push_escaped_char(out: &mut String, ch: char) {
+    match ch {
+        '&' => out.push_str("&amp;"),
+        '<' => out.push_str("&lt;"),
+        '>' => out.push_str("&gt;"),
+        '"' => out.push_str("&quot;"),
+        '\'' => out.push_str("&#39;"),
+        _ => out.push(ch),
+    }
+}
+
+fn to_saved_citations(passages: &[RetrievedPassage]) -> Vec<SavedCitation> {
+    passages
+        .iter()
+        .map(|p| SavedCitation {
+            index: p.index,
+            pack_title: p.pack_title.clone(),
+            title: p.title.clone(),
+            href: if is_safe_relative_href(&p.href) {
+                p.href.clone()
+            } else {
+                String::new()
+            },
+        })
+        .collect()
+}
+
+fn resolve_note_target(passages: &[RetrievedPassage], question: &str) -> (String, String, String) {
+    if let Some(first_read) = passages
+        .iter()
+        .find(|p| p.href.starts_with("/read/") && !p.pack_id.is_empty() && !p.slug.is_empty())
+    {
+        return (
+            first_read.pack_id.clone(),
+            first_read.slug.clone(),
+            first_read.title.clone(),
+        );
+    }
+
+    let slug = {
+        let s = slugify_wiki_title(question);
+        if s.is_empty() {
+            "keeper-note".to_owned()
+        } else {
+            s
+        }
+    };
+    let title = if question.is_empty() {
+        "Library Keeper Answer".to_owned()
+    } else {
+        question.to_owned()
+    };
+    ("keeper".to_owned(), slug, title)
+}
+
+fn build_wiki_markdown(question: &str, answer: &str, citations: &[SavedCitation]) -> String {
+    let mut md = String::new();
+    if !question.is_empty() {
+        md.push_str("## Question\n\n");
+        md.push_str(question);
+        md.push_str("\n\n");
+    }
+    md.push_str("## Library Keeper Answer\n\n");
+    md.push_str(answer);
+    md.push('\n');
+
+    if !citations.is_empty() {
+        md.push_str("\n## Cited Sources\n\n");
+        for cite in citations {
+            let label = sanitize_markdown_label(if cite.title.trim().is_empty() {
+                "Source"
+            } else {
+                cite.title.trim()
+            });
+            let pack = cite.pack_title.trim();
+            if is_safe_relative_href(&cite.href) {
+                if pack.is_empty() {
+                    let _ = writeln!(md, "{}. [{}]({})", cite.index, label, cite.href);
+                } else {
+                    let _ = writeln!(md, "{}. [{}]({}) — {}", cite.index, label, cite.href, pack);
+                }
+            } else if pack.is_empty() {
+                let _ = writeln!(md, "{}. {}", cite.index, label);
+            } else {
+                let _ = writeln!(md, "{}. {} — {}", cite.index, label, pack);
+            }
+        }
+    }
+
+    md
+}
+
+fn sanitize_markdown_label(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| match c {
+            '[' | ']' | '\r' | '\n' => ' ',
+            _ => c,
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn build_unique_wiki_slug(title: &str, body_md: &str) -> String {
+    let mut base = slugify_wiki_title(title);
+    if base.is_empty() {
+        base = "keeper-note".to_owned();
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(title.as_bytes());
+    hasher.update(body_md.as_bytes());
+    hasher.update(&nanos.to_le_bytes());
+    let hex = hasher.finalize().to_hex().to_string();
+    let suffix = &hex[..8];
+    let max_base_len = MAX_WIKI_SLUG_LEN.saturating_sub(suffix.len() + 1);
+    if base.len() > max_base_len {
+        base.truncate(max_base_len);
+        while base.ends_with('-') {
+            base.pop();
+        }
+    }
+    if base.is_empty() {
+        format!("keeper-{suffix}")
+    } else {
+        format!("{base}-{suffix}")
+    }
+}
+
+fn truncate_chars(input: &str, max_chars: usize) -> String {
+    input.chars().take(max_chars).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use pergamon_core::config::{Config, KeeperTier};
+    use pergamon_core::library::LibraryDb;
+    use pergamon_core::pack::types::{
+        ContentFormat, DocType, DocumentInput, MediaTier, PackMetaInput,
+    };
+    use pergamon_core::pack::writer::{PackWriter, SolidBlockConfig};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use crate::keeper::client::KeeperClient;
+    use crate::registry::PackRegistry;
+    use crate::routes::build_router;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "pergamon_keeper_routes_{label}_{}_{seq}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp test dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct RawHttpResponse {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl RawHttpResponse {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        }
+
+        fn body_str(&self) -> &str {
+            std::str::from_utf8(&self.body).expect("utf-8 response body")
+        }
+    }
+
+    async fn send_http(addr: std::net::SocketAddr, request: &str) -> RawHttpResponse {
+        let mut stream = TcpStream::connect(addr).await.expect("connect to server");
+        let wire_request = if request.to_ascii_lowercase().contains("\r\nconnection:") {
+            request.to_owned()
+        } else {
+            request.replacen("\r\n\r\n", "\r\nConnection: close\r\n\r\n", 1)
+        };
+        stream
+            .write_all(wire_request.as_bytes())
+            .await
+            .expect("write request");
+
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.expect("read response");
+
+        let split_pos = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP header terminator");
+        let head = std::str::from_utf8(&buf[..split_pos]).expect("utf-8 headers");
+        let raw_body = &buf[split_pos + 4..];
+
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next().expect("status line");
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .expect("status code")
+            .parse()
+            .expect("numeric status code");
+
+        let headers: Vec<(String, String)> = lines
+            .filter_map(|line| {
+                line.split_once(':')
+                    .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+            })
+            .collect();
+
+        let is_chunked = headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        });
+        let body = if is_chunked {
+            decode_chunked(raw_body)
+        } else {
+            raw_body.to_vec()
+        };
+
+        RawHttpResponse {
+            status,
+            headers,
+            body,
+        }
+    }
+
+    fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
+            let size_str = std::str::from_utf8(&data[..pos]).unwrap_or("0").trim();
+            let size_hex = size_str.split(';').next().unwrap_or("0").trim();
+            let Ok(chunk_size) = usize::from_str_radix(size_hex, 16) else {
+                break;
+            };
+            data = &data[pos + 2..];
+            if chunk_size == 0 || data.len() < chunk_size {
+                break;
+            }
+            out.extend_from_slice(&data[..chunk_size]);
+            data = &data[chunk_size..];
+            if data.starts_with(b"\r\n") {
+                data = &data[2..];
+            }
+        }
+        out
+    }
+
+    async fn post_form(
+        addr: std::net::SocketAddr,
+        path: &str,
+        body: &str,
+        cookie: Option<&str>,
+    ) -> RawHttpResponse {
+        let mut req = format!(
+            "POST {path} HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\n\
+             Content-Length: {}\r\n",
+            body.len()
+        );
+        if let Some(c) = cookie {
+            req.push_str(&format!("Cookie: {c}\r\n"));
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        send_http(addr, &req).await
+    }
+
+    async fn post_json(addr: std::net::SocketAddr, path: &str, body: &str) -> RawHttpResponse {
+        let req = format!(
+            "POST {path} HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n\
+             {body}",
+            body.len()
+        );
+        send_http(addr, &req).await
+    }
+
+    fn extract_cookie_pair(set_cookie: &str) -> String {
+        set_cookie
+            .split(';')
+            .next()
+            .expect("cookie pair")
+            .trim()
+            .to_owned()
+    }
+
+    fn build_medical_test_pack(dir: &Path) {
+        let meta = PackMetaInput {
+            pack_id: "field-med".to_owned(),
+            title: "Field Medicine Manual".to_owned(),
+            description: "Offline emergency medical reference".to_owned(),
+            source_url: "https://example.org/field-med".to_owned(),
+            license: "CC-BY-SA-4.0".to_owned(),
+            language: "en".to_owned(),
+            media_tier: MediaTier::Text,
+            created_at: "2026-12-13T00:00:00Z".to_owned(),
+        };
+        let cfg = SolidBlockConfig {
+            target_block_bytes: 2048,
+            compression_level: 3,
+            train_dict: false,
+            dict_max_bytes: 0,
+        };
+        let mut writer =
+            PackWriter::create(&dir.join("01-field-med.perg"), meta, cfg).expect("create pack");
+        let body = "<p>Irrigate wounds thoroughly with clean boiled drinking water to prevent infection. Apply direct sterile pressure to control bleeding.</p>";
+        writer.add_document(DocumentInput {
+            slug: "wound-water-care".to_owned(),
+            parent_slug: None,
+            doc_type: DocType::Manual,
+            title: "Wound Irrigation and Bleeding Control".to_owned(),
+            subtitle: None,
+            author: Some("Dr. Galen".to_owned()),
+            published_year: Some(2026),
+            language: "en".to_owned(),
+            summary: Some("Emergency wound cleaning with boiled water and bleeding control.".to_owned()),
+            content_format: ContentFormat::Html,
+            body: body.as_bytes().to_vec(),
+            plain_text: "Irrigate wounds thoroughly with clean boiled drinking water to prevent infection. Apply direct sterile pressure to control bleeding.".to_owned(),
+            toc_json: None,
+            metadata_json: None,
+            word_count: 20,
+            taxonomy: vec!["medicine/first-aid".to_owned(), "medicine".to_owned()],
+        });
+        writer.finish().expect("finish pack");
+    }
+
+    /// Spawns a local mock OpenAI-compatible `llama-server` answering `/health`,
+    /// `/v1/models`, and both non-streaming and SSE streaming `/v1/chat/completions`.
+    async fn spawn_mock_llama_server() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock llama-server");
+        let addr = listener.local_addr().expect("mock addr");
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32 * 1024];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+
+                    if first_line.starts_with("GET /health ") {
+                        let body = r#"{"status":"ok"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else if first_line.starts_with("GET /v1/models ") {
+                        let body =
+                            r#"{"object":"list","data":[{"id":"qwen2.5-1.5b-instruct-q4"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else if first_line.starts_with("POST /v1/chat/completions ") {
+                        let req_body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                        let is_stream = req_body.contains("\"stream\":true")
+                            || req_body.contains("\"stream\": true");
+                        if is_stream {
+                            let sse = concat!(
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"Clean wounds with boiled water \"}}]}\n\n",
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"and apply direct pressure [1].\"}}]}\n\n",
+                                "data: [DONE]\n\n"
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                                sse.len()
+                            );
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                        } else {
+                            let body = r#"{"model":"qwen2.5-1.5b-instruct-q4","choices":[{"message":{"role":"assistant","content":"Clean wounds with boiled water and apply direct sterile pressure [1]."}}],"usage":{"prompt_tokens":42,"completion_tokens":14}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                        }
+                    } else {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    async fn spawn_server_with_config(
+        cfg: Config,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<AppState>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let registry = PackRegistry::new(&cfg).expect("create registry");
+        let library = Arc::new(
+            LibraryDb::open(&cfg.storage.data_dir.join("library.db")).expect("open library.db"),
+        );
+        let keeper = Arc::new(KeeperClient::from_config(&cfg));
+        let state = Arc::new(AppState {
+            config: cfg,
+            registry,
+            library,
+            keeper,
+        });
+        let router = build_router(Arc::clone(&state));
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("server addr");
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("serve");
+        });
+        (addr, state, handle)
+    }
+
+    #[tokio::test]
+    async fn disabled_or_offline_keeper_returns_404_and_hides_all_ui_markup() {
+        let guard = TempDirGuard::new("disabled");
+        build_medical_test_pack(&guard.path);
+
+        let mut cfg = Config::default();
+        cfg.storage.packs_dir = guard.path.clone();
+        cfg.storage.data_dir = guard.path.join("data");
+        cfg.storage.models_dir = guard.path.join("models");
+        // Default: keeper.enabled = false
+        let (addr, _state, server_task) = spawn_server_with_config(cfg).await;
+
+        let keeper_get = send_http(addr, "GET /keeper HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert_eq!(keeper_get.status, 404);
+
+        let keeper_post = post_form(addr, "/keeper", "question=water", None).await;
+        assert_eq!(keeper_post.status, 404);
+
+        let keeper_stream = post_form(addr, "/keeper/stream", "question=water", None).await;
+        assert_eq!(keeper_stream.status, 404);
+
+        let save_wiki = post_form(
+            addr,
+            "/keeper/save-wiki",
+            "question=water&answer=boil+it",
+            None,
+        )
+        .await;
+        assert_eq!(save_wiki.status, 404);
+
+        let save_note = post_form(
+            addr,
+            "/keeper/save-note",
+            "question=water&answer=boil+it",
+            None,
+        )
+        .await;
+        assert_eq!(save_note.status, 404);
+
+        let search = send_http(
+            addr,
+            "GET /search?q=water HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(search.status, 200);
+        let search_html = search.body_str();
+        assert!(!search_html.contains("Ask the Keeper"));
+        assert!(!search_html.contains("Ask the Library Keeper"));
+        assert!(!search_html.contains("/keeper"));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn online_keeper_supports_zero_js_post_sse_stream_and_save_to_wiki_and_notes() {
+        let guard = TempDirGuard::new("online");
+        build_medical_test_pack(&guard.path);
+        let (mock_endpoint, mock_task) = spawn_mock_llama_server().await;
+
+        let mut cfg = Config::default();
+        cfg.storage.packs_dir = guard.path.clone();
+        cfg.storage.data_dir = guard.path.join("data");
+        cfg.storage.models_dir = guard.path.join("models");
+        cfg.keeper.enabled = true;
+        cfg.keeper.tier = Some(KeeperTier::Tier2);
+        cfg.keeper.endpoint = Some(mock_endpoint);
+
+        let (addr, state, server_task) = spawn_server_with_config(cfg).await;
+
+        // 1. Search page shows compact "Ask the Library Keeper" card + Keeper nav link when online.
+        let search = send_http(
+            addr,
+            "GET /search?q=water HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(search.status, 200);
+        let search_html = search.body_str();
+        assert!(search_html.contains("Ask the Library Keeper"));
+        assert!(search_html.contains("href=\"/keeper\""));
+        assert!(search_html.contains("/keeper?q=water"));
+
+        // 2. GET /keeper?q=... renders Keeper UI with model and tier.
+        let get_keeper = send_http(
+            addr,
+            "GET /keeper?q=wound+bleeding+water HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(get_keeper.status, 200);
+        let get_html = get_keeper.body_str();
+        assert!(get_html.contains("Library Keeper"));
+        assert!(get_html.contains("tier2"));
+        assert!(get_html.contains("qwen2.5-1.5b-instruct-q4"));
+        assert!(get_html.contains("wound bleeding water"));
+
+        // 3. POST /keeper (zero-JS fallback) returns 200 OK with grounded answer, clickable citations, and medical safety banner.
+        let post_keeper = post_form(
+            addr,
+            "/keeper",
+            "question=How+do+I+clean+a+bleeding+wound+with+water%3F",
+            None,
+        )
+        .await;
+        assert_eq!(post_keeper.status, 200);
+        let post_html = post_keeper.body_str();
+        assert!(post_html.contains("Clean wounds with boiled water"));
+        assert!(post_html.contains("href=\"/read/field-med/wound-water-care\""));
+        assert!(post_html.contains("Medical Safety Notice"));
+        assert!(post_html.contains("action=\"/keeper/save-wiki\""));
+
+        // 4. POST /keeper/stream (form-encoded) returns SSE meta, token, and done events.
+        let stream_resp = post_form(
+            addr,
+            "/keeper/stream",
+            "question=How+do+I+treat+bleeding+wounds+with+water%3F",
+            None,
+        )
+        .await;
+        assert_eq!(stream_resp.status, 200);
+        let ct = stream_resp.header("content-type").expect("content-type");
+        assert!(ct.starts_with("text/event-stream"));
+        let sse_body = stream_resp.body_str();
+        assert!(sse_body.contains("event: meta\ndata: "));
+        assert!(sse_body.contains("/read/field-med/wound-water-care"));
+        assert!(sse_body.contains("Medical Safety Notice"));
+        assert!(sse_body.contains("event: token\ndata: "));
+        assert!(sse_body.contains("Clean wounds with boiled water "));
+        assert!(sse_body.contains("and apply direct pressure [1]."));
+        assert!(sse_body.contains("event: done\ndata: {}"));
+
+        // 4b. POST /keeper/stream also accepts JSON payload.
+        let json_stream =
+            post_json(addr, "/keeper/stream", r#"{"question":"wound water care"}"#).await;
+        assert_eq!(json_stream.status, 200);
+        assert!(json_stream.body_str().contains("event: done\ndata: {}"));
+
+        // 5. POST /keeper/save-wiki creates a real Local Wiki article in library.db and redirects to /wiki/{slug}.
+        let citations_encoded = "%5B%7B%22index%22%3A1%2C%22pack_title%22%3A%22Field+Medicine+Manual%22%2C%22title%22%3A%22Wound+Irrigation+and+Bleeding+Control%22%2C%22href%22%3A%22%2Fread%2Ffield-med%2Fwound-water-care%22%7D%5D";
+        let save_wiki = post_form(
+            addr,
+            "/keeper/save-wiki",
+            &format!(
+                "question=Wound+Water+Care&answer=Irrigate+wounds+with+boiled+water+%5B1%5D.&citations_json={citations_encoded}"
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(save_wiki.status, 303);
+        let wiki_loc = save_wiki
+            .header("location")
+            .expect("wiki redirect location")
+            .to_owned();
+        assert!(wiki_loc.starts_with("/wiki/"));
+
+        let slug = wiki_loc.trim_start_matches("/wiki/");
+        let stored_article = state
+            .library
+            .get_wiki_article(slug)
+            .expect("query saved wiki article")
+            .expect("saved wiki article exists in library.db");
+        assert!(stored_article.revision.body_md.contains("Wound Water Care"));
+        assert!(
+            stored_article
+                .revision
+                .body_md
+                .contains("/read/field-med/wound-water-care")
+        );
+
+        let view_wiki = send_http(
+            addr,
+            &format!("GET {wiki_loc} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(view_wiki.status, 200);
+        assert!(
+            view_wiki
+                .body_str()
+                .contains("Irrigate wounds with boiled water")
+        );
+
+        // 6. POST /keeper/save-note redirects to /profiles when signed out, and saves to /notes when signed in.
+        let save_note_anon = post_form(
+            addr,
+            "/keeper/save-note",
+            "question=Wound+Water+Care&answer=Boil+water+first.",
+            None,
+        )
+        .await;
+        assert_eq!(save_note_anon.status, 303);
+        assert_eq!(save_note_anon.header("location"), Some("/profiles"));
+
+        let create_profile = post_form(
+            addr,
+            "/profiles/create",
+            "username=medic&display_name=Field+Medic&pin=",
+            None,
+        )
+        .await;
+        assert_eq!(create_profile.status, 303);
+        let cookie = extract_cookie_pair(create_profile.header("set-cookie").expect("cookie"));
+
+        let save_note_signed = post_form(
+            addr,
+            "/keeper/save-note",
+            &format!(
+                "question=Wound+Water+Care&answer=Boil+water+first+%5B1%5D.&pack_id=field-med&slug=wound-water-care&doc_title=Wound+Irrigation+and+Bleeding+Control&citations_json={citations_encoded}"
+            ),
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(save_note_signed.status, 303);
+        assert_eq!(save_note_signed.header("location"), Some("/notes"));
+
+        let notes_page = send_http(
+            addr,
+            &format!("GET /notes HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(notes_page.status, 200);
+        assert!(notes_page.body_str().contains("Boil water first [1]."));
+        assert!(
+            notes_page
+                .body_str()
+                .contains("/read/field-med/wound-water-care")
+        );
+
+        server_task.abort();
+        mock_task.abort();
+    }
+
+    #[test]
+    fn render_answer_html_escapes_scripts_and_links_only_valid_citations() {
+        let passages = vec![RetrievedPassage {
+            index: 1,
+            pack_id: "med".to_owned(),
+            pack_title: "Med".to_owned(),
+            slug: "water".to_owned(),
+            title: "Water".to_owned(),
+            href: "/read/med/water".to_owned(),
+            excerpt: "Boil water.".to_owned(),
+            taxa: vec![],
+        }];
+
+        let html = render_answer_with_citations_html(
+            "Use <script>alert(1)</script> boiled water [1] and [99].",
+            &passages,
+        );
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("<a class=\"keeper-cite-ref\" href=\"/read/med/water\">[1]</a>"));
+        assert!(html.contains("[99]"));
+        assert!(!html.contains("href=\"99\""));
+    }
+
+    #[test]
+    fn build_wiki_markdown_rejects_unsafe_relative_hrefs() {
+        assert!(!is_safe_relative_href("/ /evil.example"));
+        assert!(!is_safe_relative_href("/\\evil.example"));
+        assert!(!is_safe_relative_href("//evil.example"));
+        assert!(!is_safe_relative_href("/read/pack/doc(1)"));
+        assert!(!is_safe_relative_href("javascript:alert(1)"));
+        assert!(is_safe_relative_href("/read/field-med/wound-water-care"));
+        assert!(is_safe_relative_href("/wiki/field-note"));
+
+        let citations = vec![
+            SavedCitation {
+                index: 1,
+                pack_title: "Bad Space".to_owned(),
+                title: "Space Bypass".to_owned(),
+                href: "/ /evil.example".to_owned(),
+            },
+            SavedCitation {
+                index: 2,
+                pack_title: "Bad Slash".to_owned(),
+                title: "Backslash Bypass".to_owned(),
+                href: "/\\evil.example".to_owned(),
+            },
+            SavedCitation {
+                index: 3,
+                pack_title: "Field Medicine".to_owned(),
+                title: "Wound Care".to_owned(),
+                href: "/read/field-med/wound-water-care".to_owned(),
+            },
+        ];
+
+        let md = build_wiki_markdown("Test question", "Test answer [3].", &citations);
+        assert!(md.contains("1. Space Bypass — Bad Space"));
+        assert!(md.contains("2. Backslash Bypass — Bad Slash"));
+        assert!(!md.contains("evil.example"));
+        assert!(md.contains("3. [Wound Care](/read/field-med/wound-water-care) — Field Medicine"));
+    }
+
+    #[tokio::test]
+    async fn sse_stream_does_not_emit_done_after_mid_stream_error() {
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(Ok("partial ".to_owned()))
+            .await
+            .expect("send token");
+        tx.send(Err("sidecar disconnected".to_owned()))
+            .await
+            .expect("send error");
+        drop(tx);
+
+        let mut stream = KeeperSseStream {
+            meta_frame: Some(Bytes::from_static(b"event: meta\ndata: {}\n\n")),
+            rx,
+            done_sent: false,
+        };
+
+        let mut frames = Vec::new();
+        while let Some(item) = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await
+        {
+            let bytes = item.expect("infallible frame");
+            frames.push(String::from_utf8(bytes.to_vec()).expect("utf8 sse frame"));
+        }
+
+        assert_eq!(frames.len(), 3);
+        assert!(frames[0].starts_with("event: meta\n"));
+        assert!(frames[1].starts_with("event: token\n"));
+        assert!(frames[2].starts_with("event: error\n"));
+        assert!(frames[2].contains("sidecar disconnected"));
+        assert!(!frames.iter().any(|f| f.starts_with("event: done\n")));
+    }
+}

@@ -2056,6 +2056,7 @@ mod tests {
 
         let registry = PackRegistry::new(&cfg).expect("create registry");
         let state = Arc::new(AppState {
+            keeper: Arc::new(crate::keeper::client::KeeperClient::from_config(&cfg)),
             config: cfg,
             registry,
             library: Arc::new(library),

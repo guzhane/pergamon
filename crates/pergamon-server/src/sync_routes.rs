@@ -381,6 +381,7 @@ mod tests {
         let library =
             Arc::new(LibraryDb::open(&data_dir.join("library.db")).expect("open library"));
         let state = Arc::new(AppState {
+            keeper: Arc::new(crate::keeper::client::KeeperClient::from_config(&cfg)),
             config: cfg,
             registry,
             library: Arc::clone(&library),

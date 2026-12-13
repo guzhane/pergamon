@@ -2,6 +2,8 @@
 
 {% block title %}Search · Pergamon{% endblock %}
 {% block top_search_value %}{{ query }}{% endblock %}
+{% block nav_keeper %}{% if keeper_available %}<a class="nav-btn" href="/keeper">Keeper</a>{% endif %}{% endblock %}
+{% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 
 {% block content %}
 <div class="ws-shell">
@@ -57,6 +59,22 @@
         <p class="page-sub">{{ hits.len() }} result{% if hits.len() != 1 %}s{% endif %}{% if !query.is_empty() %} for &ldquo;{{ query }}&rdquo;{% endif %}</p>
       </div>
     </div>
+
+    {% if keeper_available && !query.is_empty() %}
+    <section class="card" style="margin-bottom: 20px; display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;" aria-label="Ask the Library Keeper">
+      <div>
+        <div class="section-label" style="margin-bottom: 4px;">Library Keeper</div>
+        <p class="page-sub" style="margin: 0;">Synthesize a grounded answer with clickable citations for &ldquo;{{ query }}&rdquo;.</p>
+      </div>
+      <div class="reader-top-actions">
+        <a class="btn btn-sm" href="/keeper?q={{ query|urlencode }}">Open in Keeper</a>
+        <form action="/keeper" method="post" style="display: inline;">
+          <input type="hidden" name="question" value="{{ query }}">
+          <button type="submit" class="btn btn-primary btn-sm">Ask the Library Keeper</button>
+        </form>
+      </div>
+    </section>
+    {% endif %}
 
     {% if hits.is_empty() %}
     <div class="catalog-list">

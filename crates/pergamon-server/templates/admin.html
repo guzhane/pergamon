@@ -1,6 +1,8 @@
 {% extends "base.html" %}
 
 {% block title %}System &amp; Mounted Packs · Pergamon{% endblock %}
+{% block nav_keeper %}{% if keeper_available %}<a class="nav-btn" href="/keeper">Keeper</a>{% endif %}{% endblock %}
+{% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 {% block nav_admin_current %}aria-current="page"{% endblock %}
 
 {% block content %}
@@ -57,6 +59,61 @@
     {% endfor %}
     {% endif %}
   </div>
+
+  <section class="card" style="margin-top: 1.5rem;" aria-labelledby="offline-models-heading">
+    <div class="section-label" id="offline-models-heading">Offline AI Models (<code class="mono">/models/*.gguf</code>)</div>
+    <p class="page-sub" style="margin-bottom: 1rem;">
+      Local GGUF weights detected in <code class="mono">{{ models_dir }}</code>. Keeper UI remains hidden until a local sidecar (<code class="mono">llama-server</code> or <code class="mono">ollama</code>) is configured and online.
+    </p>
+    {% if let Some(msg) = model_msg %}
+    <div class="card" role="status" style="margin-bottom: 1rem; border-left: 3px solid var(--accent); background: var(--bg);">
+      <div class="section-label" style="margin-bottom: 0.25rem;">Model Integrity Check</div>
+      <p style="margin: 0;">{{ msg }}</p>
+    </div>
+    {% endif %}
+    {% if models.is_empty() %}
+    <p class="empty-state" style="padding: 8px 0;">No valid <code class="mono">.gguf</code> models detected in <code class="mono">{{ models_dir }}</code>.</p>
+    {% else %}
+    {% for m in models %}
+    <div class="recent-row" style="align-items: flex-start;">
+      <div style="flex: 1; min-width: 240px;">
+        <div>
+          <span class="mono">{{ m.filename }}</span>
+          <span class="recent-title">{{ m.name }}</span>
+        </div>
+        <div class="recent-meta" style="margin-top: 4px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center;">
+          <span class="pill">{{ m.tier }}</span>
+          <span class="pill">{{ m.role }}</span>
+          <span>{{ m.size_human }}</span>
+          <span>&middot;</span>
+          <span>~{{ m.estimated_ram_mb }} MB RAM</span>
+          <span>&middot;</span>
+          <span>GGUF v{{ m.gguf_version }} ({{ m.tensor_count }} tensors)</span>
+          {% if m.verify_state == "ok" %}
+          <span class="pill pill-ok">BLAKE3 Verified</span>
+          {% else if m.verify_state == "mismatch" %}
+          <span class="pill" style="border-color: var(--emergency); color: var(--emergency); background: var(--emergency-soft);">BLAKE3 Mismatch</span>
+          {% else if m.verify_state == "computed" %}
+          <span class="pill">BLAKE3 Computed</span>
+          {% else if m.has_expected_blake3 %}
+          <span class="pill">Manifest: {{ m.expected_blake3_short }}</span>
+          {% else %}
+          <span class="pill">No manifest hash</span>
+          {% endif %}
+        </div>
+        <div style="margin-top: 8px;">
+          <span class="form-hint">Recommended <code class="mono">llama-server</code> command:</span>
+          <code class="mono" style="display: block; margin-top: 2px; padding: 6px 8px; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: 0.78rem; overflow-x: auto;">{{ m.recommended_flags }}</code>
+        </div>
+      </div>
+      <form action="/admin/models/verify" method="post" style="flex-shrink: 0;">
+        <input type="hidden" name="filename" value="{{ m.filename }}">
+        <button type="submit" class="btn btn-sm">Verify BLAKE3</button>
+      </form>
+    </div>
+    {% endfor %}
+    {% endif %}
+  </section>
 
   <section class="card" style="margin-top: 1.5rem;" aria-labelledby="sneakernet-sync-heading">
     <div class="section-label" id="sneakernet-sync-heading">Sneakernet Sync (<code class="mono">.perg-delta</code>)</div>
