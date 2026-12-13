@@ -8,8 +8,11 @@ rust-version.workspace = true
 [dependencies]
 pergamon-core.workspace = true
 axum.workspace = true
+futures-core.workspace = true
 tokio.workspace = true
 askama.workspace = true
 tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+blake3.workspace = true
+pulldown-cmark.workspace = true

@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+
+{% block title %}Upload Local Files · Pergamon{% endblock %}
+
+{% block content %}
+<div class="wrap">
+  <div class="page-head">
+    <div>
+      <h1 class="page-title">Upload Local Files</h1>
+      <p class="page-sub">Import Markdown, HTML, text, PDF, EPUB, images, or MP4 clips onto this device. Files are content-addressed with BLAKE3 and indexed locally.</p>
+    </div>
+    <a class="btn btn-sm" href="/">&larr; Back to Library</a>
+  </div>
+
+  {% if let Some(err) = error %}
+  <div class="form-alert" role="alert">{{ err }}</div>
+  {% endif %}
+
+  <div class="profile-grid">
+    <section class="card" aria-labelledby="upload-form-heading">
+      <div class="section-label" id="upload-form-heading">Import Single File</div>
+      <form action="/upload" method="post" enctype="multipart/form-data" class="profile-form">
+        <div class="form-field">
+          <label class="form-label" for="upload-file">File</label>
+          <input id="upload-file" name="file" type="file" class="text-input" required>
+          <span class="form-hint">Supported: .md, .html, .txt, .pdf, .epub, .png, .jpg, .webp, .svg, .mp4 &middot; Max {{ max_upload_mb }} MiB.</span>
+        </div>
+
+        <div class="form-field">
+          <label class="form-label" for="upload-title">Title (optional)</label>
+          <input id="upload-title" name="title" type="text" class="text-input" maxlength="200" placeholder="Defaults to the filename">
+          <span class="form-hint">Displayed in local uploads and full-text search results.</span>
+        </div>
+
+        <div class="form-field">
+          <label class="form-label" for="upload-taxonomy">Topic / Taxonomy</label>
+          <select id="upload-taxonomy" name="taxonomy" class="sb-select">
+            <option value="local" selected>Local Archive (default)</option>
+            {% for opt in taxonomy_options %}
+            <option value="{{ opt.slug }}">{{ opt.title }}</option>
+            {% endfor %}
+          </select>
+          <span class="form-hint">Categorize this file under a civilization pillar or keep it in Local Archive.</span>
+        </div>
+
+        <div>
+          <button type="submit" class="btn btn-primary">Upload &amp; Index</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="card" aria-labelledby="uploaded-list-heading">
+      <div class="section-label" id="uploaded-list-heading">Local Uploads ({{ uploads.len() }})</div>
+      {% if uploads.is_empty() %}
+      <p class="empty-state" style="padding: 8px 0;">No files uploaded yet. Imported documents and media will appear here immediately.</p>
+      {% else %}
+      {% for item in uploads %}
+      <div class="profile-row">
+        <div class="profile-row-info">
+          <div class="profile-row-title">
+            <a href="/uploads/{{ item.upload_id }}">{{ item.title }}</a>
+          </div>
+          <div class="profile-row-meta">
+            <span class="mono">{{ item.filename }}</span>
+            &middot; {{ item.mime_type }}
+            &middot; {{ item.size_human }}
+            &middot; by {{ item.uploaded_by }}
+          </div>
+        </div>
+        <div class="reader-top-actions">
+          {% for tag in item.taxonomy %}
+          <span class="pill">{{ tag }}</span>
+          {% endfor %}
+          <a class="btn btn-sm" href="/uploads/{{ item.upload_id }}">View</a>
+        </div>
+      </div>
+      {% endfor %}
+      {% endif %}
+    </section>
+  </div>
+</div>
+{% endblock %}

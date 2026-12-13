@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+
+{% block title %}{{ upload.title }} · Local Upload · Pergamon{% endblock %}
+
+{% block content %}
+<div class="wrap">
+  <nav class="breadcrumb" aria-label="Breadcrumb">
+    <a href="/">Library</a>
+    <span>/</span>
+    <a href="/upload">Uploads</a>
+    <span>/</span>
+    <span>{{ upload.title }}</span>
+  </nav>
+
+  <article class="reader-sheet">
+    <div class="reader-top">
+      <span class="mono" style="font-size: 0.75rem; color: var(--ink-muted);">{{ upload.filename }} &middot; {{ size_human }}</span>
+      <div class="reader-top-actions">
+        <a class="btn btn-sm" href="/upload">&larr; All Uploads</a>
+        <a class="btn btn-sm btn-primary" href="/uploads/{{ upload.upload_id }}/raw">Download Original</a>
+      </div>
+    </div>
+
+    <header class="reader-header">
+      <h1 class="reader-title">{{ upload.title }}</h1>
+      <div class="reader-meta">
+        <span class="pill">{{ upload.mime_type }}</span>
+        <span class="pill">{{ size_human }}</span>
+        <span class="pill">Uploaded by {{ upload.uploaded_by }}</span>
+        <span class="pill mono">{{ upload.created_at }}</span>
+        {% for tag in upload.taxonomy %}
+        <span class="pill">{{ tag }}</span>
+        {% endfor %}
+      </div>
+      <p class="mono muted" style="font-size: 0.75rem; margin-top: 10px; word-break: break-all;">
+        BLAKE3: {{ upload.blake3_hex }}
+      </p>
+    </header>
+
+    {% if is_image %}
+    <figure style="margin: 20px 0;">
+      <img src="/uploads/{{ upload.upload_id }}/raw" alt="{{ upload.title }}" style="max-width: 100%; height: auto; border: 1px solid var(--border); border-radius: var(--radius-sm);">
+      <figcaption class="muted" style="font-size: 0.8125rem; margin-top: 8px;">{{ upload.filename }} &middot; {{ upload.mime_type }} &middot; {{ size_human }}</figcaption>
+    </figure>
+    {% else if is_video %}
+    <figure style="margin: 20px 0;">
+      <video controls preload="metadata" src="/uploads/{{ upload.upload_id }}/raw" style="width: 100%; max-height: 70vh; border: 1px solid var(--border); border-radius: var(--radius-sm); background: #000;">
+        Your browser does not support inline MP4 playback. <a href="/uploads/{{ upload.upload_id }}/raw">Download {{ upload.filename }}</a>.
+      </video>
+      <figcaption class="muted" style="font-size: 0.8125rem; margin-top: 8px;">{{ upload.filename }} &middot; {{ upload.mime_type }} &middot; {{ size_human }}</figcaption>
+    </figure>
+    {% else if has_body_html %}
+    <div class="prose">{{ upload.body_html|safe }}</div>
+    {% else %}
+    <p class="empty-state">No inline text preview available for this file. Use <strong>Download Original</strong> above to access the raw file.</p>
+    {% endif %}
+  </article>
+</div>
+{% endblock %}
+
+{% block print_footer %}Pergamon Local Upload · {{ upload.filename }} · BLAKE3: {{ upload.blake3_hex }}{% endblock %}

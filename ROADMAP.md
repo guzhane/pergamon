@@ -241,7 +241,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
   - Creating or editing a local wiki article makes it immediately searchable alongside Wikipedia and manuals.
   - Previous revisions can be inspected and restored cleanly.
 
-### `[ ]` PGM-405 — Pi-Side Single-File Upload Importer
+### `[x]` PGM-405 — Pi-Side Single-File Upload Importer
 - **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-401`, `PGM-404`
 - **Scope**: Allow uploading individual PDF, EPUB, Markdown, HTML, images, or MP4s through `/upload` into `/data/uploads/<blake3>`, with memory-bounded background text extraction into `library.db` FTS5.
 - **Acceptance Criteria**:
