@@ -264,7 +264,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 - **Acceptance Criteria**:
   - When unconfigured or offline, zero Keeper UI elements render and zero background overhead occurs.
 
-### `[ ]` PGM-502 — Tier-Aware Grounded RAG & Tool-Calling Orchestrator
+### `[x]` PGM-502 — Tier-Aware Grounded RAG & Tool-Calling Orchestrator
 - **Priority**: `P1` · **Size**: `L` · **Depends on**: `PGM-501`, `PGM-302`
 - **Scope**: Implement retrieval-augmented Q&A pipeline that adapts context budget and prompt complexity by tier (Tier 1 Micro 135M–0.5B: 1 concise excerpt; Tier 2 Compact 1B–3B: 3–5 passages; Tier 3+ Scholar: multi-step FTS/vector retrieval), enforcing clickable inline citations (`[Pack: Title]`) and high-stakes medical/engineering safety banners.
 - **Acceptance Criteria**:
