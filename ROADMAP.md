@@ -124,7 +124,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 - **Acceptance Criteria**:
   - Successfully builds Simple English Wikipedia and WikiMed into `.perg` packs with working internal wikilinks, infoboxes, and diagrams.
 
-### `[ ]` PGM-205 — `pergamon build manuals` (Survivor Library & CD3WD OCR Pipeline)
+### `[x]` PGM-205 — `pergamon build manuals` (Survivor Library & CD3WD OCR Pipeline)
 - **Priority**: `P1` · **Size**: `L` · **Depends on**: `PGM-202`
 - **Scope**: Specialized desktop builder for scanned antique PDFs (*Survivor Library*) and structured appropriate-tech archives (*CD3WD*, *Appropedia*): layout-aware OCR (e.g., Tesseract/OCRmyPDF integration) + diagram region cropping into 1-bit/4-bit lossless images.
 - **Acceptance Criteria**:
