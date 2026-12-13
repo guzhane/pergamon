@@ -9,14 +9,15 @@ pub mod sync;
 pub mod uploads;
 pub mod wiki;
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use argon2::password_hash::rand_core::{OsRng, RngCore};
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use crate::error::Result;
 
@@ -29,14 +30,28 @@ PRAGMA foreign_keys = ON;\n\
 PRAGMA cache_size = -1024;\n\
 PRAGMA busy_timeout = 5000;\n";
 
+const LIBRARY_READER_PRAGMAS: &str = "\
+PRAGMA journal_mode = WAL;\n\
+PRAGMA foreign_keys = ON;\n\
+PRAGMA cache_size = -1024;\n\
+PRAGMA busy_timeout = 5000;\n\
+PRAGMA query_only = ON;\n";
+
 /// Handle to the local writable Pergamon `library.db` SQLite database.
+///
+/// File-backed databases maintain one serialized writer connection plus a 2-connection
+/// read-only WAL pool so concurrent reads never stall behind write transactions.
 pub struct LibraryDb {
-    conn: Mutex<Connection>,
+    writer: Mutex<Connection>,
+    readers: Option<[Mutex<Connection>; 2]>,
+    next_reader: AtomicUsize,
+    pub(crate) pin_failures: Mutex<HashMap<String, (u32, Instant)>>,
 }
 
 impl LibraryDb {
     /// Opens (or creates) `library.db` at `path`, creates parent directories if needed,
-    /// enables WAL mode with Pi-friendly pragmas, and idempotently initializes the M2 schema.
+    /// enables WAL mode with Pi-friendly pragmas, initializes/migrates the schema, and
+    /// opens a 2-connection read-only WAL pool.
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -44,33 +59,68 @@ impl LibraryDb {
             std::fs::create_dir_all(parent)?;
         }
 
-        let conn = Connection::open(path)?;
-        conn.execute_batch(LIBRARY_PRAGMAS)?;
-        schema::init_schema(&conn)?;
+        let writer = Connection::open(path)?;
+        writer.execute_batch(LIBRARY_PRAGMAS)?;
+        schema::init_schema(&writer)?;
+
+        let reader0 = Connection::open(path)?;
+        reader0.execute_batch(LIBRARY_READER_PRAGMAS)?;
+        let reader1 = Connection::open(path)?;
+        reader1.execute_batch(LIBRARY_READER_PRAGMAS)?;
 
         Ok(Self {
-            conn: Mutex::new(conn),
+            writer: Mutex::new(writer),
+            readers: Some([Mutex::new(reader0), Mutex::new(reader1)]),
+            next_reader: AtomicUsize::new(0),
+            pin_failures: Mutex::new(HashMap::new()),
         })
     }
 
     /// Opens an in-memory `LibraryDb` initialized with the full M2 schema for testing.
     pub fn open_in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory()?;
-        conn.execute_batch(LIBRARY_PRAGMAS)?;
-        schema::init_schema(&conn)?;
+        let writer = Connection::open_in_memory()?;
+        writer.execute_batch(LIBRARY_PRAGMAS)?;
+        schema::init_schema(&writer)?;
 
         Ok(Self {
-            conn: Mutex::new(conn),
+            writer: Mutex::new(writer),
+            readers: None,
+            next_reader: AtomicUsize::new(0),
+            pin_failures: Mutex::new(HashMap::new()),
         })
     }
 
-    /// Acquires exclusive access to the underlying SQLite connection, recovering cleanly
+    /// Acquires exclusive access to the underlying SQLite writer connection, recovering cleanly
     /// if a previous holder panicked.
     pub fn conn(&self) -> MutexGuard<'_, Connection> {
-        self.conn
+        self.writer
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
+    /// Acquires a read-only WAL pool connection (round-robin across 2 readers for file-backed
+    /// databases, falling back to the writer connection for `:memory:` databases).
+    pub fn read_conn(&self) -> MutexGuard<'_, Connection> {
+        if let Some(ref readers) = self.readers {
+            let idx = self.next_reader.fetch_add(1, Ordering::Relaxed) % readers.len();
+            readers[idx]
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        } else {
+            self.conn()
+        }
+    }
+}
+
+/// Fills `buf` with cryptographically secure random bytes from the OS CSPRNG.
+pub fn fill_os_random(buf: &mut [u8]) {
+    OsRng.fill_bytes(buf);
+}
+
+/// Starts a `BEGIN IMMEDIATE` write transaction so concurrent multi-process CLI and server
+/// writes honor `busy_timeout = 5000ms` instead of failing immediately with `SQLITE_BUSY_SNAPSHOT`.
+pub(crate) fn write_tx(conn: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
+    conn.transaction_with_behavior(TransactionBehavior::Immediate)
 }
 
 static UUIDV7_TS_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -104,7 +154,7 @@ pub fn uuidv7() -> String {
 
     let seed = UUIDV7_SEED.get_or_init(|| {
         let mut buf = [0u8; 32];
-        OsRng.fill_bytes(&mut buf);
+        fill_os_random(&mut buf);
         buf
     });
     let nonce = UUIDV7_NONCE.fetch_add(1, Ordering::Relaxed);
@@ -320,5 +370,107 @@ mod tests {
         let encoded = encode_taxonomy_json(&taxa);
         assert_eq!(decode_taxonomy_json(&encoded), taxa);
         assert!(decode_taxonomy_json("not-json").is_empty());
+    }
+
+    #[test]
+    fn fill_os_random_populates_non_zero_unique_buffers() {
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        fill_os_random(&mut a);
+        fill_os_random(&mut b);
+        assert_ne!(a, [0u8; 32]);
+        assert_ne!(b, [0u8; 32]);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn wal_read_pool_allows_concurrent_reads_during_active_write_transaction() {
+        use std::sync::{Arc, Barrier};
+
+        let guard = TempDirGuard::new("wal_concurrent");
+        let db_path = guard.path.join("library.db");
+        let db = Arc::new(LibraryDb::open(&db_path).expect("open WAL LibraryDb"));
+
+        // Seed initial data before starting concurrent write transaction.
+        let seeded = db
+            .create_wiki_article(
+                "Solar Still",
+                Some("solar-still"),
+                "Collect clean condensation.",
+                "Ada",
+                &["water".to_owned()],
+                "init",
+            )
+            .expect("seed article");
+
+        // Verify readers enforce query_only = ON.
+        {
+            let rconn = db.read_conn();
+            let qo: i64 = rconn
+                .query_row("PRAGMA query_only", [], |r| r.get(0))
+                .expect("query_only");
+            assert_eq!(qo, 1);
+            let write_err = rconn.execute(
+                "INSERT INTO profiles (profile_id, username, display_name, pin_hash, created_at) \
+                 VALUES ('bad', 'bad', 'Bad', NULL, '2026-12-13T00:00:00Z')",
+                [],
+            );
+            assert!(write_err.is_err(), "reader connection must be read-only");
+        }
+
+        let tx_started = Arc::new(Barrier::new(2));
+        let read_done = Arc::new(Barrier::new(2));
+
+        let db_writer = Arc::clone(&db);
+        let b_start_w = Arc::clone(&tx_started);
+        let b_done_w = Arc::clone(&read_done);
+
+        let writer_handle = std::thread::spawn(move || {
+            let mut conn = db_writer.conn();
+            let tx = write_tx(&mut conn).expect("begin immediate write tx");
+            tx.execute(
+                "INSERT INTO profiles (profile_id, username, display_name, pin_hash, created_at) \
+                 VALUES ('p-concurrent', 'concurrent', 'Concurrent', NULL, '2026-12-13T00:00:00Z')",
+                [],
+            )
+            .expect("insert inside open write tx");
+
+            // Signal reader thread that the IMMEDIATE write transaction is open and uncommitted.
+            b_start_w.wait();
+            // Wait until reader thread finishes reading via the WAL read pool.
+            b_done_w.wait();
+
+            tx.commit().expect("commit write tx");
+        });
+
+        // Wait until writer holds the writer mutex and an active IMMEDIATE write transaction.
+        tx_started.wait();
+
+        // Pure reads MUST succeed concurrently without blocking on the writer mutex!
+        let fetched = db
+            .get_wiki_article("solar-still")
+            .expect("concurrent get_wiki_article")
+            .expect("seeded article visible");
+        assert_eq!(fetched.article.article_id, seeded.article.article_id);
+
+        let hits = db
+            .search_local_fts("condensation", Some("wiki"), 10)
+            .expect("concurrent search_local_fts");
+        assert_eq!(hits.len(), 1);
+
+        // Uncommitted profile must NOT be visible to readers yet.
+        assert!(
+            db.list_profiles()
+                .expect("concurrent list_profiles")
+                .is_empty()
+        );
+
+        read_done.wait();
+        writer_handle.join().expect("writer thread joined");
+
+        // After commit, the new profile is visible to readers.
+        let profiles = db.list_profiles().expect("list_profiles after commit");
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].username, "concurrent");
     }
 }

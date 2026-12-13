@@ -1,17 +1,19 @@
 //! Pi-side single-file uploads and bounded text extraction (PGM-405).
 
 use std::fs::{self, File};
-use std::io::{Cursor, Error as IoError, ErrorKind, Read, Write};
-use std::path::Path;
+use std::io::{Cursor, Error as IoError, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
+use flate2::read::{DeflateDecoder, ZlibDecoder};
 use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
 use crate::error::{PergamonError, Result};
+use crate::library::wiki::{is_safe_image_url, is_safe_url};
 use crate::library::{
-    LibraryDb, decode_taxonomy_json, encode_taxonomy_json, utc_now_iso8601, uuidv7,
+    LibraryDb, decode_taxonomy_json, encode_taxonomy_json, utc_now_iso8601, uuidv7, write_tx,
 };
 
 /// Hard cap on uploaded file size (50 MiB) for Raspberry Pi storage and memory safety.
@@ -24,11 +26,28 @@ pub const MAX_EXTRACTED_TEXT_BYTES: usize = 512 * 1024;
 /// to prevent zip-bomb OOM on Raspberry Pi 3.
 const MAX_EPUB_UNCOMPRESSED_BYTES: usize = 2 * 1024 * 1024;
 
-/// Maximum number of ZIP entries inspected in an EPUB archive.
-const MAX_EPUB_ENTRIES: usize = 512;
+/// Maximum total Central Directory entries permitted in an uploaded EPUB archive (checked via
+/// EOCD/ZIP64 EOCD before `ZipArchive::new` allocates per-entry metadata).
+const MAX_EPUB_CENTRAL_DIR_ENTRIES: u64 = 4096;
+
+/// Maximum total Central Directory bytes permitted in an uploaded EPUB archive (4 MiB).
+const MAX_EPUB_CENTRAL_DIR_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum number of content files extracted from an EPUB archive.
+const MAX_EPUB_CONTENT_FILES: usize = 512;
+
+/// Maximum trailing bytes scanned for ZIP EOCD + ZIP64 EOCD Locator + ZIP64 EOCD
+/// (65,535-byte max comment + 22-byte EOCD + 20-byte ZIP64 locator + 56-byte ZIP64 EOCD).
+const MAX_ZIP_EOCD_SCAN_BYTES: u64 = 65_633;
 
 /// Maximum raw markup input slice decoded for Markdown/HTML extraction (2 MiB).
 const MAX_MARKUP_INPUT_BYTES: usize = 4 * MAX_EXTRACTED_TEXT_BYTES;
+
+/// Streaming I/O chunk size (64 KiB) for hashing and promoting staged uploads.
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// MIME sniffing head buffer size (4 KiB).
+const MIME_SNIFF_BYTES: usize = 4 * 1024;
 
 /// Maximum bytes parsed for a single PDF string or TJ array token.
 const MAX_PDF_TOKEN_BYTES: usize = 64 * 1024;
@@ -37,8 +56,17 @@ const MAX_PDF_TOKEN_BYTES: usize = 64 * 1024;
 /// so pathological/malformed PDFs stay strictly linear-time on Raspberry Pi 3.
 const MAX_PDF_TOKEN_SCAN_BUDGET: usize = 8 * 1024 * 1024;
 
-/// Lookback window before `stream` to detect compressed/image PDF stream filters.
-const PDF_STREAM_DICT_LOOKBACK: usize = 2048;
+/// Lookback window before `stream` to locate the stream's own `<< ... >>` dictionary.
+const PDF_STREAM_DICT_LOOKBACK: usize = 4096;
+
+/// Maximum decompressed bytes read from a single `/FlateDecode` PDF content stream (2 MiB).
+const MAX_PDF_DECOMPRESSED_STREAM_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum compressed PDF stream size attempted for `/FlateDecode` decompression (4 MiB).
+const MAX_PDF_COMPRESSED_STREAM_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum PDF size read directly into memory before switching to chunked file scanning (4 MiB).
+const MAX_PDF_IN_MEMORY_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Metadata and extracted readable content for a locally uploaded file stored in `library.db`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +82,8 @@ pub struct UploadRecord {
     pub taxonomy: Vec<String>,
     pub is_public: bool,
     pub uploaded_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_profile_id: Option<String>,
     pub created_at: String,
 }
 
@@ -131,10 +161,18 @@ pub fn extract_upload_content(filename: &str, mime_type: &str, bytes: &[u8]) -> 
     }
 }
 
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 impl LibraryDb {
     /// Stores an uploaded file atomically under `uploads_dir/<blake3_hex>`, deduplicates by
-    /// BLAKE3 digest, extracts bounded text/HTML, and indexes into `uploads` + `fts_local`
-    /// within a single SQLite transaction.
+    /// `(blake3_hex, is_public, owner_profile_id = None)`, extracts bounded text/HTML, and
+    /// indexes public uploads into `uploads` + `fts_local` within a single IMMEDIATE transaction.
     #[allow(clippy::too_many_arguments)]
     pub fn store_upload(
         &self,
@@ -156,31 +194,87 @@ impl LibraryDb {
             )));
         }
 
-        let clean_filename = sanitize_filename(filename);
-        let blake3_hex = blake3::hash(bytes).to_hex().to_string();
+        fs::create_dir_all(uploads_dir)?;
+        let staged_path = uploads_dir.join(format!(".stage-mem-{}", uuidv7()));
+        let _guard = TempFileGuard(staged_path.clone());
+        {
+            let mut file = File::create(&staged_path)?;
+            file.write_all(bytes)?;
+            file.flush()?;
+        }
 
-        // Fast-path deduplication check before extraction or disk write.
-        if let Some(existing) = self.find_upload_by_blake3(&blake3_hex)? {
+        self.store_upload_from_path(
+            uploads_dir,
+            &staged_path,
+            filename,
+            title,
+            taxonomy,
+            is_public,
+            uploaded_by,
+            None,
+        )
+    }
+
+    /// Streams an already-staged upload file from `staged_file` in 64 KiB chunks (without loading
+    /// up to 50 MiB into RAM), verifies size and EPUB EOCD caps, deduplicates per
+    /// `(blake3_hex, is_public, owner_profile_id)`, extracts bounded searchable text/HTML,
+    /// promotes the raw blob atomically into `uploads_dir/<blake3_hex>`, and commits metadata
+    /// (indexing only `is_public == true` uploads into `fts_local`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_upload_from_path(
+        &self,
+        uploads_dir: &Path,
+        staged_file: &Path,
+        filename: &str,
+        title: Option<&str>,
+        taxonomy: &[String],
+        is_public: bool,
+        uploaded_by: &str,
+        owner_profile_id: Option<&str>,
+    ) -> Result<UploadRecord> {
+        let (size_bytes, blake3_hex, head_buf) = stream_hash_and_sniff_head(staged_file)?;
+        if size_bytes == 0 {
+            return Err(invalid_input("uploaded file must not be empty"));
+        }
+
+        let clean_filename = sanitize_filename(filename);
+        let owner_norm = owner_profile_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        // Fast-path deduplication scoped to `(blake3_hex, is_public, owner_profile_id)` so
+        // private uploads never leak metadata or block another user's public upload.
+        if let Some(existing) =
+            self.find_upload_by_dedup_key(&blake3_hex, is_public, owner_norm.as_deref())?
+        {
             let blob_path = uploads_dir.join(&blake3_hex);
             if !blob_path.exists() {
-                write_blob_atomic(uploads_dir, &blake3_hex, bytes)?;
+                promote_staged_blob_atomic(uploads_dir, staged_file, &blake3_hex)?;
             }
             return Ok(existing);
         }
 
-        let mime_type = detect_mime_type(&clean_filename, bytes).to_owned();
+        let mime_type = detect_mime_type(&clean_filename, &head_buf).to_owned();
+        if mime_type == "application/epub+zip" {
+            let mut epub_file = File::open(staged_file)?;
+            validate_epub_eocd(&mut epub_file)?;
+        }
+
         let final_title = normalize_title(title, &clean_filename);
         let final_taxonomy = normalize_taxonomy(taxonomy);
         let final_uploader = normalize_uploader(uploaded_by);
         let (extracted_text, body_html) =
-            extract_upload_content(&clean_filename, &mime_type, bytes);
+            extract_upload_content_from_path(&clean_filename, &mime_type, staged_file)?;
 
-        // Write raw content atomically before committing DB metadata.
-        write_blob_atomic(uploads_dir, &blake3_hex, bytes)?;
+        // Promote raw blob atomically into `uploads_dir/<blake3_hex>` if not already on disk.
+        let final_blob_path = uploads_dir.join(&blake3_hex);
+        if !final_blob_path.exists() {
+            promote_staged_blob_atomic(uploads_dir, staged_file, &blake3_hex)?;
+        }
 
         let upload_id = uuidv7();
         let created_at = utc_now_iso8601();
-        let size_bytes = bytes.len() as u64;
         let taxonomy_json = encode_taxonomy_json(&final_taxonomy);
         let fts_body = if extracted_text.trim().is_empty() {
             clean_filename.as_str()
@@ -190,10 +284,12 @@ impl LibraryDb {
         let fts_tags = final_taxonomy.join(" ");
 
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = write_tx(&mut conn)?;
 
-        // Re-check deduplication inside transaction to handle concurrent identical uploads.
-        if let Some(existing) = query_upload_by_blake3(&tx, &blake3_hex)? {
+        // Re-check deduplication inside IMMEDIATE transaction to handle concurrent identical uploads.
+        if let Some(existing) =
+            query_upload_by_dedup_key(&tx, &blake3_hex, is_public, owner_norm.as_deref())?
+        {
             tx.commit()?;
             return Ok(existing);
         }
@@ -201,8 +297,9 @@ impl LibraryDb {
         tx.execute(
             "INSERT INTO uploads \
              (upload_id, blake3_hex, filename, mime_type, size_bytes, title, \
-              extracted_text, body_html, taxonomy_json, is_public, uploaded_by, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+              extracted_text, body_html, taxonomy_json, is_public, uploaded_by, \
+              owner_profile_id, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 upload_id,
                 blake3_hex,
@@ -215,15 +312,18 @@ impl LibraryDb {
                 taxonomy_json,
                 i64::from(is_public),
                 final_uploader,
+                owner_norm,
                 created_at,
             ],
         )?;
 
-        tx.execute(
-            "INSERT INTO fts_local (kind, item_id, slug, title, author, body_text, tags) \
-             VALUES ('upload', ?1, ?1, ?2, ?3, ?4, ?5)",
-            params![upload_id, final_title, final_uploader, fts_body, fts_tags],
-        )?;
+        if is_public {
+            tx.execute(
+                "INSERT INTO fts_local (kind, item_id, slug, title, author, body_text, tags) \
+                 VALUES ('upload', ?1, ?1, ?2, ?3, ?4, ?5)",
+                params![upload_id, final_title, final_uploader, fts_body, fts_tags],
+            )?;
+        }
 
         tx.commit()?;
 
@@ -239,53 +339,112 @@ impl LibraryDb {
             taxonomy: final_taxonomy,
             is_public,
             uploaded_by: final_uploader,
+            owner_profile_id: owner_norm,
             created_at,
         })
     }
 
-    /// Fetches a single upload record by `upload_id`.
+    /// Fetches a single **public** upload record by `upload_id` (so anonymous routes never leak
+    /// private uploads).
     pub fn get_upload(&self, upload_id: &str) -> Result<Option<UploadRecord>> {
+        self.get_upload_visible(upload_id, None)
+    }
+
+    /// Fetches a single upload record by `upload_id` if it is public or owned by
+    /// `viewer_profile_id`.
+    pub fn get_upload_visible(
+        &self,
+        upload_id: &str,
+        viewer_profile_id: Option<&str>,
+    ) -> Result<Option<UploadRecord>> {
         let trimmed = upload_id.trim();
         if trimmed.is_empty() {
             return Ok(None);
         }
 
-        let conn = self.conn();
-        let record = conn
-            .query_row(
+        let viewer = viewer_profile_id.map(str::trim).filter(|s| !s.is_empty());
+        let conn = self.read_conn();
+        let record = if let Some(pid) = viewer {
+            conn.query_row(
                 "SELECT upload_id, blake3_hex, filename, mime_type, size_bytes, title, \
-                        extracted_text, body_html, taxonomy_json, is_public, uploaded_by, created_at \
-                 FROM uploads WHERE upload_id = ?1",
+                        extracted_text, body_html, taxonomy_json, is_public, uploaded_by, \
+                        owner_profile_id, created_at \
+                 FROM uploads \
+                 WHERE upload_id = ?1 AND (is_public = 1 OR owner_profile_id = ?2)",
+                params![trimmed, pid],
+                row_to_upload_record,
+            )
+            .optional()?
+        } else {
+            conn.query_row(
+                "SELECT upload_id, blake3_hex, filename, mime_type, size_bytes, title, \
+                        extracted_text, body_html, taxonomy_json, is_public, uploaded_by, \
+                        owner_profile_id, created_at \
+                 FROM uploads \
+                 WHERE upload_id = ?1 AND is_public = 1",
                 params![trimmed],
                 row_to_upload_record,
             )
-            .optional()?;
+            .optional()?
+        };
         Ok(record)
     }
 
-    /// Lists uploaded files ordered newest first, capped at `limit`.
+    /// Lists **public** uploaded files ordered newest first, capped at `limit`.
     pub fn list_uploads(&self, limit: usize) -> Result<Vec<UploadRecord>> {
+        self.list_uploads_visible(None, limit)
+    }
+
+    /// Lists uploaded files visible to `viewer_profile_id` (public uploads plus private uploads
+    /// owned by `viewer_profile_id`), ordered newest first and capped at `limit`.
+    pub fn list_uploads_visible(
+        &self,
+        viewer_profile_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<UploadRecord>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
 
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT upload_id, blake3_hex, filename, mime_type, size_bytes, title, \
-                    extracted_text, body_html, taxonomy_json, is_public, uploaded_by, created_at \
-             FROM uploads ORDER BY created_at DESC, upload_id DESC LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![limit as i64], row_to_upload_record)?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let viewer = viewer_profile_id.map(str::trim).filter(|s| !s.is_empty());
+        let conn = self.read_conn();
 
         let mut uploads = Vec::new();
-        for row in rows {
-            uploads.push(row?);
+        if let Some(pid) = viewer {
+            let mut stmt = conn.prepare(
+                "SELECT upload_id, blake3_hex, filename, mime_type, size_bytes, title, \
+                        extracted_text, body_html, taxonomy_json, is_public, uploaded_by, \
+                        owner_profile_id, created_at \
+                 FROM uploads \
+                 WHERE is_public = 1 OR owner_profile_id = ?1 \
+                 ORDER BY created_at DESC, upload_id DESC \
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![pid, limit_i64], row_to_upload_record)?;
+            for row in rows {
+                uploads.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT upload_id, blake3_hex, filename, mime_type, size_bytes, title, \
+                        extracted_text, body_html, taxonomy_json, is_public, uploaded_by, \
+                        owner_profile_id, created_at \
+                 FROM uploads \
+                 WHERE is_public = 1 \
+                 ORDER BY created_at DESC, upload_id DESC \
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit_i64], row_to_upload_record)?;
+            for row in rows {
+                uploads.push(row?);
+            }
         }
         Ok(uploads)
     }
 
     /// Deletes an upload record and its `fts_local` entry, removing the raw blob file from
-    /// `uploads_dir` if no remaining upload references that `blake3_hex`.
+    /// `uploads_dir` after commit only when `COUNT(*) == 0` remaining rows reference `blake3_hex`.
     pub fn delete_upload(&self, uploads_dir: &Path, upload_id: &str) -> Result<bool> {
         let trimmed = upload_id.trim();
         if trimmed.is_empty() {
@@ -294,7 +453,7 @@ impl LibraryDb {
 
         let (deleted_hash, remaining_refs) = {
             let mut conn = self.conn();
-            let tx = conn.transaction()?;
+            let tx = write_tx(&mut conn)?;
 
             let blake3_hex: Option<String> = tx
                 .query_row(
@@ -337,9 +496,84 @@ impl LibraryDb {
         Ok(true)
     }
 
-    fn find_upload_by_blake3(&self, blake3_hex: &str) -> Result<Option<UploadRecord>> {
-        let conn = self.conn();
-        query_upload_by_blake3(&conn, blake3_hex)
+    /// Deletes an upload record only if `viewer_profile_id` is authorized to delete it
+    /// (the owning profile for owned uploads, or any caller for unowned public uploads),
+    /// removing the raw disk blob after commit only when zero rows still reference `blake3_hex`.
+    pub fn delete_upload_for_viewer(
+        &self,
+        uploads_dir: &Path,
+        upload_id: &str,
+        viewer_profile_id: Option<&str>,
+    ) -> Result<bool> {
+        let trimmed = upload_id.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let viewer = viewer_profile_id.map(str::trim).filter(|s| !s.is_empty());
+
+        let (deleted_hash, remaining_refs) = {
+            let mut conn = self.conn();
+            let tx = write_tx(&mut conn)?;
+
+            let row: Option<(String, i64, Option<String>)> = tx
+                .query_row(
+                    "SELECT blake3_hex, is_public, owner_profile_id \
+                     FROM uploads WHERE upload_id = ?1",
+                    params![trimmed],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+
+            let Some((hex, is_public_int, owner)) = row else {
+                tx.commit()?;
+                return Ok(false);
+            };
+
+            let allowed = match owner.as_deref() {
+                Some(owner_pid) => viewer == Some(owner_pid),
+                None => is_public_int != 0,
+            };
+            if !allowed {
+                tx.commit()?;
+                return Ok(false);
+            }
+
+            tx.execute("DELETE FROM uploads WHERE upload_id = ?1", params![trimmed])?;
+            tx.execute(
+                "DELETE FROM fts_local WHERE kind = 'upload' AND item_id = ?1",
+                params![trimmed],
+            )?;
+
+            let remaining: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM uploads WHERE blake3_hex = ?1",
+                params![hex],
+                |r| r.get(0),
+            )?;
+
+            tx.commit()?;
+            (hex, remaining)
+        };
+
+        if remaining_refs == 0 && is_valid_blake3_hex(&deleted_hash) {
+            let blob_path = uploads_dir.join(&deleted_hash);
+            if let Err(err) = fs::remove_file(&blob_path)
+                && err.kind() != ErrorKind::NotFound
+            {
+                return Err(PergamonError::Io(err));
+            }
+        }
+
+        Ok(true)
+    }
+
+    fn find_upload_by_dedup_key(
+        &self,
+        blake3_hex: &str,
+        is_public: bool,
+        owner_profile_id: Option<&str>,
+    ) -> Result<Option<UploadRecord>> {
+        let conn = self.read_conn();
+        query_upload_by_dedup_key(&conn, blake3_hex, is_public, owner_profile_id)
     }
 }
 
@@ -349,16 +583,21 @@ pub fn is_valid_blake3_hex(hex: &str) -> bool {
     hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn query_upload_by_blake3(
+fn query_upload_by_dedup_key(
     conn: &rusqlite::Connection,
     blake3_hex: &str,
+    is_public: bool,
+    owner_profile_id: Option<&str>,
 ) -> Result<Option<UploadRecord>> {
     let record = conn
         .query_row(
             "SELECT upload_id, blake3_hex, filename, mime_type, size_bytes, title, \
-                    extracted_text, body_html, taxonomy_json, is_public, uploaded_by, created_at \
-             FROM uploads WHERE blake3_hex = ?1",
-            params![blake3_hex],
+                    extracted_text, body_html, taxonomy_json, is_public, uploaded_by, \
+                    owner_profile_id, created_at \
+             FROM uploads \
+             WHERE blake3_hex = ?1 AND is_public = ?2 AND owner_profile_id IS ?3 \
+             LIMIT 1",
+            params![blake3_hex, i64::from(is_public), owner_profile_id],
             row_to_upload_record,
         )
         .optional()?;
@@ -381,21 +620,65 @@ fn row_to_upload_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<UploadRecord>
         taxonomy: decode_taxonomy_json(&taxonomy_raw),
         is_public: is_public_raw != 0,
         uploaded_by: r.get(10)?,
-        created_at: r.get(11)?,
+        owner_profile_id: r.get(11)?,
+        created_at: r.get(12)?,
     })
 }
 
-fn write_blob_atomic(uploads_dir: &Path, blake3_hex: &str, bytes: &[u8]) -> Result<()> {
+fn stream_hash_and_sniff_head(path: &Path) -> Result<(u64, String, Vec<u8>)> {
+    let mut file = File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut head = Vec::with_capacity(MIME_SNIFF_BYTES);
+    let mut buf = [0u8; STREAM_CHUNK_BYTES];
+    let mut total: u64 = 0;
+
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > MAX_UPLOAD_BYTES as u64 {
+            return Err(invalid_input(&format!(
+                "uploaded file exceeds maximum size of {} MiB",
+                MAX_UPLOAD_BYTES / (1024 * 1024)
+            )));
+        }
+        if head.len() < MIME_SNIFF_BYTES {
+            let take = (MIME_SNIFF_BYTES - head.len()).min(n);
+            head.extend_from_slice(&buf[..take]);
+        }
+        hasher.update(&buf[..n]);
+    }
+
+    Ok((total, hasher.finalize().to_hex().to_string(), head))
+}
+
+fn promote_staged_blob_atomic(
+    uploads_dir: &Path,
+    staged_file: &Path,
+    blake3_hex: &str,
+) -> Result<()> {
     fs::create_dir_all(uploads_dir)?;
 
     let final_path = uploads_dir.join(blake3_hex);
-    let tmp_name = format!(".tmp-{blake3_hex}-{}", uuidv7());
-    let tmp_path = uploads_dir.join(tmp_name);
+    if final_path.exists() {
+        return Ok(());
+    }
+    let tmp_path = uploads_dir.join(format!(".tmp-{blake3_hex}-{}", uuidv7()));
 
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = File::create(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+        let mut src = File::open(staged_file)?;
+        let mut dst = File::create(&tmp_path)?;
+        let mut buf = [0u8; STREAM_CHUNK_BYTES];
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n])?;
+        }
+        dst.sync_all()?;
         fs::rename(&tmp_path, &final_path)?;
         Ok(())
     })();
@@ -405,6 +688,54 @@ fn write_blob_atomic(uploads_dir: &Path, blake3_hex: &str, bytes: &[u8]) -> Resu
         return Err(PergamonError::Io(err));
     }
     Ok(())
+}
+
+/// Bounded streaming content extraction from an on-disk staged file (never reads a 50 MiB file
+/// into RAM).
+pub(crate) fn extract_upload_content_from_path(
+    filename: &str,
+    mime_type: &str,
+    path: &Path,
+) -> Result<(String, String)> {
+    match mime_type {
+        "text/markdown" => {
+            let buf = read_bounded_prefix(path, MAX_MARKUP_INPUT_BYTES)?;
+            Ok(extract_markdown(&buf))
+        }
+        "text/html" => {
+            let buf = read_bounded_prefix(path, MAX_MARKUP_INPUT_BYTES)?;
+            Ok(extract_html(&buf))
+        }
+        "text/plain" => {
+            let buf = read_bounded_prefix(path, MAX_EXTRACTED_TEXT_BYTES)?;
+            Ok(extract_plain_text(&buf))
+        }
+        "application/epub+zip" => {
+            let file = File::open(path)?;
+            Ok(extract_epub_reader(file))
+        }
+        "application/pdf" => {
+            let file = File::open(path)?;
+            Ok(extract_pdf_reader(file))
+        }
+        m if m.starts_with("image/") || m.starts_with("video/") => {
+            let caption = sanitize_filename(filename);
+            let extracted = truncate_utf8_bytes(&caption, MAX_EXTRACTED_TEXT_BYTES).to_owned();
+            Ok((extracted, String::new()))
+        }
+        _ => Ok((
+            String::new(),
+            "<p class=\"muted\">Binary file stored locally. Use Download Original to open this file.</p>"
+                .to_owned(),
+        )),
+    }
+}
+
+fn read_bounded_prefix(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes as u64).read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 fn filename_extension_lower(filename: &str) -> Option<String> {
@@ -535,14 +866,6 @@ fn push_bounded(out: &mut String, text: &str, max_bytes: usize) -> bool {
     }
 }
 
-fn is_safe_markdown_url(url: &str) -> bool {
-    let trimmed = url.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
-    let lower = trimmed.to_ascii_lowercase();
-    !(lower.starts_with("javascript:")
-        || lower.starts_with("vbscript:")
-        || lower.starts_with("data:"))
-}
-
 fn extract_markdown(bytes: &[u8]) -> (String, String) {
     let bounded_input = &bytes[..bytes.len().min(MAX_MARKUP_INPUT_BYTES)];
     let source = String::from_utf8_lossy(bounded_input);
@@ -581,7 +904,7 @@ fn extract_markdown(bytes: &[u8]) -> (String, String) {
                 title,
                 id,
             }) => {
-                let safe_url = if is_safe_markdown_url(&dest_url) {
+                let safe_url = if is_safe_url(&dest_url, true) {
                     dest_url
                 } else {
                     CowStr::Borrowed("#")
@@ -599,10 +922,10 @@ fn extract_markdown(bytes: &[u8]) -> (String, String) {
                 title,
                 id,
             }) => {
-                let safe_url = if is_safe_markdown_url(&dest_url) {
+                let safe_url = if is_safe_image_url(&dest_url) {
                     dest_url
                 } else {
-                    CowStr::Borrowed("#")
+                    CowStr::Borrowed("")
                 };
                 safe_events.push(Event::Start(Tag::Image {
                     link_type,
@@ -654,8 +977,150 @@ fn extract_plain_text(bytes: &[u8]) -> (String, String) {
     (extracted_text, body_html)
 }
 
+fn validate_zip64_eocd_header(hdr: &[u8]) -> Result<()> {
+    if hdr.len() < 48 || &hdr[0..4] != b"PK\x06\x06" {
+        return Err(invalid_input("EPUB archive has malformed ZIP64 EOCD"));
+    }
+    let entries_disk = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
+    let total_entries = u64::from_le_bytes(hdr[32..40].try_into().unwrap());
+    let cd_size = u64::from_le_bytes(hdr[40..48].try_into().unwrap());
+    if total_entries > MAX_EPUB_CENTRAL_DIR_ENTRIES
+        || entries_disk > MAX_EPUB_CENTRAL_DIR_ENTRIES
+        || cd_size > MAX_EPUB_CENTRAL_DIR_BYTES
+    {
+        return Err(invalid_input(
+            "EPUB archive exceeds maximum Central Directory entry count (4096) or size (4 MiB)",
+        ));
+    }
+    Ok(())
+}
+
+/// Inspects the trailing `65_633` bytes of a ZIP/EPUB archive for ALL EOCD (`PK\x05\x06`),
+/// ZIP64 EOCD Locator (`PK\x06\x07`), and ZIP64 EOCD (`PK\x06\x06`) records BEFORE calling
+/// `ZipArchive::new`, rejecting Central Directory bombs with `> 4096` entries or `> 4 MiB`
+/// Central Directory size (including archives attempting to spoof a trailing `PK\x05\x06`
+/// inside the EOCD comment).
+pub(crate) fn validate_epub_eocd<R: Read + Seek>(reader: &mut R) -> Result<()> {
+    let file_len = reader.seek(SeekFrom::End(0))?;
+    if file_len < 22 {
+        return Ok(());
+    }
+
+    let tail_start = file_len.saturating_sub(MAX_ZIP_EOCD_SCAN_BYTES);
+    reader.seek(SeekFrom::Start(tail_start))?;
+    let mut tail = Vec::with_capacity((file_len - tail_start) as usize);
+    reader
+        .by_ref()
+        .take(MAX_ZIP_EOCD_SCAN_BYTES)
+        .read_to_end(&mut tail)?;
+
+    // 1. Check every inline ZIP64 EOCD record (`PK\x06\x06`) present in the tail window.
+    if tail.len() >= 48 {
+        for pos in (0..=tail.len() - 48).rev() {
+            if &tail[pos..pos + 4] == b"PK\x06\x06" {
+                validate_zip64_eocd_header(&tail[pos..pos + 48])?;
+            }
+        }
+    }
+
+    // 2. Check every ZIP64 EOCD Locator (`PK\x06\x07`) present in the tail window by seeking
+    //    to its referenced ZIP64 EOCD record offset.
+    if tail.len() >= 20 {
+        for pos in (0..=tail.len() - 20).rev() {
+            if &tail[pos..pos + 4] == b"PK\x06\x07" {
+                let z64_offset = u64::from_le_bytes(tail[pos + 8..pos + 16].try_into().unwrap());
+                if z64_offset.saturating_add(56) <= file_len {
+                    reader.seek(SeekFrom::Start(z64_offset))?;
+                    let mut z64_hdr = [0u8; 56];
+                    if reader.read_exact(&mut z64_hdr).is_ok() && &z64_hdr[0..4] == b"PK\x06\x06" {
+                        validate_zip64_eocd_header(&z64_hdr)?;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Inspect EVERY EOCD (`PK\x05\x06`) whose comment reaches EOF (never breaking on the
+    //    first trailing match, so a fake `PK\x05\x06` placed inside an outer EOCD's comment
+    //    cannot hide the real outer EOCD!). Fall back to any `PK\x05\x06` if none match EOF.
+    let mut exact_eocds = Vec::new();
+    let mut fallback_eocds = Vec::new();
+    if tail.len() >= 22 {
+        for pos in (0..=tail.len() - 22).rev() {
+            if &tail[pos..pos + 4] == b"PK\x05\x06" {
+                let comment_len = u16::from_le_bytes([tail[pos + 20], tail[pos + 21]]) as usize;
+                if pos + 22 + comment_len == tail.len() {
+                    exact_eocds.push(pos);
+                } else {
+                    fallback_eocds.push(pos);
+                }
+            }
+        }
+    }
+
+    let candidates = if !exact_eocds.is_empty() {
+        exact_eocds
+    } else {
+        fallback_eocds
+    };
+
+    for pos in candidates {
+        let entries_disk = u16::from_le_bytes([tail[pos + 8], tail[pos + 9]]);
+        let total_entries = u16::from_le_bytes([tail[pos + 10], tail[pos + 11]]);
+        let cd_size = u32::from_le_bytes([
+            tail[pos + 12],
+            tail[pos + 13],
+            tail[pos + 14],
+            tail[pos + 15],
+        ]);
+
+        let mut zip64_validated = false;
+        if pos >= 20 && &tail[pos - 20..pos - 16] == b"PK\x06\x07" {
+            let z64_offset = u64::from_le_bytes(tail[pos - 12..pos - 4].try_into().unwrap());
+            if z64_offset.saturating_add(56) <= file_len {
+                reader.seek(SeekFrom::Start(z64_offset))?;
+                let mut z64_hdr = [0u8; 56];
+                if reader.read_exact(&mut z64_hdr).is_ok() && &z64_hdr[0..4] == b"PK\x06\x06" {
+                    validate_zip64_eocd_header(&z64_hdr)?;
+                    zip64_validated = true;
+                }
+            }
+        }
+
+        if total_entries == u16::MAX || entries_disk == u16::MAX || cd_size == u32::MAX {
+            if !zip64_validated {
+                return Err(invalid_input(
+                    "EPUB archive uses ZIP64 sentinel without a valid within-bounds ZIP64 EOCD",
+                ));
+            }
+        } else if u64::from(total_entries) > MAX_EPUB_CENTRAL_DIR_ENTRIES
+            || u64::from(entries_disk) > MAX_EPUB_CENTRAL_DIR_ENTRIES
+            || u64::from(cd_size) > MAX_EPUB_CENTRAL_DIR_BYTES
+        {
+            return Err(invalid_input(
+                "EPUB archive exceeds maximum Central Directory entry count (4096) or size (4 MiB)",
+            ));
+        }
+    }
+
+    reader.seek(SeekFrom::Start(0))?;
+    Ok(())
+}
+
 fn extract_epub(bytes: &[u8]) -> (String, String) {
-    let mut archive = match ZipArchive::new(Cursor::new(bytes)) {
+    extract_epub_reader(Cursor::new(bytes))
+}
+
+fn extract_epub_reader<R: Read + Seek>(mut reader: R) -> (String, String) {
+    if validate_epub_eocd(&mut reader).is_err() {
+        return (
+            String::new(),
+            "<p class=\"muted\">Could not read this EPUB archive (entry limit exceeded). Download the original file to inspect it.</p>"
+                .to_owned(),
+        );
+    }
+
+    let mut archive = match ZipArchive::new(reader) {
         Ok(a) => a,
         Err(_) => {
             return (
@@ -666,7 +1131,15 @@ fn extract_epub(bytes: &[u8]) -> (String, String) {
         }
     };
 
-    let entry_count = archive.len().min(MAX_EPUB_ENTRIES);
+    if archive.len() as u64 > MAX_EPUB_CENTRAL_DIR_ENTRIES {
+        return (
+            String::new(),
+            "<p class=\"muted\">Could not read this EPUB archive (entry limit exceeded). Download the original file to inspect it.</p>"
+                .to_owned(),
+        );
+    }
+
+    let entry_count = archive.len().min(MAX_EPUB_CENTRAL_DIR_ENTRIES as usize);
     let mut html_entries: Vec<(String, usize)> = Vec::new();
     for idx in 0..entry_count {
         if let Ok(entry) = archive.by_index(idx) {
@@ -675,16 +1148,21 @@ fn extract_epub(bytes: &[u8]) -> (String, String) {
             }
             let name = entry.name().to_owned();
             let lower = name.to_ascii_lowercase();
-            if lower.starts_with("__macosx/") {
+            if lower.starts_with("__macosx/") || lower.starts_with("meta-inf/") {
                 continue;
             }
-            if lower.ends_with(".xhtml") || lower.ends_with(".html") || lower.ends_with(".htm") {
+            if lower.ends_with(".xhtml")
+                || lower.ends_with(".html")
+                || lower.ends_with(".htm")
+                || lower.ends_with(".xml")
+            {
                 html_entries.push((name, idx));
             }
         }
     }
 
     html_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    html_entries.truncate(MAX_EPUB_CONTENT_FILES);
 
     let mut total_read: usize = 0;
     let mut extracted = String::new();
@@ -730,99 +1208,313 @@ fn extract_epub(bytes: &[u8]) -> (String, String) {
     (extracted_text, body_html)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PdfStreamKind {
+    Uncompressed,
+    FlateDecode,
+    Skip,
+}
+
 fn extract_pdf(bytes: &[u8]) -> (String, String) {
     let mut extracted = String::new();
-    let mut pos = 0usize;
-    let len = bytes.len();
     let mut token_scan_budget = MAX_PDF_TOKEN_SCAN_BUDGET;
+    extract_pdf_bytes_into(bytes, &mut extracted, &mut token_scan_budget);
+    finalize_pdf_extraction(&extracted)
+}
 
-    while pos < len && extracted.len() < MAX_EXTRACTED_TEXT_BYTES && token_scan_budget > 0 {
-        // Skip compressed or image binary streams (`stream` ... `endstream`).
-        if matches_keyword_at(bytes, pos, b"stream") {
-            let after_kw = pos + 6;
-            if after_kw < len && (bytes[after_kw] == b'\n' || bytes[after_kw] == b'\r') {
-                let dict_start = pos.saturating_sub(PDF_STREAM_DICT_LOOKBACK);
-                let dict_window = &bytes[dict_start..pos];
-                if is_compressed_pdf_stream(dict_window) {
-                    if let Some(end_pos) = find_subslice(bytes, after_kw, b"endstream") {
-                        pos = end_pos + b"endstream".len();
+fn extract_pdf_reader<R: Read + Seek>(mut reader: R) -> (String, String) {
+    let Ok(file_len) = reader.seek(SeekFrom::End(0)) else {
+        return finalize_pdf_extraction("");
+    };
+    if reader.seek(SeekFrom::Start(0)).is_err() {
+        return finalize_pdf_extraction("");
+    }
+
+    if file_len <= MAX_PDF_IN_MEMORY_BYTES {
+        let mut buf = Vec::with_capacity(file_len as usize);
+        if reader.read_to_end(&mut buf).is_ok() {
+            return extract_pdf(&buf);
+        }
+        return finalize_pdf_extraction("");
+    }
+
+    // Large PDF (> 4 MiB): stream in bounded 512 KiB windows with 8 KiB dictionary lookback
+    // overlap, decompressing individual `/FlateDecode` streams directly from disk via `Seek`.
+    const WINDOW_SIZE: usize = 512 * 1024;
+    const OVERLAP: usize = 8 * 1024;
+
+    let mut extracted = String::new();
+    let mut token_scan_budget = MAX_PDF_TOKEN_SCAN_BUDGET;
+    let mut file_offset: u64 = 0;
+
+    while file_offset < file_len
+        && extracted.len() < MAX_EXTRACTED_TEXT_BYTES
+        && token_scan_budget > 0
+    {
+        let read_start = file_offset.saturating_sub(OVERLAP as u64);
+        let to_read = (file_len - read_start).min((WINDOW_SIZE + OVERLAP) as u64) as usize;
+        if reader.seek(SeekFrom::Start(read_start)).is_err() {
+            break;
+        }
+        let mut window = vec![0u8; to_read];
+        let mut filled = 0usize;
+        while filled < to_read {
+            match reader.read(&mut window[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(_) => break,
+            }
+        }
+        window.truncate(filled);
+        if window.is_empty() {
+            break;
+        }
+
+        let at_eof = read_start.saturating_add(window.len() as u64) >= file_len;
+        // Leave an 8-byte guard margin before non-EOF window boundaries so `stream\r\n`
+        // tokens straddling a 512 KiB boundary are scanned intact in the next window.
+        let scan_end = if at_eof {
+            window.len()
+        } else {
+            window.len().saturating_sub(8)
+        };
+        let scan_start = (file_offset - read_start) as usize;
+        let mut pos = scan_start;
+        let mut jumped_to: Option<u64> = None;
+
+        while pos < scan_end && extracted.len() < MAX_EXTRACTED_TEXT_BYTES && token_scan_budget > 0
+        {
+            if matches_keyword_at(&window, pos, b"stream") {
+                let after_kw = pos + 6;
+                if after_kw < window.len()
+                    && (window[after_kw] == b'\n' || window[after_kw] == b'\r')
+                {
+                    let data_rel = advance_pdf_stream_eol(&window, after_kw);
+                    let dict_slice = extract_stream_dict(
+                        &window[pos.saturating_sub(PDF_STREAM_DICT_LOOKBACK)..pos],
+                    );
+                    let stream_kind = classify_pdf_stream_dict(dict_slice);
+                    let abs_data_start = read_start + data_rel as u64;
+
+                    let endstream_abs =
+                        find_subslice_in_file(&mut reader, abs_data_start, file_len, b"endstream");
+                    let Some(end_abs) = endstream_abs else {
+                        jumped_to = Some(file_len);
+                        break;
+                    };
+
+                    let stream_len = end_abs.saturating_sub(abs_data_start);
+                    match stream_kind {
+                        PdfStreamKind::Skip => {}
+                        PdfStreamKind::FlateDecode => {
+                            if stream_len > 0 && stream_len <= MAX_PDF_COMPRESSED_STREAM_BYTES {
+                                let mut raw_stream = Vec::with_capacity(stream_len as usize);
+                                if reader.seek(SeekFrom::Start(abs_data_start)).is_ok()
+                                    && reader
+                                        .by_ref()
+                                        .take(stream_len)
+                                        .read_to_end(&mut raw_stream)
+                                        .is_ok()
+                                    && let Some(decompressed) = decompress_flate_stream(&raw_stream)
+                                {
+                                    parse_pdf_content_stream(
+                                        &decompressed,
+                                        &mut extracted,
+                                        &mut token_scan_budget,
+                                    );
+                                }
+                            }
+                        }
+                        PdfStreamKind::Uncompressed => {
+                            let bounded = stream_len.min(MAX_PDF_DECOMPRESSED_STREAM_BYTES as u64);
+                            let mut raw_stream = Vec::with_capacity(bounded as usize);
+                            if reader.seek(SeekFrom::Start(abs_data_start)).is_ok()
+                                && reader
+                                    .by_ref()
+                                    .take(bounded)
+                                    .read_to_end(&mut raw_stream)
+                                    .is_ok()
+                            {
+                                parse_pdf_content_stream(
+                                    &raw_stream,
+                                    &mut extracted,
+                                    &mut token_scan_budget,
+                                );
+                            }
+                        }
+                    }
+
+                    let after_end = end_abs.saturating_add(b"endstream".len() as u64);
+                    if after_end < read_start.saturating_add(scan_end as u64) {
+                        pos = (after_end - read_start) as usize;
                         continue;
                     }
+                    jumped_to = Some(after_end);
                     break;
                 }
             }
+            pos += 1;
         }
 
-        match bytes[pos] {
-            b'(' => {
-                if let Some((decoded, next_pos)) =
-                    parse_pdf_literal_string(bytes, pos, &mut token_scan_budget)
-                {
-                    let after_ws = skip_pdf_whitespace(bytes, next_pos);
-                    if is_pdf_show_string_op(bytes, after_ws) {
-                        append_pdf_fragment(&mut extracted, &decoded);
-                        pos = advance_pdf_show_string_op(bytes, after_ws);
-                        continue;
-                    }
-                    pos = next_pos;
-                    continue;
-                }
-                pos += 1;
+        if let Some(next_off) = jumped_to {
+            file_offset = next_off;
+        } else if at_eof {
+            break;
+        } else {
+            let advanced = read_start.saturating_add(scan_end as u64);
+            if advanced <= file_offset {
+                break;
             }
-            b'[' => {
-                if let Some((decoded, next_pos)) =
-                    parse_pdf_tj_array(bytes, pos, &mut token_scan_budget)
-                {
-                    let after_ws = skip_pdf_whitespace(bytes, next_pos);
-                    if matches_operator_at(bytes, after_ws, b"TJ") {
-                        append_pdf_fragment(&mut extracted, &decoded);
-                        pos = after_ws + 2;
-                        continue;
-                    }
-                    pos = next_pos;
-                    continue;
-                }
-                pos += 1;
-            }
-            b'<' if pos + 1 < len && bytes[pos + 1] != b'<' => {
-                if let Some((decoded, next_pos)) =
-                    parse_pdf_hex_string(bytes, pos, &mut token_scan_budget)
-                {
-                    let after_ws = skip_pdf_whitespace(bytes, next_pos);
-                    if is_pdf_show_string_op(bytes, after_ws) {
-                        append_pdf_fragment(&mut extracted, &decoded);
-                        pos = advance_pdf_show_string_op(bytes, after_ws);
-                        continue;
-                    }
-                    pos = next_pos;
-                    continue;
-                }
-                pos += 1;
-            }
-            b'T' if matches_operator_at(bytes, pos, b"T*")
-                || matches_operator_at(bytes, pos, b"Td")
-                || matches_operator_at(bytes, pos, b"TD") =>
-            {
-                if !extracted.is_empty() && !extracted.ends_with('\n') {
-                    let _ = push_bounded(&mut extracted, "\n", MAX_EXTRACTED_TEXT_BYTES);
-                }
-                pos += 2;
-            }
-            b'E' if matches_operator_at(bytes, pos, b"ET") => {
-                if !extracted.is_empty() && !extracted.ends_with('\n') {
-                    let _ = push_bounded(&mut extracted, "\n", MAX_EXTRACTED_TEXT_BYTES);
-                }
-                pos += 2;
-            }
-            _ => {
-                pos += 1;
-            }
+            file_offset = advanced;
         }
     }
 
-    let extracted_text = normalize_extracted_text(&extracted);
+    finalize_pdf_extraction(&extracted)
+}
+
+fn find_subslice_in_file<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    file_len: u64,
+    needle: &[u8],
+) -> Option<u64> {
+    if needle.is_empty() || start >= file_len {
+        return None;
+    }
+    let overlap = needle.len().saturating_sub(1);
+    let mut offset = start;
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES + overlap];
+
+    while offset < file_len {
+        reader.seek(SeekFrom::Start(offset)).ok()?;
+        let n = reader.read(&mut buf).ok()?;
+        if n == 0 {
+            return None;
+        }
+        if let Some(rel) = find_subslice(&buf[..n], 0, needle) {
+            return Some(offset + rel as u64);
+        }
+        if n <= overlap {
+            return None;
+        }
+        offset = offset.saturating_add((n - overlap) as u64);
+    }
+    None
+}
+
+fn extract_pdf_bytes_into(bytes: &[u8], extracted: &mut String, token_scan_budget: &mut usize) {
+    let mut pos = 0usize;
+    let len = bytes.len();
+
+    while pos < len && extracted.len() < MAX_EXTRACTED_TEXT_BYTES && *token_scan_budget > 0 {
+        if matches_keyword_at(bytes, pos, b"stream") {
+            let after_kw = pos + 6;
+            if after_kw < len && (bytes[after_kw] == b'\n' || bytes[after_kw] == b'\r') {
+                let data_start = advance_pdf_stream_eol(bytes, after_kw);
+                let Some(end_pos) = find_subslice(bytes, data_start, b"endstream") else {
+                    break;
+                };
+                let dict_window = &bytes[pos.saturating_sub(PDF_STREAM_DICT_LOOKBACK)..pos];
+                let dict_slice = extract_stream_dict(dict_window);
+                match classify_pdf_stream_dict(dict_slice) {
+                    PdfStreamKind::Skip => {}
+                    PdfStreamKind::FlateDecode => {
+                        let stream_slice = &bytes[data_start..end_pos];
+                        if (stream_slice.len() as u64) <= MAX_PDF_COMPRESSED_STREAM_BYTES
+                            && let Some(decompressed) = decompress_flate_stream(stream_slice)
+                        {
+                            parse_pdf_content_stream(&decompressed, extracted, token_scan_budget);
+                        }
+                    }
+                    PdfStreamKind::Uncompressed => {
+                        let stream_slice = &bytes[data_start..end_pos];
+                        parse_pdf_content_stream(stream_slice, extracted, token_scan_budget);
+                    }
+                }
+                pos = end_pos + b"endstream".len();
+                continue;
+            }
+        }
+
+        // Fallback top-level operator parsing for minimal/headerless PDFs.
+        pos = step_pdf_token(bytes, pos, extracted, token_scan_budget);
+    }
+}
+
+fn parse_pdf_content_stream(bytes: &[u8], extracted: &mut String, token_scan_budget: &mut usize) {
+    let mut pos = 0usize;
+    let len = bytes.len();
+    while pos < len && extracted.len() < MAX_EXTRACTED_TEXT_BYTES && *token_scan_budget > 0 {
+        pos = step_pdf_token(bytes, pos, extracted, token_scan_budget);
+    }
+}
+
+fn step_pdf_token(
+    bytes: &[u8],
+    pos: usize,
+    extracted: &mut String,
+    token_scan_budget: &mut usize,
+) -> usize {
+    let len = bytes.len();
+    match bytes[pos] {
+        b'(' => {
+            if let Some((decoded, next_pos)) =
+                parse_pdf_literal_string(bytes, pos, token_scan_budget)
+            {
+                let after_ws = skip_pdf_whitespace(bytes, next_pos);
+                if is_pdf_show_string_op(bytes, after_ws) {
+                    append_pdf_fragment(extracted, &decoded);
+                    return advance_pdf_show_string_op(bytes, after_ws);
+                }
+                return next_pos;
+            }
+            pos + 1
+        }
+        b'[' => {
+            if let Some((decoded, next_pos)) = parse_pdf_tj_array(bytes, pos, token_scan_budget) {
+                let after_ws = skip_pdf_whitespace(bytes, next_pos);
+                if matches_operator_at(bytes, after_ws, b"TJ") {
+                    append_pdf_fragment(extracted, &decoded);
+                    return after_ws + 2;
+                }
+                return next_pos;
+            }
+            pos + 1
+        }
+        b'<' if pos + 1 < len && bytes[pos + 1] != b'<' => {
+            if let Some((decoded, next_pos)) = parse_pdf_hex_string(bytes, pos, token_scan_budget) {
+                let after_ws = skip_pdf_whitespace(bytes, next_pos);
+                if is_pdf_show_string_op(bytes, after_ws) {
+                    append_pdf_fragment(extracted, &decoded);
+                    return advance_pdf_show_string_op(bytes, after_ws);
+                }
+                return next_pos;
+            }
+            pos + 1
+        }
+        b'T' if matches_operator_at(bytes, pos, b"T*")
+            || matches_operator_at(bytes, pos, b"Td")
+            || matches_operator_at(bytes, pos, b"TD") =>
+        {
+            if !extracted.is_empty() && !extracted.ends_with('\n') {
+                let _ = push_bounded(extracted, "\n", MAX_EXTRACTED_TEXT_BYTES);
+            }
+            pos + 2
+        }
+        b'E' if matches_operator_at(bytes, pos, b"ET") => {
+            if !extracted.is_empty() && !extracted.ends_with('\n') {
+                let _ = push_bounded(extracted, "\n", MAX_EXTRACTED_TEXT_BYTES);
+            }
+            pos + 2
+        }
+        _ => pos + 1,
+    }
+}
+
+fn finalize_pdf_extraction(extracted: &str) -> (String, String) {
+    let extracted_text = normalize_extracted_text(extracted);
     let body_html = if extracted_text.is_empty() {
-        "<p class=\"muted\">No uncompressed text could be extracted from this PDF (it may be scanned or compressed). Use Download Original to open the PDF directly.</p>"
+        "<p class=\"muted\">No uncompressed text could be extracted from this PDF (it may be scanned or use an unsupported compression filter). Use Download Original to open the PDF directly.</p>"
             .to_owned()
     } else {
         render_safe_paragraphs(&extracted_text)
@@ -830,20 +1522,182 @@ fn extract_pdf(bytes: &[u8]) -> (String, String) {
     (extracted_text, body_html)
 }
 
-fn is_compressed_pdf_stream(dict_window: &[u8]) -> bool {
-    const FILTERS: &[&[u8]] = &[
-        b"/FlateDecode",
+fn advance_pdf_stream_eol(bytes: &[u8], after_kw: usize) -> usize {
+    if after_kw + 1 < bytes.len() && bytes[after_kw] == b'\r' && bytes[after_kw + 1] == b'\n' {
+        after_kw + 2
+    } else if after_kw < bytes.len() && (bytes[after_kw] == b'\n' || bytes[after_kw] == b'\r') {
+        after_kw + 1
+    } else {
+        after_kw
+    }
+}
+
+/// Extracts ONLY the immediately preceding `<< ... >>` stream dictionary before `stream`,
+/// stopping at `endobj` and matching nested `<<`/`>>` pairs so a prior object's filters
+/// never poison the current stream.
+fn extract_stream_dict(window: &[u8]) -> &[u8] {
+    // Stop after the last `endobj` boundary so prior objects are never inspected.
+    let bounded = match rfind_subslice(window, b"endobj") {
+        Some(idx) => &window[idx + b"endobj".len()..],
+        None => window,
+    };
+
+    // Trim trailing PDF whitespace before `stream`.
+    let mut end = bounded.len();
+    while end > 0 && is_pdf_whitespace(bounded[end - 1]) {
+        end -= 1;
+    }
+    let trimmed = &bounded[..end];
+    if trimmed.len() < 4 || &trimmed[trimmed.len() - 2..] != b">>" {
+        return &[];
+    }
+
+    let mut depth = 0usize;
+    let mut i = trimmed.len();
+    while i >= 2 {
+        if &trimmed[i - 2..i] == b">>" {
+            depth += 1;
+            i -= 2;
+        } else if &trimmed[i - 2..i] == b"<<" {
+            depth = depth.saturating_sub(1);
+            i -= 2;
+            if depth == 0 {
+                return &trimmed[i..];
+            }
+        } else {
+            i -= 1;
+        }
+    }
+
+    &[]
+}
+
+fn classify_pdf_stream_dict(dict: &[u8]) -> PdfStreamKind {
+    if dict.is_empty() {
+        return PdfStreamKind::Uncompressed;
+    }
+
+    // Skip image XObjects (`/Subtype /Image`, allowing optional whitespace).
+    if has_pdf_key_name_value(dict, b"/Subtype", b"/Image") {
+        return PdfStreamKind::Skip;
+    }
+
+    // Skip unsupported binary/image/encrypted/predictor filters.
+    const SKIP_TOKENS: &[&[u8]] = &[
         b"/DCTDecode",
         b"/JPXDecode",
         b"/JBIG2Decode",
         b"/CCITTFaxDecode",
+        b"/Crypt",
         b"/LZWDecode",
         b"/ASCII85Decode",
+        b"/ASCIIHexDecode",
         b"/RunLengthDecode",
+        b"/Predictor",
     ];
-    FILTERS
+    if SKIP_TOKENS
         .iter()
-        .any(|f| find_subslice(dict_window, 0, f).is_some())
+        .any(|tok| find_subslice(dict, 0, tok).is_some())
+    {
+        return PdfStreamKind::Skip;
+    }
+
+    let Some(filter_pos) = find_subslice(dict, 0, b"/Filter") else {
+        return PdfStreamKind::Uncompressed;
+    };
+
+    let after_filter = skip_pdf_whitespace(dict, filter_pos + b"/Filter".len());
+    if after_filter >= dict.len() {
+        return PdfStreamKind::Skip;
+    }
+
+    if dict[after_filter] == b'[' {
+        // Array filter chain: accept ONLY a single-element `[/FlateDecode]`.
+        let Some(close_rel) = dict[after_filter..].iter().position(|&b| b == b']') else {
+            return PdfStreamKind::Skip;
+        };
+        let inside = &dict[after_filter + 1..after_filter + close_rel];
+        let mut filter_names = Vec::new();
+        let mut p = 0usize;
+        while p < inside.len() {
+            p = skip_pdf_whitespace(inside, p);
+            if p >= inside.len() {
+                break;
+            }
+            if inside[p] == b'/' {
+                let start = p;
+                p += 1;
+                while p < inside.len() && !is_pdf_delimiter(inside[p]) {
+                    p += 1;
+                }
+                filter_names.push(&inside[start..p]);
+            } else {
+                return PdfStreamKind::Skip;
+            }
+        }
+        if filter_names.len() == 1 && filter_names[0] == b"/FlateDecode" {
+            PdfStreamKind::FlateDecode
+        } else {
+            PdfStreamKind::Skip
+        }
+    } else if dict[after_filter..].starts_with(b"/FlateDecode") {
+        let end_name = after_filter + b"/FlateDecode".len();
+        if end_name == dict.len() || is_pdf_delimiter(dict[end_name]) {
+            PdfStreamKind::FlateDecode
+        } else {
+            PdfStreamKind::Skip
+        }
+    } else {
+        PdfStreamKind::Skip
+    }
+}
+
+fn has_pdf_key_name_value(dict: &[u8], key: &[u8], value: &[u8]) -> bool {
+    let mut start = 0usize;
+    while let Some(pos) = find_subslice(dict, start, key) {
+        let after_key = pos + key.len();
+        if after_key == dict.len() || is_pdf_delimiter(dict[after_key]) {
+            let val_pos = skip_pdf_whitespace(dict, after_key);
+            if dict[val_pos..].starts_with(value) {
+                let after_val = val_pos + value.len();
+                if after_val == dict.len() || is_pdf_delimiter(dict[after_val]) {
+                    return true;
+                }
+            }
+        }
+        start = after_key;
+    }
+    false
+}
+
+/// Decompresses a `/FlateDecode` PDF stream using `flate2::read::ZlibDecoder` capped at
+/// `2 MiB`, falling back to raw `DeflateDecoder` if the zlib header fails.
+fn decompress_flate_stream(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.is_empty() {
+        return None;
+    }
+    let cap = MAX_PDF_DECOMPRESSED_STREAM_BYTES as u64;
+
+    let mut zlib_out = Vec::new();
+    let mut zlib = ZlibDecoder::new(raw).take(cap);
+    if zlib.read_to_end(&mut zlib_out).is_ok() && !zlib_out.is_empty() {
+        return Some(zlib_out);
+    }
+
+    let mut deflate_out = Vec::new();
+    let mut deflate = DeflateDecoder::new(raw).take(cap);
+    if deflate.read_to_end(&mut deflate_out).is_ok() && !deflate_out.is_empty() {
+        return Some(deflate_out);
+    }
+
+    None
+}
+
+fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).rposition(|w| w == needle)
 }
 
 fn find_subslice(haystack: &[u8], start: usize, needle: &[u8]) -> Option<usize> {
@@ -1766,5 +2620,326 @@ mod tests {
         let (bad_text, bad_html) = extract_upload_content("bad.pdf", "application/pdf", &bad_pdf);
         assert!(bad_text.is_empty());
         assert!(bad_html.contains("No uncompressed text"));
+    }
+
+    #[test]
+    fn markdown_extraction_neutralizes_control_char_xss_and_external_image_trackers() {
+        let md = b"\
+[tab-xss](java&#9;script:alert(1))\n\
+[nl-xss](java&#10;script:alert(1))\n\
+[raw-tab](java\tscript:alert(2))\n\
+[proto-rel](//evil.example/payload)\n\
+[backslash](/\\evil.example/payload)\n\
+![tracker](https://evil.example/pixel.png)\n\
+![local](/asset/pack/diagram.png)\n\
+[safe](https://example.org/docs)\n";
+
+        let (_text, html) = extract_upload_content("xss.md", "text/markdown", md);
+        let lower = html.to_ascii_lowercase();
+        assert!(!lower.contains("javascript"), "html was: {html}");
+        assert!(!lower.contains("evil.example"), "html was: {html}");
+        assert!(
+            html.contains("<a href=\"#\">tab-xss</a>"),
+            "html was: {html}"
+        );
+        assert!(
+            html.contains("<a href=\"#\">nl-xss</a>"),
+            "html was: {html}"
+        );
+        assert!(
+            html.contains("<img src=\"\" alt=\"tracker\""),
+            "html was: {html}"
+        );
+        assert!(
+            html.contains("<img src=\"/asset/pack/diagram.png\" alt=\"local\""),
+            "html was: {html}"
+        );
+        assert!(
+            html.contains("<a href=\"https://example.org/docs\">safe</a>"),
+            "html was: {html}"
+        );
+    }
+
+    #[test]
+    fn pdf_flatedecode_zlib_stream_extraction_and_dict_isolation() {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+
+        let content_stream = b"BT\n/F1 12 Tf\n(FlateDecode Rainwater Guide) Tj\nT*\n[(Boil ) -150 (water ) -200 (safely)] TJ\nET\n";
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(content_stream)
+            .expect("write zlib stream");
+        let compressed = encoder.finish().expect("finish zlib stream");
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        // Object 1: Image stream with /FlateDecode -> MUST be skipped!
+        pdf.extend_from_slice(
+            b"1 0 obj\n<< /Type /XObject /Subtype /Image /Filter /FlateDecode /Length 10 >>\nstream\n",
+        );
+        pdf.extend_from_slice(&compressed);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        // Object 2: Real /FlateDecode text content stream -> MUST be decompressed & extracted!
+        pdf.extend_from_slice(
+            format!(
+                "2 0 obj\n<< /Filter /FlateDecode /Length {} >>\nstream\n",
+                compressed.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&compressed);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        // Object 3: Plain uncompressed stream immediately after Object 2 -> Obj 2's /FlateDecode must NOT poison it!
+        pdf.extend_from_slice(
+            b"3 0 obj\n<< /Length 36 >>\nstream\nBT (Uncompressed Footer Note) Tj ET\nendstream\nendobj\n%%EOF\n",
+        );
+
+        let (text, html) = extract_upload_content("compressed.pdf", "application/pdf", &pdf);
+        assert!(
+            text.contains("FlateDecode Rainwater Guide"),
+            "expected decompressed text, got: {text}"
+        );
+        assert!(
+            text.contains("Boil water safely"),
+            "expected TJ text, got: {text}"
+        );
+        assert!(
+            text.contains("Uncompressed Footer Note"),
+            "subsequent uncompressed stream must not be poisoned by prior FlateDecode: {text}"
+        );
+        assert!(html.contains("<p>"));
+    }
+
+    #[test]
+    fn epub_fake_eocd_over_4096_entries_is_rejected_before_zip_archive_new() {
+        let dir = TempDirGuard::new("epub_eocd_bomb");
+        let db = LibraryDb::open_in_memory().expect("open db");
+
+        // Construct a minimal ZIP header + fake EOCD claiming 5000 Central Directory entries.
+        let mut fake_epub = b"PK\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00mimetypeapplication/epub+zip".to_vec();
+        let mut eocd = [0u8; 22];
+        eocd[0..4].copy_from_slice(b"PK\x05\x06");
+        eocd[8..10].copy_from_slice(&5000u16.to_le_bytes());
+        eocd[10..12].copy_from_slice(&5000u16.to_le_bytes());
+        fake_epub.extend_from_slice(&eocd);
+
+        // Direct EOCD validation rejects immediately.
+        let err = validate_epub_eocd(&mut Cursor::new(&fake_epub))
+            .expect_err("EOCD with > 4096 entries must be rejected");
+        assert!(matches!(err, PergamonError::Io(ref io) if io.kind() == ErrorKind::InvalidInput));
+
+        // store_upload rejects the upload cleanly.
+        let store_err = db
+            .store_upload(&dir.path, "bomb.epub", None, &fake_epub, &[], "anon", true)
+            .expect_err("store_upload must reject >4096-entry EPUB");
+        assert!(
+            matches!(store_err, PergamonError::Io(ref io) if io.kind() == ErrorKind::InvalidInput)
+        );
+
+        // extract_upload_content also returns empty text + entry-limit fallback without calling ZipArchive::new.
+        let (text, html) = extract_upload_content("bomb.epub", "application/epub+zip", &fake_epub);
+        assert!(text.is_empty());
+        assert!(html.contains("entry limit exceeded"));
+    }
+
+    #[test]
+    fn epub_eocd_comment_spoofing_cd_size_and_zip64_sentinels_are_rejected() {
+        // 1. Real outer EOCD (> 4096 entries) whose trailing comment ends with a spoofed
+        //    22-byte `PK\x05\x06` (`total_entries = 1`, `comment_len = 0`).
+        let mut spoofed = b"PK\x03\x04dummy".to_vec();
+        let mut outer_eocd = [0u8; 22];
+        outer_eocd[0..4].copy_from_slice(b"PK\x05\x06");
+        outer_eocd[8..10].copy_from_slice(&5000u16.to_le_bytes());
+        outer_eocd[10..12].copy_from_slice(&5000u16.to_le_bytes());
+        outer_eocd[12..16].copy_from_slice(&1024u32.to_le_bytes());
+        outer_eocd[20..22].copy_from_slice(&22u16.to_le_bytes()); // comment wraps fake EOCD
+        let mut fake_inner_eocd = [0u8; 22];
+        fake_inner_eocd[0..4].copy_from_slice(b"PK\x05\x06");
+        fake_inner_eocd[8..10].copy_from_slice(&1u16.to_le_bytes());
+        fake_inner_eocd[10..12].copy_from_slice(&1u16.to_le_bytes());
+        fake_inner_eocd[12..16].copy_from_slice(&64u32.to_le_bytes());
+        fake_inner_eocd[20..22].copy_from_slice(&0u16.to_le_bytes());
+        spoofed.extend_from_slice(&outer_eocd);
+        spoofed.extend_from_slice(&fake_inner_eocd);
+
+        assert!(
+            validate_epub_eocd(&mut Cursor::new(&spoofed)).is_err(),
+            "outer EOCD with >4096 entries must still be rejected despite spoofed trailing PK\\x05\\x06"
+        );
+
+        // 2. EOCD with <= 4096 entries but Central Directory size > 4 MiB must be rejected.
+        let mut huge_cd = b"PK\x03\x04dummy".to_vec();
+        let mut huge_cd_eocd = [0u8; 22];
+        huge_cd_eocd[0..4].copy_from_slice(b"PK\x05\x06");
+        huge_cd_eocd[8..10].copy_from_slice(&10u16.to_le_bytes());
+        huge_cd_eocd[10..12].copy_from_slice(&10u16.to_le_bytes());
+        huge_cd_eocd[12..16]
+            .copy_from_slice(&((MAX_EPUB_CENTRAL_DIR_BYTES as u32) + 1).to_le_bytes());
+        huge_cd.extend_from_slice(&huge_cd_eocd);
+        assert!(
+            validate_epub_eocd(&mut Cursor::new(&huge_cd)).is_err(),
+            "EOCD reporting cd_size > 4 MiB must be rejected"
+        );
+
+        // 3. ZIP64 sentinel EOCD (`cd_size = u32::MAX`) without a valid ZIP64 EOCD must be rejected.
+        let mut orphan_sentinel = b"PK\x03\x04dummy".to_vec();
+        let mut sentinel_eocd = [0u8; 22];
+        sentinel_eocd[0..4].copy_from_slice(b"PK\x05\x06");
+        sentinel_eocd[8..10].copy_from_slice(&1u16.to_le_bytes());
+        sentinel_eocd[10..12].copy_from_slice(&1u16.to_le_bytes());
+        sentinel_eocd[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        orphan_sentinel.extend_from_slice(&sentinel_eocd);
+        assert!(
+            validate_epub_eocd(&mut Cursor::new(&orphan_sentinel)).is_err(),
+            "ZIP64 u32::MAX sentinel without validated ZIP64 EOCD must be rejected"
+        );
+
+        // 4. ZIP64 EOCD claiming > 4096 entries referenced by a Locator even with a max-ish comment
+        //    and a spoofed trailing `PK\x05\x06` must be rejected.
+        let mut z64_spoof = b"PK\x03\x04dummy".to_vec();
+        let z64_offset = z64_spoof.len() as u64;
+        let mut z64_eocd = [0u8; 56];
+        z64_eocd[0..4].copy_from_slice(b"PK\x06\x06");
+        z64_eocd[24..32].copy_from_slice(&10_000u64.to_le_bytes());
+        z64_eocd[32..40].copy_from_slice(&10_000u64.to_le_bytes());
+        z64_eocd[40..48].copy_from_slice(&1024u64.to_le_bytes());
+        let mut z64_loc = [0u8; 20];
+        z64_loc[0..4].copy_from_slice(b"PK\x06\x07");
+        z64_loc[8..16].copy_from_slice(&z64_offset.to_le_bytes());
+        let mut z64_outer_eocd = [0u8; 22];
+        z64_outer_eocd[0..4].copy_from_slice(b"PK\x05\x06");
+        z64_outer_eocd[8..10].copy_from_slice(&u16::MAX.to_le_bytes());
+        z64_outer_eocd[10..12].copy_from_slice(&u16::MAX.to_le_bytes());
+        z64_outer_eocd[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        z64_outer_eocd[20..22].copy_from_slice(&22u16.to_le_bytes());
+        z64_spoof.extend_from_slice(&z64_eocd);
+        z64_spoof.extend_from_slice(&z64_loc);
+        z64_spoof.extend_from_slice(&z64_outer_eocd);
+        z64_spoof.extend_from_slice(&fake_inner_eocd);
+        assert!(
+            validate_epub_eocd(&mut Cursor::new(&z64_spoof)).is_err(),
+            "ZIP64 EOCD >4096 entries with spoofed trailing EOCD must be rejected"
+        );
+    }
+
+    #[test]
+    fn private_upload_isolation_omits_fts_and_does_not_block_public_upload_or_sync() {
+        let dir = TempDirGuard::new("private_isolation");
+        let db = LibraryDb::open_in_memory().expect("open db");
+
+        let alice = db.create_profile("alice", "Alice", None).expect("alice");
+        let bob = db.create_profile("bob", "Bob", None).expect("bob");
+
+        let staged = dir.path.join("shared_secret.txt");
+        let payload = b"Secret borehole coordinates: alpha-bravo-charlie.";
+        fs::write(&staged, payload).expect("write staged file");
+
+        // Alice uploads privately.
+        let alice_priv = db
+            .store_upload_from_path(
+                &dir.path,
+                &staged,
+                "secret.txt",
+                Some("Alice Private Map"),
+                &["water".to_owned()],
+                false,
+                "Alice",
+                Some(&alice.profile_id),
+            )
+            .expect("alice private upload");
+        assert!(!alice_priv.is_public);
+        assert_eq!(
+            alice_priv.owner_profile_id.as_deref(),
+            Some(alice.profile_id.as_str())
+        );
+
+        // Private upload MUST NOT be indexed in fts_local or visible anonymously or to Bob.
+        assert!(
+            db.search_local_fts("borehole", Some("upload"), 10)
+                .expect("fts")
+                .is_empty()
+        );
+        assert!(db.list_uploads(10).expect("anon list").is_empty());
+        assert_eq!(
+            db.get_upload(&alice_priv.upload_id).expect("anon get"),
+            None
+        );
+        assert!(
+            db.list_uploads_visible(Some(&bob.profile_id), 10)
+                .expect("bob list")
+                .is_empty()
+        );
+        assert_eq!(
+            db.get_upload_visible(&alice_priv.upload_id, Some(&bob.profile_id))
+                .expect("bob get"),
+            None
+        );
+
+        // Alice DOES see her own private upload.
+        assert_eq!(
+            db.get_upload_visible(&alice_priv.upload_id, Some(&alice.profile_id))
+                .expect("alice get"),
+            Some(alice_priv.clone())
+        );
+        assert_eq!(
+            db.list_uploads_visible(Some(&alice.profile_id), 10)
+                .expect("alice list")
+                .len(),
+            1
+        );
+
+        // Bob cannot delete Alice's private upload.
+        assert!(
+            !db.delete_upload_for_viewer(&dir.path, &alice_priv.upload_id, Some(&bob.profile_id))
+                .expect("bob delete denied")
+        );
+
+        // Bob uploads the EXACT SAME file publicly -> MUST create a distinct public upload row
+        // (never leaking Alice's private title or blocked by UNIQUE(blake3_hex)) and index FTS!
+        let bob_pub = db
+            .store_upload_from_path(
+                &dir.path,
+                &staged,
+                "community_well.txt",
+                Some("Community Well Guide"),
+                &["water".to_owned()],
+                true,
+                "Bob",
+                Some(&bob.profile_id),
+            )
+            .expect("bob public upload");
+        assert_ne!(bob_pub.upload_id, alice_priv.upload_id);
+        assert_eq!(bob_pub.blake3_hex, alice_priv.blake3_hex);
+        assert!(bob_pub.is_public);
+        assert_eq!(bob_pub.title, "Community Well Guide");
+
+        // Now public upload is searchable and visible anonymously.
+        let hits = db
+            .search_local_fts("borehole", Some("upload"), 10)
+            .expect("fts after public");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].item_id, bob_pub.upload_id);
+        assert_eq!(db.list_uploads(10).expect("anon list").len(), 1);
+
+        // Deleting Alice's private upload MUST keep the shared disk blob because Bob's row still references it!
+        assert!(
+            db.delete_upload_for_viewer(&dir.path, &alice_priv.upload_id, Some(&alice.profile_id))
+                .expect("alice deletes own private upload")
+        );
+        assert!(
+            dir.path.join(&bob_pub.blake3_hex).exists(),
+            "shared disk blob must remain while Bob's public upload references it"
+        );
+
+        // Deleting Bob's public upload removes the last reference -> disk blob is cleaned up.
+        assert!(
+            db.delete_upload_for_viewer(&dir.path, &bob_pub.upload_id, Some(&bob.profile_id))
+                .expect("bob deletes own public upload")
+        );
+        assert!(
+            !dir.path.join(&bob_pub.blake3_hex).exists(),
+            "disk blob must be deleted once reference count hits 0"
+        );
     }
 }

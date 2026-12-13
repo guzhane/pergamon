@@ -80,11 +80,12 @@ impl LibraryDb {
         let created_at = utc_now_iso8601();
 
         let conn = self.conn();
-        conn.execute(
+        let saved = conn.query_row(
             "INSERT INTO bookmarks (bookmark_id, profile_id, pack_id, slug, title, list_name, created_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
              ON CONFLICT(profile_id, pack_id, slug, list_name) DO UPDATE SET \
-                 title = excluded.title",
+                 title = excluded.title \
+             RETURNING bookmark_id, profile_id, pack_id, slug, title, list_name, created_at",
             params![
                 bookmark_id,
                 profile_id,
@@ -94,13 +95,6 @@ impl LibraryDb {
                 list_name,
                 created_at,
             ],
-        )?;
-
-        let saved = conn.query_row(
-            "SELECT bookmark_id, profile_id, pack_id, slug, title, list_name, created_at \
-             FROM bookmarks \
-             WHERE profile_id = ?1 AND pack_id = ?2 AND slug = ?3 AND list_name = ?4",
-            params![profile_id, pack_id, slug, list_name],
             row_to_bookmark,
         )?;
 
@@ -167,7 +161,7 @@ impl LibraryDb {
         }
 
         let list_filter = list_name.map(str::trim).filter(|s| !s.is_empty());
-        let conn = self.conn();
+        let conn = self.read_conn();
 
         let mut bookmarks = Vec::new();
         if let Some(list) = list_filter {
@@ -204,7 +198,7 @@ impl LibraryDb {
             return Ok(Vec::new());
         }
 
-        let conn = self.conn();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT DISTINCT list_name FROM bookmarks \
              WHERE profile_id = ?1 \
@@ -228,7 +222,7 @@ impl LibraryDb {
             return Ok(false);
         }
 
-        let conn = self.conn();
+        let conn = self.read_conn();
         let exists: bool = conn.query_row(
             "SELECT EXISTS( \
                  SELECT 1 FROM bookmarks \
@@ -321,7 +315,7 @@ impl LibraryDb {
         }
 
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-        let conn = self.conn();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT profile_id, pack_id, slug, title, chapter_slug, scroll_percent, video_secs, updated_at \
              FROM reading_progress \
@@ -346,52 +340,90 @@ impl LibraryDb {
             return Ok(Vec::new());
         }
 
-        let progress_items = self.list_reading_progress(profile_id, usize::MAX)?;
-        let bookmark_items = self.list_bookmarks(profile_id, None)?;
+        let prog_limit = limit.clamp(1, 500) as i64;
+        let bm_limit = limit.saturating_mul(4).clamp(16, 500) as i64;
+
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT pack_id, slug, title, chapter_slug, scroll_percent, video_secs, list_name, ts \
+             FROM ( \
+                 SELECT rp.pack_id AS pack_id, \
+                        rp.slug AS slug, \
+                        rp.title AS title, \
+                        rp.chapter_slug AS chapter_slug, \
+                        rp.scroll_percent AS scroll_percent, \
+                        rp.video_secs AS video_secs, \
+                        (SELECT b.list_name FROM bookmarks b \
+                         WHERE b.profile_id = rp.profile_id \
+                           AND b.pack_id = rp.pack_id \
+                           AND b.slug = rp.slug \
+                         ORDER BY b.created_at DESC, b.bookmark_id DESC \
+                         LIMIT 1) AS list_name, \
+                        rp.updated_at AS ts \
+                 FROM reading_progress rp \
+                 WHERE rp.profile_id = ?1 \
+                 ORDER BY rp.updated_at DESC, rp.pack_id ASC, rp.slug ASC \
+                 LIMIT ?2 \
+             ) \
+             UNION ALL \
+             SELECT pack_id, slug, title, chapter_slug, scroll_percent, video_secs, list_name, ts \
+             FROM ( \
+                 SELECT b.pack_id AS pack_id, \
+                        b.slug AS slug, \
+                        b.title AS title, \
+                        rp.chapter_slug AS chapter_slug, \
+                        rp.scroll_percent AS scroll_percent, \
+                        rp.video_secs AS video_secs, \
+                        b.list_name AS list_name, \
+                        b.created_at AS ts \
+                 FROM ( \
+                     SELECT profile_id, pack_id, slug, title, list_name, created_at \
+                     FROM bookmarks \
+                     WHERE profile_id = ?1 \
+                     ORDER BY created_at DESC, bookmark_id DESC \
+                     LIMIT ?3 \
+                 ) b \
+                 LEFT JOIN reading_progress rp \
+                   ON rp.profile_id = b.profile_id \
+                  AND rp.pack_id = b.pack_id \
+                  AND rp.slug = b.slug \
+             )",
+        )?;
+
+        let rows = stmt.query_map(params![profile_id, prog_limit, bm_limit], |r| {
+            let raw_scroll: Option<i64> = r.get(4)?;
+            let raw_video: Option<i64> = r.get(5)?;
+            Ok(JumpBackInItem {
+                pack_id: r.get(0)?,
+                slug: r.get(1)?,
+                title: r.get(2)?,
+                chapter_slug: r.get(3)?,
+                scroll_percent: raw_scroll.map(|v| v.clamp(0, 100) as u8),
+                video_secs: raw_video.map(|v| v.max(0) as u64),
+                list_name: r.get(6)?,
+                timestamp: r.get(7)?,
+            })
+        })?;
 
         let mut merged: HashMap<(String, String), JumpBackInItem> = HashMap::new();
-
-        for prog in progress_items {
-            let key = (prog.pack_id.clone(), prog.slug.clone());
-            merged.insert(
-                key,
-                JumpBackInItem {
-                    pack_id: prog.pack_id,
-                    slug: prog.slug,
-                    title: prog.title,
-                    chapter_slug: prog.chapter_slug,
-                    scroll_percent: Some(prog.scroll_percent),
-                    video_secs: Some(prog.video_secs),
-                    list_name: None,
-                    timestamp: prog.updated_at,
-                },
-            );
-        }
-
-        for bm in bookmark_items {
-            let key = (bm.pack_id.clone(), bm.slug.clone());
+        for row in rows {
+            let item = row?;
+            let key = (item.pack_id.clone(), item.slug.clone());
             if let Some(existing) = merged.get_mut(&key) {
-                if existing.list_name.is_none() {
-                    existing.list_name = Some(bm.list_name);
+                if existing.list_name.is_none() && item.list_name.is_some() {
+                    existing.list_name = item.list_name;
                 }
-                if bm.created_at > existing.timestamp {
-                    existing.timestamp = bm.created_at;
-                    existing.title = bm.title;
+                if existing.scroll_percent.is_none() && item.scroll_percent.is_some() {
+                    existing.scroll_percent = item.scroll_percent;
+                    existing.video_secs = item.video_secs;
+                    existing.chapter_slug = item.chapter_slug;
+                }
+                if item.timestamp > existing.timestamp {
+                    existing.timestamp = item.timestamp;
+                    existing.title = item.title;
                 }
             } else {
-                merged.insert(
-                    key,
-                    JumpBackInItem {
-                        pack_id: bm.pack_id,
-                        slug: bm.slug,
-                        title: bm.title,
-                        chapter_slug: None,
-                        scroll_percent: None,
-                        video_secs: None,
-                        list_name: Some(bm.list_name),
-                        timestamp: bm.created_at,
-                    },
-                );
+                merged.insert(key, item);
             }
         }
 

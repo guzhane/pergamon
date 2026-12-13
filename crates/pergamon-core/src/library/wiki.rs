@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{PergamonError, Result};
 use crate::library::{
-    LibraryDb, decode_taxonomy_json, encode_taxonomy_json, utc_now_iso8601, uuidv7,
+    LibraryDb, decode_taxonomy_json, encode_taxonomy_json, utc_now_iso8601, uuidv7, write_tx,
 };
+use crate::pack::reader::sanitize_fts_query;
 
 /// Default author attribution for anonymous post-collapse contributors.
 pub const DEFAULT_WIKI_AUTHOR: &str = "Community Contributor";
@@ -50,6 +51,8 @@ pub struct WikiRevision {
     pub rev_id: String,
     pub article_id: String,
     pub parent_rev_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_parent_rev_id: Option<String>,
     pub author_name: String,
     pub body_md: String,
     pub change_note: String,
@@ -137,7 +140,7 @@ pub fn render_wiki_markdown(md: &str) -> String {
             id,
         }) => Event::Start(Tag::Link {
             link_type,
-            dest_url: sanitize_url(dest_url, "#"),
+            dest_url: sanitize_link_url(dest_url, "#"),
             title,
             id,
         }),
@@ -148,7 +151,7 @@ pub fn render_wiki_markdown(md: &str) -> String {
             id,
         }) => Event::Start(Tag::Image {
             link_type,
-            dest_url: sanitize_url(dest_url, ""),
+            dest_url: sanitize_image_url(dest_url, ""),
             title,
             id,
         }),
@@ -277,7 +280,7 @@ impl LibraryDb {
         let now = utc_now_iso8601();
 
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = write_tx(&mut conn)?;
 
         tx.execute(
             "INSERT INTO wiki_articles \
@@ -297,8 +300,8 @@ impl LibraryDb {
 
         tx.execute(
             "INSERT INTO wiki_revisions \
-             (rev_id, article_id, parent_rev_id, author_name, body_md, change_note, is_conflict, created_at) \
-             VALUES (?1, ?2, NULL, ?3, ?4, ?5, 0, ?6)",
+             (rev_id, article_id, parent_rev_id, conflict_parent_rev_id, author_name, body_md, change_note, is_conflict, created_at) \
+             VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?5, 0, ?6)",
             params![rev_id, article_id, clean_author, body_md, clean_note, now],
         )?;
 
@@ -332,6 +335,7 @@ impl LibraryDb {
             rev_id,
             article_id,
             parent_rev_id: None,
+            conflict_parent_rev_id: None,
             author_name: clean_author,
             body_md: body_md.to_owned(),
             change_note: clean_note,
@@ -371,7 +375,7 @@ impl LibraryDb {
         let now = utc_now_iso8601();
 
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = write_tx(&mut conn)?;
 
         let existing: Option<(String, Option<String>, String)> = tx
             .query_row(
@@ -388,8 +392,8 @@ impl LibraryDb {
 
         tx.execute(
             "INSERT INTO wiki_revisions \
-             (rev_id, article_id, parent_rev_id, author_name, body_md, change_note, is_conflict, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+             (rev_id, article_id, parent_rev_id, conflict_parent_rev_id, author_name, body_md, change_note, is_conflict, created_at) \
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, 0, ?7)",
             params![
                 rev_id,
                 article_id,
@@ -443,6 +447,7 @@ impl LibraryDb {
             rev_id,
             article_id,
             parent_rev_id,
+            conflict_parent_rev_id: None,
             author_name: clean_author,
             body_md: body_md.to_owned(),
             change_note: clean_note,
@@ -470,7 +475,7 @@ impl LibraryDb {
         let now = utc_now_iso8601();
 
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = write_tx(&mut conn)?;
 
         let existing: Option<(String, String, String, Option<String>, String)> = tx
             .query_row(
@@ -508,8 +513,8 @@ impl LibraryDb {
 
         tx.execute(
             "INSERT INTO wiki_revisions \
-             (rev_id, article_id, parent_rev_id, author_name, body_md, change_note, is_conflict, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+             (rev_id, article_id, parent_rev_id, conflict_parent_rev_id, author_name, body_md, change_note, is_conflict, created_at) \
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, 0, ?7)",
             params![
                 new_rev_id,
                 article_id,
@@ -555,6 +560,7 @@ impl LibraryDb {
             rev_id: new_rev_id,
             article_id,
             parent_rev_id,
+            conflict_parent_rev_id: None,
             author_name: clean_author,
             body_md,
             change_note,
@@ -571,23 +577,24 @@ impl LibraryDb {
 
     /// Loads a wiki article along with its current revision and rendered HTML body by slug.
     pub fn get_wiki_article(&self, slug: &str) -> Result<Option<WikiArticleWithBody>> {
-        let conn = self.conn();
+        let conn = self.read_conn();
         let row = conn
             .query_row(
                 "SELECT a.article_id, a.slug, a.title, a.summary, a.taxonomy_json, \
                         a.current_rev_id, a.has_conflict, a.created_at, a.updated_at, \
-                        r.rev_id, r.parent_rev_id, r.author_name, r.body_md, r.change_note, \
-                        r.is_conflict, r.created_at \
+                        r.rev_id, r.parent_rev_id, r.conflict_parent_rev_id, r.author_name, \
+                        r.body_md, r.change_note, r.is_conflict, r.created_at \
                  FROM wiki_articles a \
-                 INNER JOIN wiki_revisions r ON r.rev_id = a.current_rev_id \
+                 INNER JOIN wiki_revisions r \
+                   ON r.rev_id = a.current_rev_id AND r.article_id = a.article_id \
                  WHERE a.slug = ?1",
                 params![slug],
                 |r| {
                     let article_id: String = r.get(0)?;
                     let taxonomy_json: String = r.get(4)?;
                     let has_conflict: i64 = r.get(6)?;
-                    let rev_is_conflict: i64 = r.get(14)?;
-                    let body_md: String = r.get(12)?;
+                    let rev_is_conflict: i64 = r.get(15)?;
+                    let body_md: String = r.get(13)?;
 
                     let article = WikiArticle {
                         article_id: article_id.clone(),
@@ -604,11 +611,12 @@ impl LibraryDb {
                         rev_id: r.get(9)?,
                         article_id,
                         parent_rev_id: r.get(10)?,
-                        author_name: r.get(11)?,
+                        conflict_parent_rev_id: r.get(11)?,
+                        author_name: r.get(12)?,
                         body_md,
-                        change_note: r.get(13)?,
+                        change_note: r.get(14)?,
                         is_conflict: rev_is_conflict != 0,
-                        created_at: r.get(15)?,
+                        created_at: r.get(16)?,
                     };
                     Ok((article, revision))
                 },
@@ -629,7 +637,7 @@ impl LibraryDb {
         }
 
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-        let conn = self.conn();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT article_id, slug, title, summary, taxonomy_json, current_rev_id, \
                     has_conflict, created_at, updated_at \
@@ -663,26 +671,27 @@ impl LibraryDb {
 
     /// Lists all append-only revisions for `article_id`, newest first.
     pub fn list_wiki_revisions(&self, article_id: &str) -> Result<Vec<WikiRevision>> {
-        let conn = self.conn();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
-            "SELECT rev_id, article_id, parent_rev_id, author_name, body_md, \
-                    change_note, is_conflict, created_at \
+            "SELECT rev_id, article_id, parent_rev_id, conflict_parent_rev_id, author_name, \
+                    body_md, change_note, is_conflict, created_at \
              FROM wiki_revisions \
              WHERE article_id = ?1 \
              ORDER BY created_at DESC, rev_id DESC",
         )?;
 
         let rows = stmt.query_map(params![article_id], |r| {
-            let is_conflict: i64 = r.get(6)?;
+            let is_conflict: i64 = r.get(7)?;
             Ok(WikiRevision {
                 rev_id: r.get(0)?,
                 article_id: r.get(1)?,
                 parent_rev_id: r.get(2)?,
-                author_name: r.get(3)?,
-                body_md: r.get(4)?,
-                change_note: r.get(5)?,
+                conflict_parent_rev_id: r.get(3)?,
+                author_name: r.get(4)?,
+                body_md: r.get(5)?,
+                change_note: r.get(6)?,
                 is_conflict: is_conflict != 0,
-                created_at: r.get(7)?,
+                created_at: r.get(8)?,
             })
         })?;
 
@@ -695,18 +704,24 @@ impl LibraryDb {
 
     /// Searches `fts_local` using `bm25(fts_local)` ordering (most negative score = best match),
     /// optionally restricted to a specific `kind` (e.g., `"wiki"` or `"upload"`).
+    ///
+    /// Raw queries are sanitized via [`sanitize_fts_query`] so punctuation like `"C++"` or
+    /// `"first-aid"` never triggers SQLite FTS5 syntax errors.
     pub fn search_local_fts(
         &self,
         fts_query: &str,
         kind_filter: Option<&str>,
         limit: usize,
     ) -> Result<Vec<LocalSearchHit>> {
-        if fts_query.trim().is_empty() || limit == 0 {
+        if limit == 0 {
             return Ok(Vec::new());
         }
+        let Some(sanitized) = sanitize_fts_query(fts_query) else {
+            return Ok(Vec::new());
+        };
 
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-        let conn = self.conn();
+        let conn = self.read_conn();
         let mut hits = Vec::new();
 
         if let Some(kind) = kind_filter.filter(|k| !k.trim().is_empty()) {
@@ -718,11 +733,15 @@ impl LibraryDb {
                  FROM fts_local \
                  LEFT JOIN wiki_articles wa \
                         ON fts_local.kind = 'wiki' AND wa.article_id = fts_local.item_id \
-                 WHERE fts_local MATCH ?1 AND fts_local.kind = ?2 \
+                 LEFT JOIN uploads u \
+                        ON fts_local.kind = 'upload' AND u.upload_id = fts_local.item_id \
+                 WHERE fts_local MATCH ?1 \
+                   AND fts_local.kind = ?2 \
+                   AND (fts_local.kind != 'upload' OR COALESCE(u.is_public, 0) = 1) \
                  ORDER BY score ASC, fts_local.slug ASC \
                  LIMIT ?3",
             )?;
-            let rows = stmt.query_map(params![fts_query, kind, limit_i64], map_local_hit_row)?;
+            let rows = stmt.query_map(params![sanitized, kind, limit_i64], map_local_hit_row)?;
             for row in rows {
                 hits.push(row?);
             }
@@ -735,11 +754,14 @@ impl LibraryDb {
                  FROM fts_local \
                  LEFT JOIN wiki_articles wa \
                         ON fts_local.kind = 'wiki' AND wa.article_id = fts_local.item_id \
+                 LEFT JOIN uploads u \
+                        ON fts_local.kind = 'upload' AND u.upload_id = fts_local.item_id \
                  WHERE fts_local MATCH ?1 \
+                   AND (fts_local.kind != 'upload' OR COALESCE(u.is_public, 0) = 1) \
                  ORDER BY score ASC, fts_local.slug ASC \
                  LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![fts_query, limit_i64], map_local_hit_row)?;
+            let rows = stmt.query_map(params![sanitized, limit_i64], map_local_hit_row)?;
             for row in rows {
                 hits.push(row?);
             }
@@ -747,6 +769,211 @@ impl LibraryDb {
 
         Ok(hits)
     }
+
+    /// Searches `fts_local` while excluding any local wiki article or public upload whose
+    /// taxonomy contains `exclude_taxon` or `"{exclude_taxon}/..."` (e.g., `"keeper"`).
+    pub fn search_local_fts_excluding_taxon(
+        &self,
+        query: &str,
+        exclude_taxon: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<LocalSearchHit>> {
+        let exclude_norm = exclude_taxon
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let Some(excl) = exclude_norm else {
+            return self.search_local_fts(query, None, limit);
+        };
+
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(sanitized) = sanitize_fts_query(query) else {
+            return Ok(Vec::new());
+        };
+
+        let fetch_limit = i64::try_from(limit.saturating_mul(8).max(128)).unwrap_or(i64::MAX);
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT fts_local.kind, fts_local.item_id, fts_local.slug, fts_local.title, \
+                    fts_local.author, \
+                    COALESCE(NULLIF(wa.summary, ''), substr(fts_local.body_text, 1, 240)) AS summary, \
+                    bm25(fts_local) AS score, \
+                    COALESCE(wa.taxonomy_json, u.taxonomy_json, '[]') AS taxonomy_json, \
+                    fts_local.tags \
+             FROM fts_local \
+             LEFT JOIN wiki_articles wa \
+                    ON fts_local.kind = 'wiki' AND wa.article_id = fts_local.item_id \
+             LEFT JOIN uploads u \
+                    ON fts_local.kind = 'upload' AND u.upload_id = fts_local.item_id \
+             WHERE fts_local MATCH ?1 \
+               AND (fts_local.kind != 'upload' OR COALESCE(u.is_public, 0) = 1) \
+             ORDER BY score ASC, fts_local.slug ASC \
+             LIMIT ?2",
+        )?;
+
+        let rows = stmt.query_map(params![sanitized, fetch_limit], |row| {
+            let hit = map_local_hit_row(row)?;
+            let tax_json: String = row.get(7)?;
+            let tags: String = row.get(8)?;
+            Ok((hit, tax_json, tags))
+        })?;
+
+        let mut out = Vec::with_capacity(limit.min(64));
+        for row in rows {
+            let (hit, tax_json, tags) = row?;
+            let taxa = decode_taxonomy_json(&tax_json);
+            let tag_tokens: Vec<String> = tags
+                .split_whitespace()
+                .map(str::to_ascii_lowercase)
+                .collect();
+            if taxonomy_matches(&taxa, &excl) || taxonomy_matches(&tag_tokens, &excl) {
+                continue;
+            }
+            out.push(hit);
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Counts local wiki articles and public uploads whose `taxonomy_json` contains
+    /// `taxon_slug` or `"{taxon_slug}/..."`.
+    pub fn count_local_by_taxon(&self, taxon_slug: &str) -> Result<u64> {
+        let slug = taxon_slug.trim().to_ascii_lowercase();
+        if slug.is_empty() {
+            return Ok(0);
+        }
+        let prefix_start = format!("{slug}/");
+        let prefix_end = format!("{slug}0");
+
+        let conn = self.read_conn();
+        let wiki_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM wiki_articles a \
+             WHERE json_valid(a.taxonomy_json) \
+               AND EXISTS ( \
+                   SELECT 1 FROM json_each(a.taxonomy_json) je \
+                   WHERE lower(je.value) = ?1 \
+                      OR (lower(je.value) >= ?2 AND lower(je.value) < ?3) \
+               )",
+            params![slug, prefix_start, prefix_end],
+            |r| r.get(0),
+        )?;
+        let upload_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM uploads u \
+             WHERE u.is_public = 1 \
+               AND json_valid(u.taxonomy_json) \
+               AND EXISTS ( \
+                   SELECT 1 FROM json_each(u.taxonomy_json) je \
+                   WHERE lower(je.value) = ?1 \
+                      OR (lower(je.value) >= ?2 AND lower(je.value) < ?3) \
+               )",
+            params![slug, prefix_start, prefix_end],
+            |r| r.get(0),
+        )?;
+
+        Ok((wiki_count.max(0) as u64).saturating_add(upload_count.max(0) as u64))
+    }
+
+    /// Lists local wiki articles and public uploads matching `taxon_slug` or
+    /// `"{taxon_slug}/..."`, ordered newest first with deterministic pagination.
+    pub fn list_local_by_taxon(
+        &self,
+        taxon_slug: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<LocalSearchHit>> {
+        let slug = taxon_slug.trim().to_ascii_lowercase();
+        if slug.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let prefix_start = format!("{slug}/");
+        let prefix_end = format!("{slug}0");
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
+
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT kind, item_id, slug, title, author, summary \
+             FROM ( \
+                 SELECT 'wiki' AS kind, \
+                        a.article_id AS item_id, \
+                        a.slug AS slug, \
+                        a.title AS title, \
+                        COALESCE(r.author_name, ?4) AS author, \
+                        a.summary AS summary, \
+                        a.updated_at AS sort_ts \
+                 FROM wiki_articles a \
+                 LEFT JOIN wiki_revisions r \
+                   ON r.rev_id = a.current_rev_id AND r.article_id = a.article_id \
+                 WHERE json_valid(a.taxonomy_json) \
+                   AND EXISTS ( \
+                       SELECT 1 FROM json_each(a.taxonomy_json) je \
+                       WHERE lower(je.value) = ?1 \
+                          OR (lower(je.value) >= ?2 AND lower(je.value) < ?3) \
+                   ) \
+                 UNION ALL \
+                 SELECT 'upload' AS kind, \
+                        u.upload_id AS item_id, \
+                        u.upload_id AS slug, \
+                        u.title AS title, \
+                        u.uploaded_by AS author, \
+                        substr(u.extracted_text, 1, 240) AS summary, \
+                        u.created_at AS sort_ts \
+                 FROM uploads u \
+                 WHERE u.is_public = 1 \
+                   AND json_valid(u.taxonomy_json) \
+                   AND EXISTS ( \
+                       SELECT 1 FROM json_each(u.taxonomy_json) je \
+                       WHERE lower(je.value) = ?1 \
+                          OR (lower(je.value) >= ?2 AND lower(je.value) < ?3) \
+                   ) \
+             ) \
+             ORDER BY sort_ts DESC, title ASC, item_id ASC \
+             LIMIT ?5 OFFSET ?6",
+        )?;
+
+        let rows = stmt.query_map(
+            params![
+                slug,
+                prefix_start,
+                prefix_end,
+                DEFAULT_WIKI_AUTHOR,
+                limit_i64,
+                offset_i64,
+            ],
+            |row| {
+                let raw_summary: String = row.get(5)?;
+                Ok(LocalSearchHit {
+                    kind: row.get(0)?,
+                    item_id: row.get(1)?,
+                    slug: row.get(2)?,
+                    title: row.get(3)?,
+                    author: row.get(4)?,
+                    summary: build_summary(&raw_summary),
+                    score: 0.0,
+                })
+            },
+        )?;
+
+        let mut hits = Vec::new();
+        for row in rows {
+            hits.push(row?);
+        }
+        Ok(hits)
+    }
+}
+
+fn taxonomy_matches(taxa: &[String], target: &str) -> bool {
+    taxa.iter().any(|t| {
+        let norm = t.trim().to_ascii_lowercase();
+        norm == target
+            || norm
+                .strip_prefix(target)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
 }
 
 fn map_local_hit_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LocalSearchHit> {
@@ -841,16 +1068,31 @@ fn normalize_taxonomy(taxonomy: &[String]) -> Vec<String> {
     out
 }
 
-fn sanitize_url<'a>(url: CowStr<'a>, fallback: &'static str) -> CowStr<'a> {
-    if is_safe_url(&url) {
+fn sanitize_link_url<'a>(url: CowStr<'a>, fallback: &'static str) -> CowStr<'a> {
+    if is_safe_url(&url, true) {
         url
     } else {
         CowStr::Borrowed(fallback)
     }
 }
 
-fn is_safe_url(raw: &str) -> bool {
-    let compact: String = raw
+fn sanitize_image_url<'a>(url: CowStr<'a>, fallback: &'static str) -> CowStr<'a> {
+    if is_safe_image_url(&url) {
+        url
+    } else {
+        CowStr::Borrowed(fallback)
+    }
+}
+
+/// Strict allowlist URL validator shared by `wiki.rs` and `uploads.rs`.
+///
+/// Decodes numeric HTML character references and strips ALL ASCII whitespace and control
+/// characters across the entire string before checking the allowlist (`#...`, colon-free
+/// relative paths not starting with `//` or `/\`, `http://`, `https://`, and `mailto:` when
+/// `allow_mailto` is `true`).
+pub(crate) fn is_safe_url(raw: &str, allow_mailto: bool) -> bool {
+    let decoded = decode_numeric_char_refs(raw);
+    let compact: String = decoded
         .chars()
         .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
         .collect();
@@ -858,23 +1100,107 @@ fn is_safe_url(raw: &str) -> bool {
         return true;
     }
 
-    if compact.starts_with('/')
-        || compact.starts_with('#')
-        || compact.starts_with("./")
-        || compact.starts_with("../")
-    {
-        return !compact.starts_with("//");
+    if compact.starts_with('#') {
+        return true;
+    }
+    if compact.starts_with('/') {
+        return !compact.starts_with("//") && !compact.starts_with("/\\");
+    }
+    if compact.starts_with("./") || compact.starts_with("../") {
+        return true;
+    }
+    if compact.starts_with('\\') {
+        return false;
     }
 
     let lower = compact.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
-    {
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return true;
+    }
+    if allow_mailto && lower.starts_with("mailto:") {
         return true;
     }
 
     // Relative paths without a scheme (no ':' before '/', '?', or '#') are safe.
     let first_delim = compact.find(['/', '?', '#']).unwrap_or(compact.len());
     !compact[..first_delim].contains(':')
+}
+
+/// Strict image `src` validator: permits only relative local paths (rejecting external
+/// `http://`/`https://` tracking URLs, protocol-relative `//`, `/\`, `javascript:`, `data:`, etc.).
+pub(crate) fn is_safe_image_url(raw: &str) -> bool {
+    let decoded = decode_numeric_char_refs(raw);
+    let compact: String = decoded
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
+        .collect();
+    if compact.is_empty() {
+        return false;
+    }
+    if compact.starts_with('/') {
+        return !compact.starts_with("//") && !compact.starts_with("/\\");
+    }
+    if compact.starts_with("./") || compact.starts_with("../") {
+        return true;
+    }
+    if compact.starts_with('#') || compact.starts_with('\\') {
+        return false;
+    }
+    let first_delim = compact.find(['/', '?', '#']).unwrap_or(compact.len());
+    !compact[..first_delim].contains(':')
+}
+
+fn decode_numeric_char_refs(input: &str) -> String {
+    if !input.contains("&#") {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find("&#") {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + 2..];
+        if let Some(semi) = after.find(';')
+            && semi > 0
+            && semi <= 64
+        {
+            let body = &after[..semi];
+            let parsed =
+                if let Some(hex) = body.strip_prefix('x').or_else(|| body.strip_prefix('X')) {
+                    if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        let trimmed = hex.trim_start_matches('0');
+                        if trimmed.is_empty() {
+                            Some(0u32)
+                        } else if trimmed.len() <= 8 {
+                            u32::from_str_radix(trimmed, 16).ok()
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else if !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit()) {
+                    let trimmed = body.trim_start_matches('0');
+                    if trimmed.is_empty() {
+                        Some(0u32)
+                    } else if trimmed.len() <= 10 {
+                        trimmed.parse::<u32>().ok()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+            if let Some(ch) = parsed.and_then(char::from_u32) {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push_str("&#");
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn extract_markdown_plain_text(md: &str) -> String {
@@ -1231,5 +1557,104 @@ Inline <img src=x onerror=alert(1)> and <object data=\"evil\"></object> and <emb
             n2.article.slug,
             format!("note-{}", short_uuid_suffix(&n2.article.article_id))
         );
+    }
+
+    #[test]
+    fn search_local_fts_sanitizes_punctuation_and_taxon_helpers_work() {
+        let db = LibraryDb::open_in_memory().expect("open in-memory db");
+
+        db.create_wiki_article(
+            "C++ Field Notes",
+            Some("cpp-notes"),
+            "First-aid triage checklist for water filtration.",
+            "Ada",
+            &["medicine/first-aid".to_owned(), "water".to_owned()],
+            "init",
+        )
+        .expect("create normal wiki");
+
+        db.create_wiki_article(
+            "Keeper Draft Answer",
+            Some("keeper-draft"),
+            "First-aid triage summary generated by keeper.",
+            "Keeper",
+            &["keeper".to_owned(), "medicine/first-aid".to_owned()],
+            "saved from keeper",
+        )
+        .expect("create keeper wiki");
+
+        // Punctuation queries must never raise SQLite FTS5 syntax errors.
+        let cpp_hits = db
+            .search_local_fts("C++", None, 10)
+            .expect("C++ query must not error");
+        assert_eq!(cpp_hits.len(), 1);
+        assert_eq!(cpp_hits[0].slug, "cpp-notes");
+
+        let fa_hits = db
+            .search_local_fts("first-aid", None, 10)
+            .expect("first-aid query must not error");
+        assert_eq!(fa_hits.len(), 2);
+
+        assert!(
+            db.search_local_fts("---!!!", None, 10)
+                .expect("punctuation-only returns empty")
+                .is_empty()
+        );
+
+        // search_local_fts_excluding_taxon filters out keeper-tagged wiki notes.
+        let non_keeper = db
+            .search_local_fts_excluding_taxon("first-aid", Some("keeper"), 10)
+            .expect("exclude keeper");
+        assert_eq!(non_keeper.len(), 1);
+        assert_eq!(non_keeper[0].slug, "cpp-notes");
+
+        // count_local_by_taxon and list_local_by_taxon match parent & child slugs cleanly.
+        assert_eq!(
+            db.count_local_by_taxon("medicine").expect("count medicine"),
+            2
+        );
+        assert_eq!(
+            db.count_local_by_taxon("medicine/first-aid")
+                .expect("count first-aid"),
+            2
+        );
+        assert_eq!(db.count_local_by_taxon("water").expect("count water"), 1);
+        assert_eq!(db.count_local_by_taxon("med").expect("no false prefix"), 0);
+
+        let med_list = db
+            .list_local_by_taxon("medicine", 10, 0)
+            .expect("list medicine");
+        assert_eq!(med_list.len(), 2);
+        let page2 = db
+            .list_local_by_taxon("medicine", 1, 1)
+            .expect("list medicine offset 1");
+        assert_eq!(page2.len(), 1);
+        assert_ne!(page2[0].slug, med_list[0].slug);
+    }
+
+    #[test]
+    fn shared_is_safe_url_and_image_url_block_obfuscated_schemes_and_trackers() {
+        assert!(!is_safe_url("java&#9;script:alert(1)", true));
+        assert!(!is_safe_url("java&#10;script:alert(1)", true));
+        assert!(!is_safe_url("java&#00000000009;script:alert(1)", true));
+        assert!(!is_safe_url("javascript&#00000000058;alert(1)", true));
+        assert!(!is_safe_url("java&#x000000000009;script:alert(1)", true));
+        assert!(!is_safe_url("java&#000000000000;script:alert(1)", true));
+        assert!(!is_safe_url("java\tscript:alert(1)", true));
+        assert!(!is_safe_url("java\nscript:alert(1)", true));
+        assert!(!is_safe_url("//evil.example/x", true));
+        assert!(!is_safe_url("/\\evil.example/x", true));
+        assert!(!is_safe_url("mailto:user@example.org", false));
+        assert!(is_safe_url("mailto:user@example.org", true));
+        assert!(is_safe_url("https://example.org/guide", true));
+        assert!(is_safe_url("/wiki/water-filter", false));
+        assert!(is_safe_url("#section-1", false));
+
+        assert!(!is_safe_image_url("https://tracker.example/pixel.png"));
+        assert!(!is_safe_image_url("http://tracker.example/pixel.png"));
+        assert!(!is_safe_image_url("//tracker.example/pixel.png"));
+        assert!(!is_safe_image_url("javascript:alert(1)"));
+        assert!(is_safe_image_url("/asset/pack/diagram.png"));
+        assert!(is_safe_image_url("diagrams/still.png"));
     }
 }

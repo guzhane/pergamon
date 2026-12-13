@@ -341,7 +341,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 - **Priority**: `P0` · **Size**: `M` · **Depends on**: `PGM-004`, `PGM-601`, `PGM-602`, `PGM-603`
 - **Scope**: Ship `pergamon-get` in `release.yml`, add JS/catalog CI checks, harden systemd mount namespaces and USB mount guards, make Ark Hotspot NetworkManager-safe on Debian Bookworm with periodic upstream Wi-Fi recovery and RFC-compliant captive DNS TTLs, install missing kiosk display packages with `/var/cache` profile storage, and add concurrent latency gates to `benchmark_corpus.sh`.
 
-### `[ ]` PGM-703 — `library.db` WAL Read Pool, Streaming Uploads, `FlateDecode` PDFs, XSS Fix & Framed `.perg-delta` Sync
+### `[x]` PGM-703 — `library.db` WAL Read Pool, Streaming Uploads, `FlateDecode` PDFs, XSS Fix & Framed `.perg-delta` Sync
 - **Priority**: `P0` · **Size**: `L` · **Depends on**: `PGM-701`, `PGM-405`, `PGM-406`
 - **Scope**: Add WAL read connection pool + `Immediate` write transactions, idempotent `conflict_parent_rev_id` and private-upload migrations, path-streamed uploads with ZIP EOCD bounds and `/FlateDecode` PDF text extraction, shared `is_safe_url` Markdown XSS fix, single-pass `apply_inline_highlights`, PIN brute-force backoff, and constant-RAM streaming framed `.perg-delta` sync with true 2-parent conflict DAG merging.
 

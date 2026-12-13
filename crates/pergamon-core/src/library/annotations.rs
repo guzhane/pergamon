@@ -29,6 +29,12 @@ pub const MAX_CONTEXT_CHARS: usize = 200;
 /// Maximum allowed character length for a margin note body.
 pub const MAX_NOTE_BODY_CHARS: usize = 8000;
 
+/// Maximum number of annotations highlighted inline in a single document render pass.
+pub const MAX_INLINE_HIGHLIGHTS: usize = 200;
+
+/// Maximum rows returned by `list_annotations_for_doc` and `list_annotations_for_profile`.
+pub const MAX_ANNOTATIONS_QUERY_LIMIT: usize = 500;
+
 /// A persisted text highlight and/or margin note attached to a document.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Annotation {
@@ -256,23 +262,30 @@ impl LibraryDb {
     }
 
     /// Lists annotations for a document `(pack_id, slug)` visible to `profile_id`:
-    /// those owned by `profile_id` or marked `is_public = 1`, ordered oldest-first.
+    /// those owned by `profile_id` or marked `is_public = 1`, ordered oldest-first,
+    /// capped at [`MAX_ANNOTATIONS_QUERY_LIMIT`] (500).
     pub fn list_annotations_for_doc(
         &self,
         profile_id: &str,
         pack_id: &str,
         slug: &str,
     ) -> Result<Vec<Annotation>> {
-        let conn = self.conn();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT annotation_id, profile_id, pack_id, slug, doc_title, text_quote, \
                     prefix, suffix, note_body, color, is_public, created_at, updated_at \
              FROM annotations \
              WHERE pack_id = ?1 AND slug = ?2 AND (profile_id = ?3 OR is_public = 1) \
-             ORDER BY created_at ASC, annotation_id ASC",
+             ORDER BY created_at ASC, annotation_id ASC \
+             LIMIT ?4",
         )?;
         let rows = stmt.query_map(
-            params![pack_id.trim(), slug.trim(), profile_id.trim()],
+            params![
+                pack_id.trim(),
+                slug.trim(),
+                profile_id.trim(),
+                MAX_ANNOTATIONS_QUERY_LIMIT as i64,
+            ],
             map_annotation_row,
         )?;
 
@@ -283,7 +296,8 @@ impl LibraryDb {
         Ok(out)
     }
 
-    /// Lists annotations owned by `profile_id`, newest `updated_at` first.
+    /// Lists annotations owned by `profile_id`, newest `updated_at` first, capped at
+    /// [`MAX_ANNOTATIONS_QUERY_LIMIT`] (500).
     ///
     /// When `query` is non-empty, filters by case-insensitive substring match over
     /// `doc_title`, `text_quote`, and `note_body`.
@@ -292,20 +306,26 @@ impl LibraryDb {
         profile_id: &str,
         query: Option<&str>,
     ) -> Result<Vec<Annotation>> {
-        let conn = self.conn();
+        let needle = query
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_lowercase);
+        let sql_limit = if needle.is_some() {
+            (MAX_ANNOTATIONS_QUERY_LIMIT * 10) as i64
+        } else {
+            MAX_ANNOTATIONS_QUERY_LIMIT as i64
+        };
+
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT annotation_id, profile_id, pack_id, slug, doc_title, text_quote, \
                     prefix, suffix, note_body, color, is_public, created_at, updated_at \
              FROM annotations \
              WHERE profile_id = ?1 \
-             ORDER BY updated_at DESC, annotation_id DESC",
+             ORDER BY updated_at DESC, annotation_id DESC \
+             LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![profile_id.trim()], map_annotation_row)?;
-
-        let needle = query
-            .map(str::trim)
-            .filter(|q| !q.is_empty())
-            .map(str::to_lowercase);
+        let rows = stmt.query_map(params![profile_id.trim(), sql_limit], map_annotation_row)?;
 
         let mut out = Vec::new();
         for row in rows {
@@ -319,6 +339,9 @@ impl LibraryDb {
                 }
             }
             out.push(ann);
+            if out.len() >= MAX_ANNOTATIONS_QUERY_LIMIT {
+                break;
+            }
         }
         Ok(out)
     }
@@ -356,62 +379,89 @@ enum HtmlToken {
     },
 }
 
+struct TextTokenView {
+    tok_idx: usize,
+    plain_start: usize,
+    plain_end: usize,
+    decoded_view: DecodedText,
+    highlightable: bool,
+    /// Non-overlapping accepted raw highlight spans `(raw_start, raw_end, ann_idx)` sorted by `raw_start`.
+    spans: Vec<(usize, usize, usize)>,
+}
+
 /// Safely wraps matching `text_quote` occurrences inside HTML text segments with
 /// `<mark class="hl hl-{color}" data-annotation-id="{id}">...</mark>`.
 ///
-/// HTML tags, attributes, comments, `<script>`/`<style>` blocks, and already-highlighted
-/// `<mark>` spans are never corrupted. When a quote appears multiple times, `prefix` and
-/// `suffix` context strings are used to disambiguate the intended occurrence.
+/// HTML tags, attributes, comments, `<script>`/`<style>`/`<textarea>`/`<svg>`/`<math>` blocks,
+/// and already-highlighted `<mark>` spans are never corrupted. `tokenize_html` and entity
+/// decoding run once per document (`O(doc_len + N)`), capped at [`MAX_INLINE_HIGHLIGHTS`] (200)
+/// annotations.
 #[must_use]
 pub fn apply_inline_highlights(html: &str, annotations: &[Annotation]) -> String {
     if html.is_empty() || annotations.is_empty() {
         return html.to_owned();
     }
 
-    let mut tokens = tokenize_html(html);
+    let tokens = tokenize_html(html);
 
-    for ann in annotations {
+    // Precompute entity-decoded plain text and boundary maps ONCE across the entire document.
+    let mut plain = String::with_capacity(html.len());
+    let mut token_views: Vec<TextTokenView> = Vec::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        if let HtmlToken::Text {
+            content,
+            highlightable,
+        } = tok
+        {
+            let decoded_view = decode_html_text(content);
+            let plain_start = plain.len();
+            plain.push_str(&decoded_view.decoded);
+            let plain_end = plain.len();
+            token_views.push(TextTokenView {
+                tok_idx: idx,
+                plain_start,
+                plain_end,
+                decoded_view,
+                highlightable: *highlightable,
+                spans: Vec::new(),
+            });
+        }
+    }
+
+    if token_views.is_empty() {
+        return html.to_owned();
+    }
+
+    let mut applied_count = 0usize;
+    for (ann_idx, ann) in annotations.iter().enumerate() {
+        if applied_count >= MAX_INLINE_HIGHLIGHTS {
+            break;
+        }
         let quote = ann.text_quote.as_str();
         if quote.is_empty() {
             continue;
         }
 
-        // Build entity-decoded plain text across all text tokens so matching and
-        // prefix/suffix disambiguation work across HTML entities and inline tags.
-        let mut plain = String::new();
-        let mut token_views: Vec<(usize, usize, DecodedText, bool)> = Vec::new();
-        for (idx, tok) in tokens.iter().enumerate() {
-            if let HtmlToken::Text {
-                content,
-                highlightable,
-            } = tok
-            {
-                let decoded_view = decode_html_text(content);
-                let start = plain.len();
-                plain.push_str(&decoded_view.decoded);
-                token_views.push((idx, start, decoded_view, *highlightable));
-            }
-        }
+        let mut best: Option<(usize, usize, usize, u8)> = None; // (view_idx, raw_start, raw_end, score)
+        let mut search_from = 0usize;
+        while let Some(rel) = plain[search_from..].find(quote) {
+            let global_start = search_from + rel;
+            let global_end = global_start + quote.len();
 
-        let mut best: Option<(usize, usize, usize, u8)> = None; // (token_idx, raw_start, raw_end, score)
-        for &(tok_idx, plain_start, ref decoded_view, highlightable) in &token_views {
-            if !highlightable {
-                continue;
-            }
-            let decoded = decoded_view.decoded.as_str();
+            let view_idx = token_views
+                .partition_point(|v| v.plain_start <= global_start)
+                .saturating_sub(1);
+            let view = &token_views[view_idx];
 
-            let mut search_from = 0;
-            while let Some(rel) = decoded[search_from..].find(quote) {
-                let local_dec_start = search_from + rel;
-                let local_dec_end = local_dec_start + quote.len();
+            if view.highlightable && global_end <= view.plain_end {
+                let local_dec_start = global_start - view.plain_start;
+                let local_dec_end = global_end - view.plain_start;
 
                 if let (Some(raw_start), Some(raw_end)) = (
-                    decoded_view.boundary_to_raw[local_dec_start],
-                    decoded_view.boundary_to_raw[local_dec_end],
-                ) {
-                    let global_start = plain_start + local_dec_start;
-                    let global_end = plain_start + local_dec_end;
-
+                    view.decoded_view.boundary_to_raw[local_dec_start],
+                    view.decoded_view.boundary_to_raw[local_dec_end],
+                ) && !span_overlaps(&view.spans, raw_start, raw_end)
+                {
                     let before = &plain[..global_start];
                     let after = &plain[global_end..];
 
@@ -436,62 +486,81 @@ pub fn apply_inline_highlights(html: &str, annotations: &[Annotation]) -> String
                         Some((_, _, _, best_score)) => score > best_score,
                     };
                     if is_better {
-                        best = Some((tok_idx, raw_start, raw_end, score));
+                        best = Some((view_idx, raw_start, raw_end, score));
+                        if score == 4 {
+                            break;
+                        }
                     }
                 }
-
-                let step = decoded[local_dec_start..]
-                    .chars()
-                    .next()
-                    .map_or(1, char::len_utf8);
-                search_from = local_dec_start + step;
             }
+
+            let step = plain[global_start..]
+                .chars()
+                .next()
+                .map_or(1, char::len_utf8);
+            search_from = global_start + step;
         }
 
-        if let Some((tok_idx, raw_start, raw_end, _)) = best {
-            let HtmlToken::Text { content, .. } = &tokens[tok_idx] else {
-                continue;
-            };
-            let before_str = content[..raw_start].to_owned();
-            let matched_str = content[raw_start..raw_end].to_owned();
-            let after_str = content[raw_end..].to_owned();
-
-            let color = normalize_color(&ann.color);
-            let escaped_id = escape_html_attr(&ann.annotation_id);
-            let open_tag =
-                format!(r#"<mark class="hl hl-{color}" data-annotation-id="{escaped_id}">"#);
-
-            let mut replacement = Vec::with_capacity(5);
-            if !before_str.is_empty() {
-                replacement.push(HtmlToken::Text {
-                    content: before_str,
-                    highlightable: true,
-                });
-            }
-            replacement.push(HtmlToken::Tag(open_tag));
-            replacement.push(HtmlToken::Text {
-                content: matched_str,
-                highlightable: false,
-            });
-            replacement.push(HtmlToken::Tag("</mark>".to_owned()));
-            if !after_str.is_empty() {
-                replacement.push(HtmlToken::Text {
-                    content: after_str,
-                    highlightable: true,
-                });
-            }
-
-            tokens.splice(tok_idx..=tok_idx, replacement);
+        if let Some((view_idx, raw_start, raw_end, _)) = best {
+            let spans = &mut token_views[view_idx].spans;
+            let insert_at = spans.partition_point(|s| s.0 < raw_start);
+            spans.insert(insert_at, (raw_start, raw_end, ann_idx));
+            applied_count += 1;
         }
     }
 
-    let mut out = String::with_capacity(html.len() + annotations.len() * 64);
-    for tok in tokens {
+    let mut out = String::with_capacity(html.len() + applied_count * 64);
+    let mut view_cursor = 0usize;
+    for (tok_idx, tok) in tokens.into_iter().enumerate() {
         match tok {
-            HtmlToken::Tag(s) | HtmlToken::Text { content: s, .. } => out.push_str(&s),
+            HtmlToken::Tag(s) => out.push_str(&s),
+            HtmlToken::Text { content, .. } => {
+                let maybe_spans = if view_cursor < token_views.len()
+                    && token_views[view_cursor].tok_idx == tok_idx
+                {
+                    let spans = &token_views[view_cursor].spans;
+                    view_cursor += 1;
+                    spans.as_slice()
+                } else {
+                    &[]
+                };
+
+                if maybe_spans.is_empty() {
+                    out.push_str(&content);
+                } else {
+                    let mut pos = 0usize;
+                    for &(raw_start, raw_end, ann_idx) in maybe_spans {
+                        if raw_start > pos {
+                            out.push_str(&content[pos..raw_start]);
+                        }
+                        let ann = &annotations[ann_idx];
+                        let color = normalize_color(&ann.color);
+                        let escaped_id = escape_html_attr(&ann.annotation_id);
+                        out.push_str(r#"<mark class="hl hl-"#);
+                        out.push_str(color);
+                        out.push_str(r#"" data-annotation-id=""#);
+                        out.push_str(&escaped_id);
+                        out.push_str(r#"">"#);
+                        out.push_str(&content[raw_start..raw_end]);
+                        out.push_str("</mark>");
+                        pos = raw_end;
+                    }
+                    if pos < content.len() {
+                        out.push_str(&content[pos..]);
+                    }
+                }
+            }
         }
     }
     out
+}
+
+fn span_overlaps(spans: &[(usize, usize, usize)], start: usize, end: usize) -> bool {
+    let idx = spans.partition_point(|s| s.1 <= start);
+    if let Some(&(s_start, _, _)) = spans.get(idx) {
+        return s_start < end;
+    }
+    false
 }
 
 struct DecodedText {
@@ -598,11 +667,13 @@ fn tokenize_html(html: &str) -> Vec<HtmlToken> {
     let mut text_start = 0;
     let mut raw_text_end_tag: Option<&'static str> = None;
     let mut mark_depth: usize = 0;
+    let mut svg_depth: usize = 0;
+    let mut math_depth: usize = 0;
 
     while pos < len {
-        if let Some(end_tag) = raw_text_end_tag {
-            if let Some(rel) = find_ascii_case_insensitive(&html[pos..], end_tag) {
-                let tag_end = pos + rel + end_tag.len();
+        if let Some(end_tag_name) = raw_text_end_tag {
+            if let Some(end_offset) = find_rawtext_closing_tag(&html[pos..], end_tag_name) {
+                let tag_end = pos + end_offset;
                 tokens.push(HtmlToken::Tag(html[text_start..tag_end].to_owned()));
                 pos = tag_end;
                 text_start = pos;
@@ -618,7 +689,7 @@ fn tokenize_html(html: &str) -> Vec<HtmlToken> {
             if pos > text_start {
                 tokens.push(HtmlToken::Text {
                     content: html[text_start..pos].to_owned(),
-                    highlightable: mark_depth == 0,
+                    highlightable: mark_depth == 0 && svg_depth == 0 && math_depth == 0,
                 });
             }
 
@@ -660,11 +731,25 @@ fn tokenize_html(html: &str) -> Vec<HtmlToken> {
                     } else if !is_self_closing {
                         mark_depth += 1;
                     }
-                } else if !is_closing && !is_self_closing {
+                } else if tag_name.eq_ignore_ascii_case("svg") {
+                    if is_closing {
+                        svg_depth = svg_depth.saturating_sub(1);
+                    } else if !is_self_closing {
+                        svg_depth += 1;
+                    }
+                } else if tag_name.eq_ignore_ascii_case("math") {
+                    if is_closing {
+                        math_depth = math_depth.saturating_sub(1);
+                    } else if !is_self_closing {
+                        math_depth += 1;
+                    }
+                } else if !is_closing {
                     if tag_name.eq_ignore_ascii_case("script") {
-                        raw_text_end_tag = Some("</script>");
+                        raw_text_end_tag = Some("script");
                     } else if tag_name.eq_ignore_ascii_case("style") {
-                        raw_text_end_tag = Some("</style>");
+                        raw_text_end_tag = Some("style");
+                    } else if tag_name.eq_ignore_ascii_case("textarea") {
+                        raw_text_end_tag = Some("textarea");
                     }
                 }
             }
@@ -681,7 +766,7 @@ fn tokenize_html(html: &str) -> Vec<HtmlToken> {
     if text_start < len {
         tokens.push(HtmlToken::Text {
             content: html[text_start..].to_owned(),
-            highlightable: mark_depth == 0,
+            highlightable: mark_depth == 0 && svg_depth == 0 && math_depth == 0,
         });
     }
 
@@ -716,13 +801,29 @@ fn parse_tag_name(tag: &str) -> Option<(&str, bool, bool)> {
     }
 }
 
-fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+fn find_rawtext_closing_tag(haystack: &str, tag_name: &str) -> Option<usize> {
     let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || n.len() > h.len() {
+    let n = tag_name.as_bytes();
+    let min_len = 2 + n.len() + 1;
+    if n.is_empty() || h.len() < min_len {
         return None;
     }
-    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
+    let mut i = 0usize;
+    while i + min_len <= h.len() {
+        if h[i] == b'<' && h[i + 1] == b'/' && h[i + 2..i + 2 + n.len()].eq_ignore_ascii_case(n) {
+            let after_name = i + 2 + n.len();
+            if after_name < h.len()
+                && (h[after_name] == b'>'
+                    || h[after_name].is_ascii_whitespace()
+                    || h[after_name] == b'/')
+                && let Some(gt_rel) = h[after_name..].iter().position(|&b| b == b'>')
+            {
+                return Some(after_name + gt_rel + 1);
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn escape_html_attr(raw: &str) -> String {
@@ -1139,5 +1240,51 @@ mod tests {
             rendered,
             r#"<p><mark class="hl hl-green" data-annotation-id="e2">Water &amp; Power</mark>: check the 15 <mark class="hl hl-yellow" data-annotation-id="e1">amp</mark> fuse. Boil at <mark class="hl hl-blue" data-annotation-id="e3">100&deg;C</mark> &mdash; <mark class="hl hl-rose" data-annotation-id="e4">don&#39;t</mark> skip &customent;.</p>"#
         );
+    }
+
+    #[test]
+    fn apply_inline_highlights_skips_svg_math_textarea_and_caps_at_200() {
+        let html = "<svg><text>water</text></svg><math><mi>water</mi></math><textarea>water</textarea><p>Real water text.</p>";
+        let ann = Annotation {
+            annotation_id: "s1".to_owned(),
+            profile_id: "p1".to_owned(),
+            pack_id: "p".to_owned(),
+            slug: "s".to_owned(),
+            doc_title: "T".to_owned(),
+            text_quote: "water".to_owned(),
+            prefix: String::new(),
+            suffix: String::new(),
+            note_body: String::new(),
+            color: "yellow".to_owned(),
+            is_public: false,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let rendered = apply_inline_highlights(html, std::slice::from_ref(&ann));
+        assert_eq!(
+            rendered,
+            r#"<svg><text>water</text></svg><math><mi>water</mi></math><textarea>water</textarea><p>Real <mark class="hl hl-yellow" data-annotation-id="s1">water</mark> text.</p>"#
+        );
+
+        // Cap inline highlights at MAX_INLINE_HIGHLIGHTS (200).
+        let mut big_html = String::from("<p>");
+        let mut many_anns = Vec::new();
+        for i in 0..240 {
+            let tok = format!("tok{i:03}");
+            big_html.push_str(&tok);
+            big_html.push(' ');
+            many_anns.push(Annotation {
+                annotation_id: format!("a{i}"),
+                text_quote: tok,
+                ..ann.clone()
+            });
+        }
+        big_html.push_str("</p>");
+
+        let capped = apply_inline_highlights(&big_html, &many_anns);
+        assert_eq!(capped.matches("<mark ").count(), MAX_INLINE_HIGHLIGHTS);
+        assert!(capped.contains("data-annotation-id=\"a199\""));
+        assert!(!capped.contains("data-annotation-id=\"a200\""));
     }
 }

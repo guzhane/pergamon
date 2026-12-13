@@ -3,8 +3,9 @@
 use std::fmt::Write as _;
 use std::io::{Error as IoError, ErrorKind};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-use argon2::password_hash::rand_core::{OsRng, RngCore};
+use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
 use rusqlite::{OptionalExtension, params};
@@ -12,7 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{PergamonError, Result};
 use crate::library::{
-    LibraryDb, format_unix_secs_iso8601, unix_timestamp_secs, utc_now_iso8601, uuidv7,
+    LibraryDb, fill_os_random, format_unix_secs_iso8601, unix_timestamp_secs, utc_now_iso8601,
+    uuidv7, write_tx,
 };
 
 /// Default session lifetime: 30 days in seconds.
@@ -20,6 +22,18 @@ pub const SESSION_TTL_SECS: i64 = 30 * 86_400;
 
 /// Maximum accepted PIN/passphrase length in bytes to prevent oversized Argon2id inputs.
 pub const MAX_PIN_BYTES: usize = 256;
+
+/// Maximum active sessions retained per profile (newest sessions are kept).
+pub const MAX_SESSIONS_PER_PROFILE: usize = 16;
+
+/// Consecutive failed PIN attempts before enforcing exponential cooldown.
+const PIN_BACKOFF_THRESHOLD: u32 = 5;
+
+/// Maximum tracked usernames in the in-memory failed-PIN backoff map.
+const MAX_PIN_BACKOFF_ENTRIES: usize = 256;
+
+/// Maximum per-username failed-PIN cooldown duration in seconds.
+const MAX_PIN_BACKOFF_SECS: u64 = 15;
 
 /// Pi-friendly Argon2id memory parameter (8 MiB) to avoid stalling or OOM on Raspberry Pi 3.
 const ARGON2_M_COST_KIB: u32 = 8192;
@@ -108,7 +122,8 @@ impl LibraryDb {
 
     /// Authenticates a local profile by username and optional PIN.
     ///
-    /// Profiles without a PIN authenticate directly; PIN-protected profiles verify against Argon2id.
+    /// Profiles without a PIN authenticate directly; PIN-protected profiles verify against Argon2id
+    /// with bounded per-username exponential backoff after repeated consecutive failures.
     pub fn authenticate_profile(
         &self,
         username: &str,
@@ -119,8 +134,12 @@ impl LibraryDb {
             return Ok(None);
         }
 
+        if self.is_pin_in_cooldown(&normalized) {
+            return Ok(None);
+        }
+
         let row: Option<(String, String, String, Option<String>, String)> = {
-            let conn = self.conn();
+            let conn = self.read_conn();
             conn.query_row(
                 "SELECT profile_id, username, display_name, pin_hash, created_at \
                  FROM profiles WHERE username = ?1",
@@ -143,8 +162,10 @@ impl LibraryDb {
                 return Ok(None);
             }
             if !verify_pin(raw_pin, &hash_str)? {
+                self.record_pin_failure(&normalized);
                 return Ok(None);
             }
+            self.clear_pin_failures(&normalized);
         }
 
         Ok(Some(Profile {
@@ -156,11 +177,98 @@ impl LibraryDb {
         }))
     }
 
+    /// Changes or removes the Argon2id PIN for `profile_id`.
+    ///
+    /// If the profile currently has a PIN, `current_pin` must verify against the stored hash.
+    /// Passing `new_pin = None` or `Some("")` removes the PIN.
+    pub fn change_pin(
+        &self,
+        profile_id: &str,
+        current_pin: Option<&str>,
+        new_pin: Option<&str>,
+    ) -> Result<()> {
+        let profile_id = profile_id.trim();
+        if profile_id.is_empty() {
+            return Err(invalid_input("profile_id must not be empty"));
+        }
+
+        let row: Option<(String, Option<String>)> = {
+            let conn = self.read_conn();
+            conn.query_row(
+                "SELECT username, pin_hash FROM profiles WHERE profile_id = ?1",
+                params![profile_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+        };
+
+        let Some((username, stored_hash)) = row else {
+            return Err(PergamonError::NotFound(format!("profile '{profile_id}'")));
+        };
+
+        if let Some(hash_str) = stored_hash {
+            if self.is_pin_in_cooldown(&username) {
+                return Err(PergamonError::Io(IoError::new(
+                    ErrorKind::PermissionDenied,
+                    "too many failed PIN attempts; please wait before trying again",
+                )));
+            }
+            let Some(raw_current) = current_pin.filter(|p| !p.is_empty()) else {
+                return Err(PergamonError::Io(IoError::new(
+                    ErrorKind::PermissionDenied,
+                    "current PIN is incorrect",
+                )));
+            };
+            if raw_current.len() > MAX_PIN_BYTES {
+                return Err(PergamonError::Io(IoError::new(
+                    ErrorKind::PermissionDenied,
+                    "current PIN is incorrect",
+                )));
+            }
+            if !verify_pin(raw_current, &hash_str)? {
+                self.record_pin_failure(&username);
+                return Err(PergamonError::Io(IoError::new(
+                    ErrorKind::PermissionDenied,
+                    "current PIN is incorrect",
+                )));
+            }
+            self.clear_pin_failures(&username);
+        }
+
+        let new_hash = match new_pin.filter(|p| !p.is_empty()) {
+            Some(raw_new) => {
+                if raw_new.len() > MAX_PIN_BYTES {
+                    return Err(invalid_input(
+                        "PIN or passphrase must be 256 bytes or fewer",
+                    ));
+                }
+                Some(hash_pin(raw_new)?)
+            }
+            None => None,
+        };
+
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        let updated = tx.execute(
+            "UPDATE profiles SET pin_hash = ?1 WHERE profile_id = ?2",
+            params![new_hash, profile_id],
+        )?;
+        tx.commit()?;
+
+        if updated == 0 {
+            return Err(PergamonError::NotFound(format!("profile '{profile_id}'")));
+        }
+
+        self.clear_pin_failures(&username);
+        Ok(())
+    }
+
     /// Creates a new 30-day session for `profile_id`, storing only the BLAKE3 hash of the
-    /// 32-byte random hex token in `library.db`.
+    /// 32-byte random hex token in `library.db`, and pruning expired sessions plus any active
+    /// sessions beyond the newest [`MAX_SESSIONS_PER_PROFILE`] (16) for `profile_id`.
     pub fn create_session(&self, profile_id: &str) -> Result<String> {
         let mut raw = [0u8; 32];
-        OsRng.fill_bytes(&mut raw);
+        fill_os_random(&mut raw);
         let token = hex_encode(&raw);
         let token_hash = blake3::hash(token.as_bytes());
 
@@ -168,12 +276,13 @@ impl LibraryDb {
         let created_at = format_unix_secs_iso8601(now_secs);
         let expires_at = format_unix_secs_iso8601(now_secs.saturating_add(SESSION_TTL_SECS));
 
-        let conn = self.conn();
-        conn.execute(
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        tx.execute(
             "DELETE FROM sessions WHERE expires_at <= ?1",
             params![created_at],
         )?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO sessions (token_hash, profile_id, created_at, expires_at) \
              VALUES (?1, ?2, ?3, ?4)",
             params![
@@ -183,6 +292,18 @@ impl LibraryDb {
                 expires_at,
             ],
         )?;
+        tx.execute(
+            "DELETE FROM sessions \
+             WHERE profile_id = ?1 \
+               AND token_hash NOT IN ( \
+                   SELECT token_hash FROM sessions \
+                   WHERE profile_id = ?1 \
+                   ORDER BY created_at DESC, rowid DESC \
+                   LIMIT ?2 \
+               )",
+            params![profile_id, MAX_SESSIONS_PER_PROFILE as i64],
+        )?;
+        tx.commit()?;
 
         Ok(token)
     }
@@ -197,7 +318,7 @@ impl LibraryDb {
         let token_hash = blake3::hash(trimmed.as_bytes());
         let now = utc_now_iso8601();
 
-        let conn = self.conn();
+        let conn = self.read_conn();
         let profile = conn
             .query_row(
                 "SELECT p.profile_id, p.username, p.display_name, p.pin_hash IS NOT NULL, p.created_at \
@@ -236,9 +357,24 @@ impl LibraryDb {
         Ok(())
     }
 
+    /// Deletes all active sessions belonging to `profile_id`, returning the number removed.
+    pub fn delete_all_sessions_for_profile(&self, profile_id: &str) -> Result<usize> {
+        let profile_id = profile_id.trim();
+        if profile_id.is_empty() {
+            return Ok(0);
+        }
+
+        let conn = self.conn();
+        let deleted = conn.execute(
+            "DELETE FROM sessions WHERE profile_id = ?1",
+            params![profile_id],
+        )?;
+        Ok(deleted)
+    }
+
     /// Lists all local profiles ordered by creation time and username.
     pub fn list_profiles(&self) -> Result<Vec<Profile>> {
-        let conn = self.conn();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT profile_id, username, display_name, pin_hash IS NOT NULL, created_at \
              FROM profiles ORDER BY created_at ASC, username ASC",
@@ -259,6 +395,76 @@ impl LibraryDb {
         }
         Ok(profiles)
     }
+
+    fn is_pin_in_cooldown(&self, normalized_username: &str) -> bool {
+        let map = self
+            .pin_failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(&(failures, last_failed)) = map.get(normalized_username) else {
+            return false;
+        };
+        if failures < PIN_BACKOFF_THRESHOLD {
+            return false;
+        }
+        let cooldown = pin_backoff_duration(failures);
+        last_failed.elapsed() < cooldown
+    }
+
+    fn record_pin_failure(&self, normalized_username: &str) {
+        let mut map = self
+            .pin_failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        if let Some(entry) = map.get_mut(normalized_username) {
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = now;
+            return;
+        }
+        if map.len() >= MAX_PIN_BACKOFF_ENTRIES {
+            // 1. Prune stale/expired entries first.
+            map.retain(|_, &mut (failures, last_failed)| {
+                let stale_window = pin_backoff_duration(failures).max(Duration::from_secs(60));
+                last_failed.elapsed() < stale_window
+            });
+        }
+        if map.len() >= MAX_PIN_BACKOFF_ENTRIES {
+            // 2. Prefer evicting non-cooldown entries (oldest first) so spraying single failures
+            //    on unrelated usernames cannot evict an actively cooled-down target.
+            let evict_key = map
+                .iter()
+                .filter(|(_, (failures, last_failed))| {
+                    *failures < PIN_BACKOFF_THRESHOLD
+                        || last_failed.elapsed() >= pin_backoff_duration(*failures)
+                })
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+                .or_else(|| {
+                    map.iter()
+                        .min_by_key(|(_, (_, ts))| *ts)
+                        .map(|(k, _)| k.clone())
+                });
+            if let Some(oldest_key) = evict_key {
+                map.remove(&oldest_key);
+            }
+        }
+        map.insert(normalized_username.to_owned(), (1, now));
+    }
+
+    fn clear_pin_failures(&self, normalized_username: &str) {
+        let mut map = self
+            .pin_failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.remove(normalized_username);
+    }
+}
+
+fn pin_backoff_duration(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(PIN_BACKOFF_THRESHOLD).min(4);
+    let secs = (1u64 << shift).min(MAX_PIN_BACKOFF_SECS);
+    Duration::from_secs(secs)
 }
 
 fn validate_and_normalize_username(username: &str) -> Result<String> {
@@ -274,6 +480,11 @@ fn validate_and_normalize_username(username: &str) -> Result<String> {
     {
         return Err(invalid_input(
             "username may only contain ASCII letters, digits, '-' or '_'",
+        ));
+    }
+    if normalized.starts_with("sync-") {
+        return Err(invalid_input(
+            "usernames starting with 'sync-' are reserved for sneakernet sync attribution",
         ));
     }
     Ok(normalized)
@@ -565,5 +776,206 @@ mod tests {
                 .expect("oversized PIN must return None without hashing"),
             None
         );
+    }
+
+    #[test]
+    fn sync_prefix_usernames_are_rejected_on_registration() {
+        let db = LibraryDb::open_in_memory().expect("open in-memory db");
+        for reserved in ["sync-alice", "SYNC-Bob", "  sync-community  "] {
+            let err = db
+                .create_profile(reserved, "Imposter", None)
+                .expect_err("sync-* username must be rejected");
+            assert!(
+                matches!(err, PergamonError::Io(ref io) if io.kind() == ErrorKind::InvalidInput),
+                "expected InvalidInput for '{reserved}', got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pin_backoff_enforces_cooldown_after_five_failures_and_clears_on_success() {
+        let db = LibraryDb::open_in_memory().expect("open in-memory db");
+        let profile = db
+            .create_profile("guardian", "Guardian", Some("secret-77"))
+            .expect("create profile");
+
+        // 4 consecutive failures do not trigger cooldown yet -> correct PIN still works and clears count.
+        for _ in 0..4 {
+            assert_eq!(
+                db.authenticate_profile("guardian", Some("wrong"))
+                    .expect("wrong pin"),
+                None
+            );
+        }
+        assert_eq!(
+            db.authenticate_profile("guardian", Some("secret-77"))
+                .expect("correct pin before threshold"),
+            Some(profile.clone())
+        );
+
+        // 5 consecutive failures trigger cooldown -> even the correct PIN is denied immediately.
+        for _ in 0..5 {
+            assert_eq!(
+                db.authenticate_profile("guardian", Some("wrong"))
+                    .expect("wrong pin"),
+                None
+            );
+        }
+        assert_eq!(
+            db.authenticate_profile("guardian", Some("secret-77"))
+                .expect("cooldown must block even correct PIN"),
+            None
+        );
+
+        // Simulate cooldown elapsed -> correct PIN succeeds and resets failure count.
+        {
+            let mut map = db.pin_failures.lock().expect("lock pin_failures");
+            if let Some(entry) = map.get_mut("guardian") {
+                entry.1 = Instant::now() - Duration::from_secs(30);
+            }
+        }
+        assert_eq!(
+            db.authenticate_profile("guardian", Some("secret-77"))
+                .expect("correct pin after cooldown"),
+            Some(profile)
+        );
+        assert!(
+            !db.pin_failures
+                .lock()
+                .expect("lock")
+                .contains_key("guardian")
+        );
+    }
+
+    #[test]
+    fn session_cap_keeps_newest_sixteen_and_change_pin_and_delete_all_sessions_work() {
+        let db = LibraryDb::open_in_memory().expect("open in-memory db");
+        let profile = db
+            .create_profile("keeper_user", "Keeper", Some("old-pin"))
+            .expect("create profile");
+
+        let mut tokens = Vec::new();
+        for _ in 0..20 {
+            tokens.push(
+                db.create_session(&profile.profile_id)
+                    .expect("create session"),
+            );
+        }
+
+        let total_rows: i64 = db
+            .read_conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE profile_id = ?1",
+                params![profile.profile_id],
+                |r| r.get(0),
+            )
+            .expect("count sessions");
+        assert_eq!(total_rows, MAX_SESSIONS_PER_PROFILE as i64);
+
+        // Oldest 4 tokens were pruned; newest 16 remain valid.
+        for old in &tokens[..4] {
+            assert_eq!(
+                db.get_session_profile(old).expect("lookup pruned"),
+                None,
+                "oldest sessions beyond 16 must be pruned"
+            );
+        }
+        for recent in &tokens[4..] {
+            assert_eq!(
+                db.get_session_profile(recent).expect("lookup active"),
+                Some(profile.clone())
+            );
+        }
+
+        // change_pin rejects wrong current PIN and updates on correct current PIN.
+        assert!(
+            db.change_pin(&profile.profile_id, Some("wrong"), Some("new-pin"))
+                .is_err()
+        );
+        db.change_pin(&profile.profile_id, Some("old-pin"), Some("new-pin"))
+            .expect("change_pin");
+        assert_eq!(
+            db.authenticate_profile("keeper_user", Some("old-pin"))
+                .expect("old pin invalid"),
+            None
+        );
+        assert!(
+            db.authenticate_profile("keeper_user", Some("new-pin"))
+                .expect("new pin valid")
+                .is_some()
+        );
+
+        // Remove PIN completely.
+        db.change_pin(&profile.profile_id, Some("new-pin"), None)
+            .expect("remove pin");
+        let no_pin = db
+            .authenticate_profile("keeper_user", None)
+            .expect("auth without pin")
+            .expect("profile authenticated");
+        assert!(!no_pin.has_pin);
+
+        // delete_all_sessions_for_profile revokes all remaining sessions.
+        let removed = db
+            .delete_all_sessions_for_profile(&profile.profile_id)
+            .expect("delete_all_sessions_for_profile");
+        assert_eq!(removed, MAX_SESSIONS_PER_PROFILE);
+        assert_eq!(
+            db.get_session_profile(&tokens[19])
+                .expect("lookup after revoke all"),
+            None
+        );
+    }
+
+    #[test]
+    fn pin_backoff_active_cooldown_cannot_be_evicted_by_single_failure_spray_or_empty_pins() {
+        let db = LibraryDb::open_in_memory().expect("open in-memory db");
+        let target = db
+            .create_profile("target", "Target User", Some("correct-pin"))
+            .expect("create target");
+
+        // Missing/empty/oversized PIN attempts must NOT trigger cooldown (no zero-CPU lockout).
+        let huge_pin = "x".repeat(MAX_PIN_BYTES + 1);
+        for _ in 0..10 {
+            assert_eq!(db.authenticate_profile("target", None).expect("none"), None);
+            assert_eq!(
+                db.authenticate_profile("target", Some("")).expect("empty"),
+                None
+            );
+            assert_eq!(
+                db.authenticate_profile("target", Some(&huge_pin))
+                    .expect("oversized"),
+                None
+            );
+        }
+        assert_eq!(
+            db.authenticate_profile("target", Some("correct-pin"))
+                .expect("correct pin still works after empty/oversized attempts"),
+            Some(target)
+        );
+
+        // Place `target` into active cooldown via 5 real Argon2id mismatches.
+        for _ in 0..PIN_BACKOFF_THRESHOLD {
+            assert_eq!(
+                db.authenticate_profile("target", Some("wrong-pin"))
+                    .expect("wrong pin"),
+                None
+            );
+        }
+        assert!(db.is_pin_in_cooldown("target"));
+
+        // Spray 256 `failures == 1` entries on unrelated usernames: must NOT evict `target`!
+        for i in 0..MAX_PIN_BACKOFF_ENTRIES {
+            db.record_pin_failure(&format!("spray_{i}"));
+        }
+        assert!(
+            db.is_pin_in_cooldown("target"),
+            "active cooldown entry must survive 256 single-failure spray entries"
+        );
+        assert_eq!(
+            db.authenticate_profile("target", Some("correct-pin"))
+                .expect("still in cooldown"),
+            None
+        );
+        assert!(db.pin_failures.lock().expect("lock").len() <= MAX_PIN_BACKOFF_ENTRIES);
     }
 }
