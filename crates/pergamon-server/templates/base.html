@@ -30,6 +30,7 @@
         <nav class="nav-desktop" aria-label="Primary navigation">
           <a class="nav-btn" href="/" {% block nav_library_current %}{% endblock %}>Library</a>
           <a class="nav-btn" href="/wiki" {% block nav_wiki_current %}{% endblock %}>Field Notes</a>
+          <a class="nav-btn" href="/maps" {% block nav_maps_current %}{% endblock %}>Maps</a>
           <a class="nav-btn" href="/upload" {% block nav_upload_current %}{% endblock %}>Upload</a>
           <a class="nav-btn" href="/admin" {% block nav_admin_current %}{% endblock %}>Admin</a>
         </nav>
@@ -58,6 +59,9 @@
             </a>
             <a class="dropdown-item" href="/wiki">
               <span>Field Notes</span>
+            </a>
+            <a class="dropdown-item" href="/maps">
+              <span>Maps</span>
             </a>
             <a class="dropdown-item" href="/upload">
               <span>Upload File</span>

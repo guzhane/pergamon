@@ -8,6 +8,8 @@ use pergamon_core::library::LibraryDb;
 use tokio::net::TcpListener;
 
 pub mod bookmarks_routes;
+pub mod maps_routes;
+pub mod media_routes;
 pub mod notes_routes;
 pub mod profiles_routes;
 pub mod registry;

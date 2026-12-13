@@ -199,7 +199,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 - **Acceptance Criteria**:
   - Seeking inside a 200MB MP4 works smoothly on phones/desktops with `< 2MB` server RAM usage.
 
-### `[ ]` PGM-308 — Offline Vector Map Viewer (PMTiles)
+### `[x]` PGM-308 — Offline Vector Map Viewer (PMTiles)
 - **Priority**: `P1` · **Size**: `L` · **Depends on**: `PGM-301`, `PGM-208`
 - **Scope**: Serve `.perg-map` (PMTiles) over HTTP Range requests with a self-hosted offline map viewer (`/maps`), coordinate display, gazetteer search box, and click-through links to nearby Wikipedia/local wiki entries.
 - **Acceptance Criteria**:

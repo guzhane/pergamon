@@ -1,0 +1,669 @@
+{% extends "base.html" %}
+
+{% block title %}Offline Maps · Pergamon{% endblock %}
+{% block top_search_value %}{{ query }}{% endblock %}
+
+{% block content %}
+<style>
+  .maps-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 10px 14px;
+    background: var(--surface-subtle);
+    border-bottom: 1px solid var(--border);
+    font-size: 0.8125rem;
+  }
+  .maps-coords-readout {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    color: var(--ink-secondary);
+  }
+  .maps-controls {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .maps-viewport-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+    margin-bottom: 24px;
+  }
+  .maps-svg-wrap {
+    position: relative;
+    background: var(--bg);
+    line-height: 0;
+    overflow: hidden;
+  }
+  .maps-svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    max-height: 520px;
+    user-select: none;
+    touch-action: none;
+  }
+  .maps-svg .grat-line {
+    stroke: var(--border);
+    stroke-width: 1;
+    stroke-dasharray: 3 4;
+  }
+  .maps-svg .grat-label {
+    fill: var(--ink-muted);
+    font-family: var(--font-mono);
+    font-size: 10px;
+  }
+  .maps-svg .plot-frame {
+    fill: var(--surface);
+    stroke: var(--border-strong);
+    stroke-width: 1.2;
+  }
+  .maps-svg .archive-bbox {
+    fill: var(--accent-soft);
+    fill-opacity: 0.35;
+    stroke: var(--accent);
+    stroke-width: 1.25;
+    stroke-dasharray: 6 4;
+  }
+  .maps-svg .archive-label {
+    fill: var(--accent);
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 600;
+  }
+  .maps-svg .crosshair-line {
+    stroke: var(--ink-secondary);
+    stroke-width: 1.1;
+  }
+  .maps-svg .crosshair-ring {
+    fill: none;
+    stroke: var(--ink-secondary);
+    stroke-width: 1.1;
+    stroke-dasharray: 2 2;
+  }
+  .maps-svg .pin-link {
+    text-decoration: none;
+    cursor: pointer;
+  }
+  .maps-svg .pin-dot {
+    fill: var(--accent);
+    stroke: var(--surface);
+    stroke-width: 1.8;
+  }
+  .maps-svg .pin-dot.is-selected {
+    fill: var(--ink);
+    stroke: var(--accent);
+    stroke-width: 2.5;
+  }
+  .maps-svg .pin-halo {
+    fill: none;
+    stroke: var(--accent);
+    stroke-width: 1.5;
+  }
+  .maps-svg .pin-label {
+    fill: var(--ink);
+    font-family: var(--font-sans);
+    font-size: 11px;
+    font-weight: 600;
+    paint-order: stroke;
+    stroke: var(--surface);
+    stroke-width: 3px;
+    stroke-linejoin: round;
+  }
+  .maps-svg .compass-ring {
+    fill: var(--surface);
+    stroke: var(--border-strong);
+    stroke-width: 1.2;
+  }
+  .maps-svg .compass-north {
+    fill: var(--accent);
+  }
+  .maps-svg .compass-south {
+    fill: var(--ink-muted);
+  }
+  .maps-svg .compass-text {
+    fill: var(--ink);
+    font-family: var(--font-mono);
+    font-size: 9px;
+    font-weight: 700;
+  }
+  .maps-svg .scale-bar-bg {
+    fill: var(--surface);
+    fill-opacity: 0.9;
+    stroke: var(--border);
+    stroke-width: 1;
+  }
+  .maps-svg .scale-bar-line {
+    stroke: var(--ink);
+    stroke-width: 2;
+  }
+  .maps-svg .scale-bar-label {
+    fill: var(--ink);
+    font-family: var(--font-mono);
+    font-size: 10px;
+  }
+  .maps-footer-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 8px 14px;
+    border-top: 1px solid var(--border);
+    background: var(--surface);
+    font-size: 0.75rem;
+    color: var(--ink-muted);
+  }
+  .map-archive-card {
+    padding: 10px 11px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    margin-bottom: 10px;
+  }
+  .map-archive-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-bottom: 6px;
+  }
+  .map-archive-id {
+    font-family: var(--font-mono);
+    font-size: 0.8125rem;
+    font-weight: 700;
+    color: var(--ink);
+    word-break: break-all;
+  }
+  .map-archive-meta {
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    color: var(--ink-secondary);
+    line-height: 1.5;
+  }
+  .map-archive-actions {
+    margin-top: 8px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .coord-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .place-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 10px;
+  }
+  .place-item-selected {
+    background: var(--accent-soft);
+    padding-left: 12px;
+    padding-right: 12px;
+    border-left: 3px solid var(--accent);
+  }
+  body.theme-eink .maps-svg .archive-bbox {
+    fill: none;
+    stroke: #000000;
+    stroke-width: 1.5;
+  }
+  body.theme-eink .maps-svg .pin-dot {
+    fill: #000000;
+    stroke: #FFFFFF;
+  }
+  body.theme-eink .maps-svg .grat-line {
+    stroke: #000000;
+    stroke-opacity: 0.45;
+  }
+</style>
+
+<div class="ws-shell">
+  <aside class="ws-sidebar" aria-label="Map Search and Archives">
+    <div class="sb-head">
+      <span class="sb-title">Offline Atlas</span>
+    </div>
+
+    <div class="sb-section">
+      <form action="/maps" method="get" class="profile-form" style="gap: 10px;">
+        <div class="form-field">
+          <label class="sb-label" for="maps-search-q" style="margin-bottom: 2px;">Gazetteer Search</label>
+          <input
+            id="maps-search-q"
+            class="text-input"
+            type="search"
+            name="q"
+            value="{{ query }}"
+            placeholder="Peak, town, pass, lake..."
+            autocomplete="off"
+          >
+        </div>
+        <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+          <button type="submit" class="btn btn-primary btn-sm">Search Places</button>
+          {% if !query.is_empty() %}
+          <a class="btn btn-sm" href="/maps">Clear</a>
+          {% endif %}
+        </div>
+      </form>
+    </div>
+
+    <div class="sb-section">
+      <form action="/maps" method="get" class="profile-form" style="gap: 8px;">
+        <span class="sb-label" style="margin-bottom: 0;">Jump to Coordinates</span>
+        {% if !query.is_empty() %}
+        <input type="hidden" name="q" value="{{ query }}">
+        {% endif %}
+        <div class="coord-grid">
+          <div class="form-field">
+            <label class="form-hint" for="jump-lat">Latitude</label>
+            <input
+              id="jump-lat"
+              class="text-input mono"
+              type="text"
+              inputmode="decimal"
+              name="lat"
+              value="{{ center_lat_str }}"
+              placeholder="46.0207"
+            >
+          </div>
+          <div class="form-field">
+            <label class="form-hint" for="jump-lon">Longitude</label>
+            <input
+              id="jump-lon"
+              class="text-input mono"
+              type="text"
+              inputmode="decimal"
+              name="lon"
+              value="{{ center_lon_str }}"
+              placeholder="7.7491"
+            >
+          </div>
+        </div>
+        <div class="form-field">
+          <label class="form-hint" for="jump-z">Zoom (0&ndash;18)</label>
+          <input
+            id="jump-z"
+            class="text-input mono"
+            type="number"
+            min="0"
+            max="18"
+            name="z"
+            value="{{ zoom }}"
+          >
+        </div>
+        <button type="submit" class="btn btn-sm">Center Map</button>
+      </form>
+    </div>
+
+    <div class="sb-section">
+      <span class="sb-label">Mounted Offline Maps ({{ maps.len() }})</span>
+      {% if maps.is_empty() %}
+      <p class="form-hint">
+        No verified <code class="mono">.perg-map</code> or <code class="mono">.pmtiles</code> archives found in <code class="mono">packs/</code>. Gazetteer coordinate plotting remains available offline.
+      </p>
+      {% else %}
+      {% for m in maps %}
+      <div class="map-archive-card" data-map-id="{{ m.map_id }}" data-tile-url="{{ m.tile_url }}">
+        <div class="map-archive-head">
+          <span class="map-archive-id">{{ m.map_id }}</span>
+          <span class="pill pill-ok" data-range-status>Verified PMTiles v3</span>
+        </div>
+        <div class="map-archive-meta">
+          <div>Format: {{ m.tile_type_label }} ({{ m.compression_label }}) &middot; {{ m.size_human }}</div>
+          <div>Zoom: z{{ m.min_zoom }}&ndash;z{{ m.max_zoom }} &middot; Tiles: {{ m.addressed_tiles_count }}</div>
+          <div>Bounds: {{ m.bounds_label }}</div>
+        </div>
+        <div class="map-archive-actions">
+          <a class="btn btn-sm" href="{{ m.center_href }}">Center Archive</a>
+          <span class="form-hint mono">{{ m.tile_url }}</span>
+        </div>
+      </div>
+      {% endfor %}
+      {% endif %}
+    </div>
+  </aside>
+
+  <div class="ws-main">
+    <nav class="breadcrumb" aria-label="Breadcrumb">
+      <a href="/">Library</a>
+      <span>/</span>
+      <span>Offline Maps</span>
+    </nav>
+
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">Offline Map &amp; Gazetteer</h1>
+        <p class="page-sub">
+          <span class="num">{{ places.len() }}</span> place{% if places.len() != 1 %}s{% endif %} plotted
+          &middot; <span class="num">{{ maps.len() }}</span> offline PMTiles archive{% if maps.len() != 1 %}s{% endif %}
+          {% if !query.is_empty() %}&middot; Query &ldquo;{{ query }}&rdquo;{% endif %}
+        </p>
+      </div>
+    </div>
+
+    <section class="maps-viewport-card" aria-label="Offline Coordinate Map Viewport">
+      <div class="maps-toolbar">
+        <div class="maps-coords-readout">
+          <span id="map-center-readout">Center: {{ center_lat_str }}, {{ center_lon_str }} &middot; z{{ zoom }}</span>
+          <span id="map-cursor-readout" class="muted">Bounds: {{ viewport_bounds_label }}</span>
+        </div>
+        <div class="maps-controls" aria-label="Map navigation">
+          <a class="btn btn-sm" href="{{ nav_zoom_in }}" title="Zoom in" id="btn-zoom-in">+</a>
+          <a class="btn btn-sm" href="{{ nav_zoom_out }}" title="Zoom out" id="btn-zoom-out">&minus;</a>
+          <a class="btn btn-sm" href="{{ nav_pan_n }}" title="Pan North">N</a>
+          <a class="btn btn-sm" href="{{ nav_pan_s }}" title="Pan South">S</a>
+          <a class="btn btn-sm" href="{{ nav_pan_w }}" title="Pan West">W</a>
+          <a class="btn btn-sm" href="{{ nav_pan_e }}" title="Pan East">E</a>
+          <a class="btn btn-sm" href="/maps{% if !query.is_empty() %}?q={{ query|urlencode }}{% endif %}">Reset</a>
+        </div>
+      </div>
+
+      <div
+        class="maps-svg-wrap"
+        id="maps-viewport"
+        data-min-lon="{{ view_min_lon }}"
+        data-max-lon="{{ view_max_lon }}"
+        data-min-lat="{{ view_min_lat }}"
+        data-max-lat="{{ view_max_lat }}"
+        data-center-lat="{{ center_lat }}"
+        data-center-lon="{{ center_lon }}"
+        data-zoom="{{ zoom }}"
+        data-query="{{ query }}"
+      >
+        <svg
+          id="offline-map-svg"
+          class="maps-svg"
+          viewBox="0 0 800 460"
+          role="img"
+          aria-label="Offline coordinate graticule map centered at {{ center_lat_str }}, {{ center_lon_str }} showing {{ pins.len() }} plotted gazetteer places"
+        >
+          <rect x="0" y="0" width="800" height="460" fill="var(--bg)" />
+          <rect class="plot-frame" x="52" y="24" width="720" height="396" />
+
+          <g id="map-graticule" aria-label="Coordinate graticule">
+            {% for line in lon_lines %}
+            <line class="grat-line" x1="{{ line.pos }}" y1="24" x2="{{ line.pos }}" y2="420" />
+            <text class="grat-label" x="{{ line.pos }}" y="438" text-anchor="middle">{{ line.label }}</text>
+            {% endfor %}
+            {% for line in lat_lines %}
+            <line class="grat-line" x1="52" y1="{{ line.pos }}" x2="772" y2="{{ line.pos }}" />
+            <text class="grat-label" x="46" y="{{ line.label_y }}" text-anchor="end">{{ line.label }}</text>
+            {% endfor %}
+          </g>
+
+          <g id="map-archive-bounds" aria-label="Offline PMTiles coverage bounds">
+            {% for abox in archive_boxes %}
+            <rect
+              class="archive-bbox"
+              x="{{ abox.x }}"
+              y="{{ abox.y }}"
+              width="{{ abox.width }}"
+              height="{{ abox.height }}"
+            />
+            <text class="archive-label" x="{{ abox.label_x }}" y="{{ abox.label_y }}">{{ abox.map_id }}</text>
+            {% endfor %}
+          </g>
+
+          <g id="map-center-crosshair" aria-label="Current center crosshair">
+            <circle class="crosshair-ring" cx="{{ center_svg_x }}" cy="{{ center_svg_y }}" r="10" />
+            <line class="crosshair-line" x1="{{ center_cross_x1 }}" y1="{{ center_svg_y }}" x2="{{ center_cross_x2 }}" y2="{{ center_svg_y }}" />
+            <line class="crosshair-line" x1="{{ center_svg_x }}" y1="{{ center_cross_y1 }}" x2="{{ center_svg_x }}" y2="{{ center_cross_y2 }}" />
+          </g>
+
+          <g id="map-pins" aria-label="Gazetteer place pins">
+            {% for pin in pins %}
+            <a class="pin-link" href="{{ pin.map_href }}" data-lat="{{ pin.lat }}" data-lon="{{ pin.lon }}" data-title="{{ pin.title }}">
+              <title>{{ pin.title }} ({{ pin.coords_label }}{% if let Some(elev) = pin.elevation_label %}, {{ elev }}{% endif %})</title>
+              {% if pin.is_selected %}
+              <circle class="pin-halo" cx="{{ pin.x }}" cy="{{ pin.y }}" r="11" />
+              <circle class="pin-dot is-selected" cx="{{ pin.x }}" cy="{{ pin.y }}" r="6" />
+              {% else %}
+              <circle class="pin-dot" cx="{{ pin.x }}" cy="{{ pin.y }}" r="5" />
+              {% endif %}
+              {% if pin.show_label %}
+              <text class="pin-label" x="{{ pin.label_x }}" y="{{ pin.label_y }}">{{ pin.short_title }}</text>
+              {% endif %}
+            </a>
+            {% endfor %}
+          </g>
+
+          <g id="map-compass-rose" transform="translate(734, 62)" aria-label="Compass rose">
+            <circle class="compass-ring" cx="0" cy="0" r="24" />
+            <polygon class="compass-north" points="0,-16 4,-2 0,-5 -4,-2" />
+            <polygon class="compass-south" points="0,16 4,2 0,5 -4,2" />
+            <line x1="-12" y1="0" x2="12" y2="0" stroke="var(--border-strong)" stroke-width="1" />
+            <text class="compass-text" x="0" y="-17" text-anchor="middle">N</text>
+            <text class="compass-text" x="0" y="23" text-anchor="middle">S</text>
+            <text class="compass-text" x="17" y="3" text-anchor="middle">E</text>
+            <text class="compass-text" x="-17" y="3" text-anchor="middle">W</text>
+          </g>
+
+          <g id="map-scale-bar" transform="translate(66, 386)" aria-label="Map scale">
+            <rect class="scale-bar-bg" x="-6" y="-12" width="128" height="30" rx="3" />
+            <line class="scale-bar-line" x1="2" y1="6" x2="{{ scale_bar_px }}" y2="6" />
+            <line class="scale-bar-line" x1="2" y1="1" x2="2" y2="10" />
+            <line class="scale-bar-line" x1="{{ scale_bar_px }}" y1="1" x2="{{ scale_bar_px }}" y2="10" />
+            <text class="scale-bar-label" x="2" y="-1">{{ scale_label }}</text>
+          </g>
+        </svg>
+      </div>
+
+      <div class="maps-footer-bar">
+        <span>Zero-JS inline SVG projection &middot; 100% offline, zero external requests.</span>
+        <span id="maps-js-hint">Click any pin or use N/S/E/W/+/- controls to navigate.</span>
+      </div>
+    </section>
+
+    <section aria-labelledby="gazetteer-heading">
+      <div class="section-label" id="gazetteer-heading">
+        Gazetteer Places (<span class="num">{{ places.len() }}</span>)
+      </div>
+
+      {% if places.is_empty() %}
+      <div class="catalog-list">
+        <p class="empty-state">
+          No gazetteer places found{% if !query.is_empty() %} matching &ldquo;{{ query }}&rdquo;{% endif %}.
+          Build a gazetteer pack with <code class="mono">pergamon build maps</code> and place the <code class="mono">.perg</code> (and optional <code class="mono">.perg-map</code>) in <code class="mono">packs/</code>.
+        </p>
+      </div>
+      {% else %}
+      <div class="catalog-list">
+        {% for p in places %}
+        <article class="catalog-item{% if p.is_selected %} place-item-selected{% endif %}">
+          <div class="catalog-meta">
+            <span>{{ p.coords_label }}</span>
+            {% if let Some(elev) = p.elevation_label %}
+            <span>&middot;</span>
+            <span>Elev {{ elev }}</span>
+            {% endif %}
+            {% if let Some(fc) = p.feature_label %}
+            <span>&middot;</span>
+            <span>{{ fc }}</span>
+            {% endif %}
+            {% if let Some(country) = p.country %}
+            <span>&middot;</span>
+            <span>{{ country }}</span>
+            {% endif %}
+            {% if let Some(pop) = p.population %}
+            <span>&middot;</span>
+            <span>Pop {{ pop }}</span>
+            {% endif %}
+            <span>&middot;</span>
+            <span>{{ p.pack_title }}</span>
+          </div>
+
+          <h2 class="catalog-title">
+            <a href="{{ p.read_href }}">{{ p.title }}</a>
+          </h2>
+
+          {% if !p.summary.is_empty() %}
+          <p class="catalog-excerpt">{{ p.summary }}</p>
+          {% endif %}
+
+          <div class="place-actions">
+            <a class="btn btn-sm btn-primary" href="{{ p.map_href }}">Center on Map</a>
+            <a class="btn btn-sm" href="{{ p.read_href }}">Place Dossier</a>
+            {% for w in p.wiki_links %}
+            <a class="pill" href="{{ w.href }}">{{ w.source }}: {{ w.title }}</a>
+            {% endfor %}
+          </div>
+        </article>
+        {% endfor %}
+      </div>
+      {% endif %}
+    </section>
+  </div>
+</div>
+
+<script>
+(function () {
+  var wrap = document.getElementById("maps-viewport");
+  var svg = document.getElementById("offline-map-svg");
+  var cursorOut = document.getElementById("map-cursor-readout");
+  var hintOut = document.getElementById("maps-js-hint");
+  if (!wrap || !svg) return;
+
+  var PLOT_X = 52;
+  var PLOT_Y = 24;
+  var PLOT_W = 720;
+  var PLOT_H = 396;
+  var minLon = parseFloat(wrap.getAttribute("data-min-lon") || "-180");
+  var maxLon = parseFloat(wrap.getAttribute("data-max-lon") || "180");
+  var minLat = parseFloat(wrap.getAttribute("data-min-lat") || "-85");
+  var maxLat = parseFloat(wrap.getAttribute("data-max-lat") || "85");
+  var centerLat = parseFloat(wrap.getAttribute("data-center-lat") || "0");
+  var centerLon = parseFloat(wrap.getAttribute("data-center-lon") || "0");
+  var zoom = parseInt(wrap.getAttribute("data-zoom") || "2", 10);
+  var query = wrap.getAttribute("data-query") || "";
+
+  function clamp(v, lo, hi) {
+    return Math.max(lo, Math.min(hi, v));
+  }
+
+  function clientToLatLon(clientX, clientY) {
+    var rect = svg.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    var sx = ((clientX - rect.left) / rect.width) * 800;
+    var sy = ((clientY - rect.top) / rect.height) * 460;
+    if (sx < PLOT_X || sx > PLOT_X + PLOT_W || sy < PLOT_Y || sy > PLOT_Y + PLOT_H) {
+      return null;
+    }
+    var fx = (sx - PLOT_X) / PLOT_W;
+    var fy = (sy - PLOT_Y) / PLOT_H;
+    return {
+      lat: clamp(maxLat - fy * (maxLat - minLat), -90, 90),
+      lon: clamp(minLon + fx * (maxLon - minLon), -180, 180)
+    };
+  }
+
+  function navigateTo(lat, lon, z) {
+    var params = new URLSearchParams();
+    if (query) params.set("q", query);
+    params.set("lat", clamp(lat, -90, 90).toFixed(5));
+    params.set("lon", clamp(lon, -180, 180).toFixed(5));
+    params.set("z", String(clamp(z, 0, 18)));
+    window.location.href = "/maps?" + params.toString();
+  }
+
+  if (hintOut) {
+    hintOut.textContent = "Drag to pan, scroll to zoom, or hover for live WGS-84 coordinates (offline).";
+  }
+
+  var dragging = false;
+  var moved = false;
+  var startX = 0;
+  var startY = 0;
+
+  svg.addEventListener("pointermove", function (ev) {
+    var pt = clientToLatLon(ev.clientX, ev.clientY);
+    if (pt && cursorOut) {
+      cursorOut.textContent = "Cursor: " + pt.lat.toFixed(5) + ", " + pt.lon.toFixed(5);
+    }
+    if (dragging) {
+      var dx = ev.clientX - startX;
+      var dy = ev.clientY - startY;
+      if (Math.hypot(dx, dy) > 6) {
+        moved = true;
+        svg.style.cursor = "grabbing";
+      }
+    }
+  });
+
+  svg.addEventListener("pointerdown", function (ev) {
+    if (ev.button !== 0) return;
+    if (ev.target && ev.target.closest && ev.target.closest("a.pin-link")) return;
+    dragging = true;
+    moved = false;
+    startX = ev.clientX;
+    startY = ev.clientY;
+  });
+
+  window.addEventListener("pointerup", function (ev) {
+    if (!dragging) return;
+    dragging = false;
+    svg.style.cursor = "";
+    if (!moved) return;
+    var rect = svg.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    var dxSvg = ((ev.clientX - startX) / rect.width) * 800;
+    var dySvg = ((ev.clientY - startY) / rect.height) * 460;
+    var dLon = -(dxSvg / PLOT_W) * (maxLon - minLon);
+    var dLat = (dySvg / PLOT_H) * (maxLat - minLat);
+    navigateTo(centerLat + dLat, centerLon + dLon, zoom);
+  });
+
+  svg.addEventListener("wheel", function (ev) {
+    ev.preventDefault();
+    var pt = clientToLatLon(ev.clientX, ev.clientY);
+    var nextZ = ev.deltaY < 0 ? Math.min(18, zoom + 1) : Math.max(0, zoom - 1);
+    if (nextZ === zoom) return;
+    if (pt) {
+      navigateTo(pt.lat, pt.lon, nextZ);
+    } else {
+      navigateTo(centerLat, centerLon, nextZ);
+    }
+  }, { passive: false });
+
+  // Probe local PMTiles archives with HTTP Range bytes=0-126 (zero external requests).
+  var cards = document.querySelectorAll(".map-archive-card[data-tile-url]");
+  cards.forEach(function (card) {
+    var tileUrl = card.getAttribute("data-tile-url");
+    var badge = card.querySelector("[data-range-status]");
+    if (!tileUrl || !badge || typeof fetch !== "function") return;
+    fetch(tileUrl, { headers: { Range: "bytes=0-126" } })
+      .then(function (resp) {
+        if (resp.status !== 206) {
+          throw new Error("HTTP " + resp.status);
+        }
+        return resp.arrayBuffer();
+      })
+      .then(function (buf) {
+        var bytes = new Uint8Array(buf);
+        var magicOk = bytes.length >= 8 &&
+          bytes[0] === 80 && bytes[1] === 77 && bytes[2] === 84 &&
+          bytes[3] === 105 && bytes[4] === 108 && bytes[5] === 101 &&
+          bytes[6] === 115 && bytes[7] === 3;
+        if (magicOk) {
+          badge.textContent = "PMTiles v3 · HTTP 206 Ready";
+        }
+      })
+      .catch(function () {
+        // Keep server-verified status badge on probe failure.
+      });
+  });
+})();
+</script>
+{% endblock %}

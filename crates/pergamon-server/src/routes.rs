@@ -18,7 +18,7 @@ use pergamon_core::error::PergamonError;
 use pergamon_core::library::LibraryDb;
 use pergamon_core::library::annotations::{Annotation, apply_inline_highlights};
 use pergamon_core::library::bookmarks::JumpBackInItem;
-use pergamon_core::pack::types::DocumentRecord;
+use pergamon_core::pack::types::{DocType, DocumentRecord};
 use pergamon_core::taxonomy::{CIVILIZATION_PILLARS, find_pillar};
 
 use crate::registry::{MountedPack, PackRegistry};
@@ -62,6 +62,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(wiki_routes::router())
         .merge(upload_routes::router())
         .merge(crate::sync_routes::router())
+        .merge(crate::media_routes::router())
+        .merge(crate::maps_routes::router())
         .with_state(state)
 }
 
@@ -163,7 +165,11 @@ impl From<FederatedHit> for DocCardView {
 
 impl DocCardView {
     fn from_record(pack: &MountedPack, doc: DocumentRecord) -> Self {
-        let href = format!("/read/{}/{}", pack.pack_id, doc.slug);
+        let href = if doc.doc_type == DocType::Video {
+            format!("/video/{}/{}", pack.pack_id, doc.slug)
+        } else {
+            format!("/read/{}/{}", pack.pack_id, doc.slug)
+        };
         Self {
             pack_id: pack.pack_id.clone(),
             pack_title: pack.reader.meta().title.clone(),
@@ -522,6 +528,10 @@ async fn read_handler(
         Err(err) => return internal_error_response(&err),
     };
 
+    if doc.doc_type == DocType::Video {
+        return Redirect::to(&format!("/video/{pack_id}/{slug}")).into_response();
+    }
+
     let body_bytes = match pack.reader.read_document_body(&doc) {
         Ok(bytes) => bytes,
         Err(err) => return internal_error_response(&err),
@@ -678,6 +688,10 @@ async fn export_handler(
         Err(PergamonError::NotFound(_)) => return not_found_response("Document not found"),
         Err(err) => return internal_error_response(&err),
     };
+
+    if doc.doc_type == DocType::Video {
+        return Redirect::to(&format!("/video/{pack_id}/{slug}")).into_response();
+    }
 
     let body_bytes = match pack.reader.read_document_body(&doc) {
         Ok(bytes) => bytes,
@@ -2085,6 +2099,71 @@ mod tests {
         assert!(upload_html.contains(&format!("href=\"{upload_loc}\"")));
         assert!(!upload_html.contains(&format!("href=\"{wiki_loc}\"")));
         assert!(!upload_html.contains("href=\"/read/med-pack/wound-irrigation\""));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn maps_route_is_mounted_and_video_read_redirects() {
+        let guard = TempDirGuard::new("maps_and_video_routing");
+        let pack_path = guard.path.join("01-video.perg");
+        let meta = PackMetaInput {
+            pack_id: "vid-pack".to_owned(),
+            title: "Field Videos".to_owned(),
+            description: "Video routing test pack".to_owned(),
+            source_url: "https://example.org/videos".to_owned(),
+            license: "CC0-1.0".to_owned(),
+            language: "en".to_owned(),
+            media_tier: MediaTier::Standard,
+            created_at: "2026-12-13T00:00:00Z".to_owned(),
+        };
+        let mut writer = PackWriter::create(
+            &pack_path,
+            meta,
+            SolidBlockConfig {
+                target_block_bytes: 2048,
+                compression_level: 3,
+                train_dict: false,
+                dict_max_bytes: 0,
+            },
+        )
+        .expect("create video pack");
+        writer.add_document(DocumentInput {
+            slug: "solar-still-demo".to_owned(),
+            parent_slug: None,
+            doc_type: DocType::Video,
+            title: "Solar Still Demo".to_owned(),
+            subtitle: None,
+            author: Some("Archivist".to_owned()),
+            published_year: Some(2026),
+            language: "en".to_owned(),
+            summary: Some("Video demonstration of building a solar still.".to_owned()),
+            content_format: ContentFormat::Html,
+            body: b"<p>Solar still transcript.</p>".to_vec(),
+            plain_text: "Solar still transcript.".to_owned(),
+            toc_json: None,
+            metadata_json: None,
+            word_count: 3,
+            taxonomy: vec!["water".to_owned()],
+        });
+        writer.finish().expect("finish video pack");
+
+        let (addr, server_task) = spawn_test_server(&guard.path).await;
+
+        let maps_resp = send_http(addr, "GET /maps HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert_eq!(maps_resp.status, 200);
+        assert!(maps_resp.body_str().contains("Offline Maps"));
+
+        let read_video = send_http(
+            addr,
+            "GET /read/vid-pack/solar-still-demo HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(read_video.status, 303);
+        assert_eq!(
+            read_video.header("location"),
+            Some("/video/vid-pack/solar-still-demo")
+        );
 
         server_task.abort();
     }
