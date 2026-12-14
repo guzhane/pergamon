@@ -213,12 +213,13 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 
 ### `[x]` PGM-310 — Unified Page Layout, Short Primary Nav & Shared Page Header
 - **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-304`
-- **Scope**: Give every page one outer width and one header pattern (SPEC §11 "Layout & Navigation Conventions"): shared `--page-max` / `--measure` / `--text-max` width tokens for the top bar and all page shells, a centred top-bar search, a primary nav limited to Library / Field Notes / Maps (+ Keeper), utility links (Upload, Bookmarks, Notes, Profiles, System) in the menu, a zero-JS collapsed menu below 720px, breadcrumb + `page-head` + `page-actions` on every non-home page, and a versioned stylesheet URL.
+- **Scope**: Give every page one outer width and one header pattern (SPEC §11 "Layout & Navigation Conventions"): shared `--page-max` / `--measure` / `--text-max` width tokens for the top bar and all page shells, a centred top-bar search, a primary nav limited to Library / Field Notes / Maps (+ Keeper), utility links (Upload, Bookmarks, Notes, Profiles, System) in the menu, a zero-JS collapsed menu below 720px, breadcrumb + `page-head` + `page-actions` on every non-home page, one shared sidebar layout (`.ws-shell` / `.ws-sidebar`) for Search, Reader, Maps, and Keeper, and a versioned stylesheet URL.
 - **Acceptance Criteria**:
   - The logo, top-bar edges, and page content share the same left/right edges on every page; no template hardcodes a shell width.
   - The top-bar search box sits on the page centre line at desktop widths and fills the bar on phones.
   - At 390px wide nothing in the top bar overflows; every primary destination is reachable from the labelled "Menu" button with JS disabled.
   - Single-column list and form pages keep body text to roughly 120 characters per line or fewer.
+  - Keeper and Maps are visually the same kind of page: same sidebar, same breadcrumb and title row, same outer width.
   - Renders cleanly in Archival Light, Night, and E-Ink themes; print output is unchanged.
 
 ### `[ ]` PGM-311 — Shared Stylesheet for Keeper, Maps & Video Pages

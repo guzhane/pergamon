@@ -267,15 +267,25 @@ mod tests {
 
     #[test]
     fn page_templates_do_not_hardcode_shell_widths() {
-        // Page-local <style> blocks must size their outer shell from the shared token.
+        // Sidebar pages must sit in the shared workspace shell rather than a page-local one,
+        // so their sidebar and outer width match each other.
         for (name, template) in [
+            ("search.html", include_str!("../templates/search.html")),
+            ("read.html", include_str!("../templates/read.html")),
+            ("maps.html", include_str!("../templates/maps.html")),
             ("keeper.html", include_str!("../templates/keeper.html")),
-            ("video.html", include_str!("../templates/video.html")),
         ] {
             assert!(
-                template.contains("max-width: var(--page-max);"),
-                "{name} shell must use --page-max"
+                template.contains("class=\"ws-shell") && template.contains("class=\"ws-sidebar\""),
+                "{name} must use the shared .ws-shell / .ws-sidebar layout"
             );
+        }
+        let video = include_str!("../templates/video.html");
+        assert!(video.contains("max-width: var(--page-max);"));
+        for (name, template) in [
+            ("keeper.html", include_str!("../templates/keeper.html")),
+            ("video.html", video),
+        ] {
             for legacy in [
                 "max-width: 1080px",
                 "max-width: 1180px",
