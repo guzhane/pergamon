@@ -366,7 +366,7 @@ body.is-home .top-search {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   padding: 3px;
-  margin-bottom: 10px;
+  margin-bottom: 2px;
 }
 
 .theme-opt {
@@ -413,7 +413,8 @@ body.is-home .top-search {
 
 /* Primary links repeated inside the menu; only shown once the top nav collapses. */
 .menu-nav-mobile { display: none; }
-.menu-label { display: none; font-size: 0.8125rem; font-weight: 600; }
+.menu-btn { width: auto; padding: 0 11px; gap: 7px; }
+.menu-label { font-size: 0.8125rem; font-weight: 600; }
 .dropdown-meta {
   font-family: var(--font-mono);
   font-size: 0.75rem;
@@ -1360,9 +1361,6 @@ body.theme-eink .wiki-diff-removed {
   .topbar-inner { grid-template-columns: auto minmax(0, 1fr) auto; }
   .nav-desktop { display: none; }
   .menu-nav-mobile { display: block; }
-  .settings-wrap > .icon-btn { width: auto; padding: 0 10px; gap: 6px; }
-  .menu-label { display: inline; }
-  .menu-nav-mobile > .dropdown-divider:first-child { margin-top: 0; }
   body.is-home .brand-name { display: inline; }
 }
 
