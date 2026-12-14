@@ -6,3 +6,4 @@ pub mod schema;
 pub mod types;
 pub mod verify;
 pub mod writer;
+pub mod zdb;
