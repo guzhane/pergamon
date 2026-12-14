@@ -85,33 +85,50 @@ A release passes Pi 3 resource verification when all of the following hold under
 
 ---
 
-## 5. Tiered Compression Profiles & `.perg.zdb` VFS Serving
+## 5. Unified `.perg` Auto-Optimization & Compression Profiles
 
-Pergamon supports three solid-block compression profiles plus an optional `.perg.zdb` container format so deployments can trade build time and read CPU against on-disk storage density without giving up offline search or Pi 3 memory bounds:
+Pergamon uses a **single unified `.perg` format** so end users never have to choose between `.perg` and `.perg.zdb` files. By default, `pergamon build` and `pergamon repack` automatically evaluate random-access 64 KiB Zstd page compression (`PERGZDB1`, served via Pergamon's read-only SQLite VFS with a strictly bounded `<= 1 MiB` per-handle chunk LRU and BLAKE3 integrity checks):
 
-| Tier / Format | Solid Block Size | Codec & Level | Zstd Dictionary | FTS5 Detail | SQLite Page / Layout | Best Used For |
-| --- | ---: | --- | ---: | --- | --- | --- |
-| `fast` *(default `.perg`)* | 128 KiB | Zstd L19 | 112 KiB | `detail=full` | `page_size=16K` + `VACUUM` | Default Raspberry Pi Zero / Pi 3 serving: instant random reads, full FTS5 phrase queries, and direct `sqlite3` + `zstd` extractability. |
-| `compact` (`.perg`) | 512 KiB | Zstd L22 | 256 KiB | `detail=column` | `page_size=16K` + `VACUUM` | Denser SD/flash storage while keeping fast Zstd decompression and BM25 / column-filtered search (~40–60% smaller FTS5 index). |
-| `archive` (`.perg`) | 2 MiB | LZMA2 / XZ L6 | None (disabled) | `detail=column` | `page_size=16K` + `VACUUM` | Maximum solid-block compression for long-term archival or large text corpora where slightly slower block reads are acceptable (extractable with `sqlite3` + `xz`). |
-| `.perg.zdb` *(optional VFS wrapper)* | Any profile above | 64 KiB Zstd-paged container (L19 default) | Per underlying `.perg` | Per underlying `.perg` | Read-only SQLite VFS (`<= 1 MiB` per-handle chunk LRU, BLAKE3-verified) | Compressing the entire SQLite file—including the FTS5 index, `documents` metadata, and B-trees—in place and serving directly with zero unpacking to disk. |
+- If Zstd page compression saves **`>= 10%`** on disk (typical for text- and FTS5-heavy packs), Pergamon wraps the `.perg` file in place automatically while keeping the `.perg` filename.
+- If savings are **`< 10%`** (e.g., media-heavy packs dominated by already-compressed images/videos), Pergamon keeps the `.perg` file as a plain SQLite database automatically.
+- Legacy `.perg.zdb` files remain silently supported for backwards compatibility.
 
-### Choosing a Tier & Repacking In Place
+### Exporting a Raw SQLite Copy (50-Year Recovery)
 
-- **`fast`**: Recommended default for Pi Zero 2W and Pi 3 nodes when you want the lowest read latency and exact phrase search (`"water purification"`).
-- **`compact` / `archive`**: Use when fitting large corpora onto constrained SD cards or USB flash drives. Switching from `detail=full` to `detail=column` (or `detail=none`) shrinks the FTS5 inverted index significantly while preserving standard keyword and BM25 ranking.
-- **`.perg.zdb`**: Wraps any `.perg` pack in a random-access, 64 KiB Zstd-paged SQLite VFS container (`PERGZDB1`) with a strictly bounded `<= 1 MiB` (16-chunk) per-handle LRU cache so Pi 3 stays well under its `< 64 MiB` RSS budget. Because `.perg.zdb` compresses the FTS5 tables and SQLite B-trees themselves, it yields substantial additional savings on top of `fast`, `compact`, or `archive` while remaining losslessly convertible back to a plain `.perg` file.
-
-Existing packs can be re-compressed in place without rebuilding from raw upstream dumps using `pergamon repack` and `pergamon pack-zdb` / `pergamon unpack-zdb`:
+Regardless of whether a `.perg` pack is stored as plain SQLite or Zstd-paged internally, you can always obtain a standard SQLite file in one command for standalone `sqlite3` inspection:
 
 ```bash
-# Re-compress an existing pack to compact or archive profile (in place or to a new file)
-pergamon repack --input pack.perg --output pack-compact.perg --profile compact
-pergamon repack --input pack.perg --in-place --profile archive --zdb
+pergamon export-sqlite --input pack.perg --output pack.sqlite
+```
 
-# Wrap or unwrap a .perg pack as a .perg.zdb read-only VFS container
-pergamon pack-zdb --input pack.perg --output pack.perg.zdb
-pergamon unpack-zdb --input pack.perg.zdb --output pack.perg
+For long-term offline durability, the turnkey appliance image ([`deploy/appliance/cloud-init.yaml`](../deploy/appliance/cloud-init.yaml)) bundles `sqlite3`, `zstd`, and `xz-utils` out of the box so any `.perg` pack can be inspected or recovered without network access.
+
+### Optional Power-User Controls (`--compression-profile`, `--fts-detail`, `--no-zdb`)
+
+Most deployments can rely on the default `fast` profile with automatic `.perg` optimization. When tuning for constrained SD/flash storage or specialized archival workflows, Pergamon exposes three solid-block compression profiles and optional overrides:
+
+| Profile | Solid Block Size | Codec & Level | Zstd Dictionary | Default FTS5 Detail | SQLite Page / Layout | Best Used For |
+| --- | ---: | --- | ---: | --- | --- | --- |
+| `fast` *(default)* | 128 KiB | Zstd L19 | 112 KiB | `detail=full` | `page_size=16K` + `VACUUM` | Default Raspberry Pi Zero / Pi 3 serving: instant random reads and full FTS5 phrase queries (`"water purification"`). |
+| `compact` | 512 KiB | Zstd L22 | 256 KiB | `detail=column` | `page_size=16K` + `VACUUM` | Denser SD/flash storage while keeping fast Zstd decompression and BM25 / column-filtered search (~40–60% smaller FTS5 index). |
+| `archive` | 2 MiB | LZMA2 / XZ L6 | None (disabled) | `detail=column` | `page_size=16K` + `VACUUM` | Maximum solid-block compression for long-term archival or large text corpora where slightly slower block reads are acceptable (extractable with `sqlite3` + `xz`). |
+
+Power-user flags supported on `pergamon build` and `pergamon repack`:
+
+- `--compression-profile <fast|compact|archive>` (or `--profile` on `repack`): select the solid-block compression tier.
+- `--fts-detail <full|column|none>`: override the FTS5 inverted index detail level independently of the compression profile.
+- `--no-zdb`: disable automatic Zstd page wrapping and always emit a plain SQLite `.perg` file (useful for direct `sqlite3` workflows or baseline benchmarking).
+- `--zdb`: force unconditional Zstd page wrapping even when savings are below 10%.
+
+Existing packs can be re-compressed in place without rebuilding from raw upstream dumps while keeping their `.perg` filename:
+
+```bash
+# Re-compress an existing pack to compact or archive profile (auto-optimizes .perg in place)
+pergamon repack --input pack.perg --output pack-compact.perg --profile compact
+pergamon repack --input pack.perg --in-place --profile archive
+
+# Emit a plain SQLite .perg baseline (skip automatic Zstd page wrapping)
+pergamon repack --input pack.perg --output pack-plain.perg --profile fast --no-zdb
 ```
 
 ---
@@ -123,7 +140,7 @@ pergamon unpack-zdb --input pack.perg.zdb --output pack.perg
 ```bash
 bash scripts/benchmark_corpus.sh
 
-# Optional: also compare fast vs compact vs archive vs .perg.zdb file sizes
+# Optional: also compare fast/compact/archive plain SQLite vs auto-optimal .perg file sizes
 BENCH_COMPARE_PROFILES=1 bash scripts/benchmark_corpus.sh
 ```
 

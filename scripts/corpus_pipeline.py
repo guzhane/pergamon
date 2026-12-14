@@ -4183,11 +4183,22 @@ def print_status(ctx: PipelineContext) -> None:
     models = sorted(ctx.models_dir.glob("*.gguf")) if ctx.models_dir.is_dir() else []
 
     total_docs = 0
+    compressed_packs = 0
     total_pack_bytes = 0
     print(f"  Packs directory : {ctx.packs_dir} ({len(packs)} .perg packs, {len(maps)} .perg-map maps)")
     for pf in packs:
         sz = pf.stat().st_size
         total_pack_bytes += sz
+        is_zdb = False
+        try:
+            with pf.open("rb") as fh:
+                is_zdb = fh.read(10) == b"PERGZDB1\x00\x01"
+        except OSError:
+            pass
+        if is_zdb:
+            compressed_packs += 1
+            print(f"    - {pf.name:44s} | {'(compressed)':>14s} | {fmt_bytes(sz):>10s}")
+            continue
         docs = 0
         try:
             with sqlite3.connect(f"file:{pf}?mode=ro", uri=True) as conn:
@@ -4208,7 +4219,19 @@ def print_status(ctx: PipelineContext) -> None:
         print(f"    - {gm.name:44s} | {sidecar:>14s} | {fmt_bytes(gm.stat().st_size):>10s}")
 
     cfg_file = ctx.dest_dir / "pergamon.toml"
-    print(f"\n  Total indexed documents : {total_docs:,}")
+    if compressed_packs:
+        if total_docs > 0:
+            print(
+                f"\n  Total indexed documents : {total_docs:,} "
+                f"(+ {compressed_packs} compressed .perg pack(s))"
+            )
+        else:
+            print(
+                f"\n  Total indexed documents : ({compressed_packs} compressed .perg pack(s); "
+                "use `pergamon export-sqlite` to inspect directly)"
+            )
+    else:
+        print(f"\n  Total indexed documents : {total_docs:,}")
     print(f"  Total packs + maps size : {fmt_bytes(total_pack_bytes + sum(m.stat().st_size for m in maps))}")
     print(f"  Total AI models size    : {fmt_bytes(total_model_bytes)}")
     print(f"  Config file             : {cfg_file} ({'READY' if cfg_file.is_file() else 'written in Part 8'})")

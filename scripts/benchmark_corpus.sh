@@ -550,12 +550,15 @@ python3 - \
     "${MAX_READ_P95_MS}" \
     "${MAX_CONCURRENT_P95_MS}" \
     "${CONCURRENT_WORKERS}" \
-    "${CONCURRENT_REQS_PER_WORKER}" <<'PYEOF'
+    "${CONCURRENT_REQS_PER_WORKER}" \
+    "${PERGAMON_BIN}" <<'PYEOF'
 import concurrent.futures
 import os
 import platform
 import sqlite3
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -573,6 +576,7 @@ max_read_p95_ms = float(sys.argv[10])
 max_concurrent_p95_ms = float(sys.argv[11])
 concurrent_workers = int(sys.argv[12])
 concurrent_reqs_per_worker = int(sys.argv[13])
+pergamon_bin = sys.argv[14]
 
 base_url = f"http://127.0.0.1:{port}"
 
@@ -643,16 +647,33 @@ pack_files = [
 
 pack_stats = []
 read_targets: list[tuple[str, str]] = []
-for pack_id, src_path, perg_path in pack_files:
-    raw_bytes = path_size_bytes(src_path)
-    perg_bytes = path_size_bytes(perg_path)
-    ratio = raw_bytes / perg_bytes if perg_bytes > 0 else 0.0
-    with sqlite3.connect(f"file:{perg_path}?mode=ro", uri=True) as conn:
-        doc_count = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
-        slugs = [row[0] for row in conn.execute("SELECT slug FROM documents ORDER BY doc_id LIMIT 20")]
-    pack_stats.append((pack_id, doc_count, raw_bytes, perg_bytes, ratio))
-    for slug in slugs:
-        read_targets.append((pack_id, slug))
+with tempfile.TemporaryDirectory(prefix="pergamon-inspect-") as inspect_dir:
+    for pack_id, src_path, perg_path in pack_files:
+        raw_bytes = path_size_bytes(src_path)
+        perg_bytes = path_size_bytes(perg_path)
+        ratio = raw_bytes / perg_bytes if perg_bytes > 0 else 0.0
+        sqlite_path = perg_path
+        with open(perg_path, "rb") as fh:
+            is_zdb = fh.read(10) == b"PERGZDB1\x00\x01"
+        if is_zdb:
+            sqlite_path = os.path.join(inspect_dir, f"{pack_id}.sqlite")
+            export_res = subprocess.run(
+                [pergamon_bin, "export-sqlite", "--input", perg_path, "--output", sqlite_path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if export_res.returncode != 0:
+                subprocess.run(
+                    [pergamon_bin, "unpack-zdb", "--input", perg_path, "--output", sqlite_path],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                )
+        with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
+            doc_count = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+            slugs = [row[0] for row in conn.execute("SELECT slug FROM documents ORDER BY doc_id LIMIT 20")]
+        pack_stats.append((pack_id, doc_count, raw_bytes, perg_bytes, ratio))
+        for slug in slugs:
+            read_targets.append((pack_id, slug))
 
 # Select exactly 50 read targets round-robin across packs
 selected_reads: list[tuple[str, str]] = []
@@ -812,9 +833,10 @@ if failures:
 print("PASS: All packs verified, RSS budget satisfied, and sequential + concurrent p95 latency budgets met.")
 PYEOF
 
-# 6. Optional tiered compression profile & .perg.zdb size comparison
+# 6. Optional tiered compression profile & unified .perg auto-optimization size comparison
 if [[ "${BENCH_COMPARE_PROFILES}" == "1" ]]; then
-    if "${PERGAMON_BIN}" repack --help >/dev/null 2>&1 && "${PERGAMON_BIN}" pack-zdb --help >/dev/null 2>&1; then
+    REPACK_HELP="$("${PERGAMON_BIN}" repack --help 2>&1 || true)"
+    if [[ -n "${REPACK_HELP}" ]] && grep -Fq -- "--no-zdb" <<<"${REPACK_HELP}" && grep -Fq -- "--zdb" <<<"${REPACK_HELP}"; then
         echo "==> Running tiered compression profile comparison (BENCH_COMPARE_PROFILES=1)..."
         COMPARE_DIR="${WORK_DIR}/profile-compare"
         mkdir -p "${COMPARE_DIR}"
@@ -822,29 +844,53 @@ if [[ "${BENCH_COMPARE_PROFILES}" == "1" ]]; then
 
         "${PERGAMON_BIN}" repack \
             --input "${COMPARE_SRC}" \
-            --output "${COMPARE_DIR}/gutenberg-compact.perg" \
-            --profile compact >/dev/null
+            --output "${COMPARE_DIR}/gutenberg-fast-plain.perg" \
+            --profile fast \
+            --no-zdb >/dev/null
         "${PERGAMON_BIN}" repack \
             --input "${COMPARE_SRC}" \
-            --output "${COMPARE_DIR}/gutenberg-archive.perg" \
-            --profile archive >/dev/null
-        "${PERGAMON_BIN}" pack-zdb \
+            --output "${COMPARE_DIR}/gutenberg-compact-plain.perg" \
+            --profile compact \
+            --no-zdb >/dev/null
+        "${PERGAMON_BIN}" repack \
             --input "${COMPARE_SRC}" \
-            --output "${COMPARE_DIR}/gutenberg-fast.perg.zdb" >/dev/null
-        "${PERGAMON_BIN}" pack-zdb \
-            --input "${COMPARE_DIR}/gutenberg-compact.perg" \
-            --output "${COMPARE_DIR}/gutenberg-compact.perg.zdb" >/dev/null
+            --output "${COMPARE_DIR}/gutenberg-archive-plain.perg" \
+            --profile archive \
+            --no-zdb >/dev/null
+        "${PERGAMON_BIN}" repack \
+            --input "${COMPARE_SRC}" \
+            --output "${COMPARE_DIR}/gutenberg-fast-opt.perg" \
+            --profile fast \
+            --zdb >/dev/null
+        "${PERGAMON_BIN}" repack \
+            --input "${COMPARE_SRC}" \
+            --output "${COMPARE_DIR}/gutenberg-compact-opt.perg" \
+            --profile compact \
+            --zdb >/dev/null
+        "${PERGAMON_BIN}" repack \
+            --input "${COMPARE_SRC}" \
+            --output "${COMPARE_DIR}/gutenberg-archive-opt.perg" \
+            --profile archive \
+            --zdb >/dev/null
 
         python3 - \
-            "${COMPARE_SRC}" \
-            "${COMPARE_DIR}/gutenberg-compact.perg" \
-            "${COMPARE_DIR}/gutenberg-archive.perg" \
-            "${COMPARE_DIR}/gutenberg-fast.perg.zdb" \
-            "${COMPARE_DIR}/gutenberg-compact.perg.zdb" <<'PYEOF'
+            "${COMPARE_DIR}/gutenberg-fast-plain.perg" \
+            "${COMPARE_DIR}/gutenberg-compact-plain.perg" \
+            "${COMPARE_DIR}/gutenberg-archive-plain.perg" \
+            "${COMPARE_DIR}/gutenberg-fast-opt.perg" \
+            "${COMPARE_DIR}/gutenberg-compact-opt.perg" \
+            "${COMPARE_DIR}/gutenberg-archive-opt.perg" <<'PYEOF'
 import os
 import sys
 
-fast_path, compact_path, archive_path, fast_zdb_path, compact_zdb_path = sys.argv[1:6]
+(
+    fast_plain,
+    compact_plain,
+    archive_plain,
+    fast_opt,
+    compact_opt,
+    archive_opt,
+) = sys.argv[1:7]
 
 def fmt_bytes(n: int) -> str:
     if n >= 1024 * 1024:
@@ -852,28 +898,29 @@ def fmt_bytes(n: int) -> str:
     return f"{n / 1024:.1f} KiB"
 
 rows = [
-    ("`fast` (`.perg`, baseline)", fast_path),
-    ("`compact` (`.perg`)", compact_path),
-    ("`archive` (`.perg`)", archive_path),
-    ("`fast` + `.perg.zdb`", fast_zdb_path),
-    ("`compact` + `.perg.zdb`", compact_zdb_path),
+    ("`fast` plain SQLite (`--no-zdb`, baseline)", fast_plain),
+    ("`compact` plain SQLite (`--no-zdb`)", compact_plain),
+    ("`archive` plain SQLite (`--no-zdb`)", archive_plain),
+    ("`fast` auto-optimal `.perg` (Zstd-paged)", fast_opt),
+    ("`compact` auto-optimal `.perg` (Zstd-paged)", compact_opt),
+    ("`archive` auto-optimal `.perg` (Zstd-paged)", archive_opt),
 ]
 
-baseline = os.path.getsize(fast_path)
+baseline = os.path.getsize(fast_plain)
 
 print()
 print("### 3. Tiered Compression Profile Comparison (`gutenberg-starter`)")
 print()
-print("| Variant | File Size | vs. `fast` `.perg` |")
+print("| Variant | File Size | vs. `fast` plain SQLite |")
 print("| --- | ---: | ---: |")
 for label, path in rows:
     size = os.path.getsize(path)
     delta_pct = ((size - baseline) / baseline * 100.0) if baseline > 0 else 0.0
-    delta_str = "baseline" if path == fast_path else f"{delta_pct:+.1f}%"
+    delta_str = "baseline" if path == fast_plain else f"{delta_pct:+.1f}%"
     print(f"| {label} | {fmt_bytes(size)} | {delta_str} |")
 print()
 PYEOF
     else
-        echo "==> Skipping BENCH_COMPARE_PROFILES=1: pergamon binary does not support repack/pack-zdb."
+        echo "==> Skipping BENCH_COMPARE_PROFILES=1: pergamon binary does not support repack --zdb/--no-zdb."
     fi
 fi

@@ -38,6 +38,10 @@ packages:
   - cage
   - xinit
   - xserver-xorg
+  # Standalone 50-year SQLite/Zstd/XZ inspection and recovery tools for .perg packs
+  - sqlite3
+  - zstd
+  - xz-utils
   # Optional off-grid Ark Hotspot dependencies (only started if no LAN is found)
   - hostapd
   - dnsmasq
