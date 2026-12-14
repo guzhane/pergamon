@@ -1,17 +1,19 @@
 //! Bounded-RAM solid-block `.perg` reader with LRU block caching and FTS5 search.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use lzma_rust2::XzReader;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value};
 
 use crate::error::{PergamonError, Result};
 use crate::pack::schema;
 use crate::pack::types::{
-    BlobEncoding, ContentFormat, DocType, DocumentRecord, PackMeta, SearchHit,
+    BlobEncoding, BlockCodec, ContentFormat, DocType, DocumentRecord, PackMeta, SearchHit,
 };
 pub use crate::pack::types::{MAX_BLOB_RAW_BYTES, MAX_SOLID_BLOCK_RAW_BYTES};
 
@@ -240,11 +242,21 @@ pub fn sanitize_fts_query(raw: &str) -> Option<String> {
     if count == 0 { None } else { Some(out) }
 }
 
+/// Maximum LZMA2/XZ decoder memory limit in KiB (17 MiB: covers the 16 MiB
+/// `MAX_SOLID_BLOCK_RAW_BYTES` bound plus decoder overhead while blocking 32/64 MiB+
+/// XZ header dictionary OOM attacks before allocation to stay within Pi 3 `< 64 MiB` RSS).
+const MAX_LZMA2_DECODER_MEM_KB: u32 = 17 * 1024;
+
+/// Maximum stored compressed byte length permitted for a `solid_blocks.data` cell before
+/// materializing it from SQLite (`MAX_SOLID_BLOCK_RAW_BYTES` + 64 KiB framing headroom).
+const MAX_STORED_SOLID_BLOCK_BYTES: usize = MAX_SOLID_BLOCK_RAW_BYTES + 64 * 1024;
+
 /// Thread-safe, bounded-RAM random-access reader for `.perg` v1 archives.
 pub struct PackReader {
     reader_id: u64,
     meta: PackMeta,
     dicts: HashMap<i64, Vec<u8>>,
+    has_codec_column: bool,
     conn: Mutex<Connection>,
     cache: SharedBlockCache,
 }
@@ -279,12 +291,14 @@ impl PackReader {
         let conn = schema::open_readonly(path, sqlite_cache_kb)?;
         let meta = PackMeta::read_from_conn(&conn)?;
         let dicts = load_dicts(&conn)?;
+        let has_codec_column = schema::has_solid_blocks_codec_column(&conn)?;
         let reader_id = NEXT_READER_ID.fetch_add(1, Ordering::Relaxed);
 
         Ok(Self {
             reader_id,
             meta,
             dicts,
+            has_codec_column,
             conn: Mutex::new(conn),
             cache,
         })
@@ -433,6 +447,27 @@ impl PackReader {
         }
 
         let trimmed = query.trim();
+        if let Some((col, val)) = parse_structured_column_query(trimmed) {
+            match self.execute_fts_match(trimmed, PackSearchFilter::default(), limit) {
+                Ok(hits) => return Ok(hits),
+                Err(PergamonError::Sqlite(_)) => {}
+                Err(err) => return Err(err),
+            }
+
+            if let Some(col_expr) = sanitize_column_fts_query(col, val) {
+                match self.execute_fts_match(&col_expr, PackSearchFilter::default(), limit) {
+                    Ok(hits) => return Ok(hits),
+                    Err(PergamonError::Sqlite(_)) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+
+            let Some(sanitized_val) = sanitize_fts_query(val) else {
+                return Ok(Vec::new());
+            };
+            return self.execute_fts_match(&sanitized_val, PackSearchFilter::default(), limit);
+        }
+
         if is_structured_fts_query(trimmed) {
             match self.execute_fts_match(trimmed, PackSearchFilter::default(), limit) {
                 Ok(hits) => return Ok(hits),
@@ -630,21 +665,55 @@ impl PackReader {
             return Ok(cached);
         }
 
-        let row: Option<(Option<i64>, i64, Vec<u8>)> = {
+        let max_stored_i64 = i64::try_from(MAX_STORED_SOLID_BLOCK_BYTES).unwrap_or(i64::MAX);
+        let row: Option<RawSolidBlockRow> = {
             let conn = self.lock_conn();
-            conn.query_row(
-                "SELECT dict_id, raw_size, data FROM solid_blocks WHERE block_id = ?1",
-                params![block_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?
+            if self.has_codec_column {
+                conn.query_row(
+                    "SELECT dict_id, codec, raw_size, LENGTH(data),
+                            CASE WHEN LENGTH(data) <= ?2 THEN data ELSE NULL END
+                     FROM solid_blocks
+                     WHERE block_id = ?1",
+                    params![block_id, max_stored_i64],
+                    |r| {
+                        Ok(RawSolidBlockRow {
+                            dict_id: r.get(0)?,
+                            codec: r.get(1)?,
+                            raw_size: r.get(2)?,
+                            data_len: r.get(3)?,
+                            data: r.get(4)?,
+                        })
+                    },
+                )
+                .optional()?
+            } else {
+                conn.query_row(
+                    "SELECT dict_id, raw_size, LENGTH(data),
+                            CASE WHEN LENGTH(data) <= ?2 THEN data ELSE NULL END
+                     FROM solid_blocks
+                     WHERE block_id = ?1",
+                    params![block_id, max_stored_i64],
+                    |r| {
+                        Ok(RawSolidBlockRow {
+                            dict_id: r.get(0)?,
+                            codec: "zstd".to_owned(),
+                            raw_size: r.get(1)?,
+                            data_len: r.get(2)?,
+                            data: r.get(3)?,
+                        })
+                    },
+                )
+                .optional()?
+            }
         };
 
-        let (dict_id, raw_size, data) =
+        let raw_row =
             row.ok_or_else(|| PergamonError::NotFound(format!("solid_block {block_id}")))?;
-        let capacity = usize::try_from(raw_size).map_err(|_| {
+        let codec = BlockCodec::from_str(&raw_row.codec)?;
+        let capacity = usize::try_from(raw_row.raw_size).map_err(|_| {
             PergamonError::InvalidPack(format!(
-                "solid_block {block_id} invalid raw_size {raw_size}"
+                "solid_block {block_id} invalid raw_size {}",
+                raw_row.raw_size
             ))
         })?;
         if capacity > MAX_SOLID_BLOCK_RAW_BYTES {
@@ -652,8 +721,17 @@ impl PackReader {
                 "solid_block {block_id} raw_size {capacity} exceeds maximum allowed {MAX_SOLID_BLOCK_RAW_BYTES} bytes"
             )));
         }
+        let Some(data) = raw_row.data else {
+            return Err(PergamonError::InvalidPack(format!(
+                "solid_block {block_id} stored length {} exceeds maximum allowed {MAX_STORED_SOLID_BLOCK_BYTES} bytes",
+                raw_row.data_len
+            )));
+        };
 
-        let raw = decompress_zstd(&data, dict_id, &self.dicts, capacity)?;
+        let raw = match codec {
+            BlockCodec::Zstd => decompress_zstd(&data, raw_row.dict_id, &self.dicts, capacity)?,
+            BlockCodec::Lzma2 => decompress_lzma2(&data, capacity)?,
+        };
         let arc = Arc::new(raw);
         self.cache
             .insert(self.reader_id, block_id, Arc::clone(&arc));
@@ -671,22 +749,59 @@ fn taxon_range_bounds(taxon_slug: &str) -> (String, String) {
     (format!("{taxon_slug}/"), format!("{taxon_slug}0"))
 }
 
+/// Parses a well-formed structured column FTS5 query (`col:value` or `col:"value"`)
+/// targeting one of the real `fts_documents` columns (`title`, `author`, `body_text`, `tags`).
+fn parse_structured_column_query(q: &str) -> Option<(&str, &str)> {
+    const FTS_COLUMNS: [&str; 4] = ["title", "author", "body_text", "tags"];
+
+    let (col, val) = q.split_once(':')?;
+    if !FTS_COLUMNS.contains(&col) || val.is_empty() {
+        return None;
+    }
+    if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        if !inner.is_empty() && !inner.contains('"') && !inner.bytes().any(|b| b.is_ascii_control())
+        {
+            return Some((col, inner));
+        }
+        return None;
+    }
+    if val.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        return Some((col, val));
+    }
+    None
+}
+
+/// Tokenizes `val` into up to [`MAX_FTS_QUERY_TOKENS`] alphanumeric tokens scoped to `col`
+/// (`col:"tok1" col:"tok2" ...`) so multi-token column queries work under `detail=column`
+/// without requiring phrase positions.
+fn sanitize_column_fts_query(col: &str, val: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut count = 0usize;
+    for tok in val.split(|c: char| !c.is_alphanumeric()) {
+        if tok.is_empty() {
+            continue;
+        }
+        if count >= MAX_FTS_QUERY_TOKENS {
+            break;
+        }
+        if count > 0 {
+            out.push(' ');
+        }
+        out.push_str(col);
+        out.push_str(":\"");
+        out.push_str(tok);
+        out.push('"');
+        count += 1;
+    }
+    if count == 0 { None } else { Some(out) }
+}
+
 /// Detects well-formed structured FTS5 queries used by internal callers (`tags:medicine`,
 /// `tags:"energy/electronics"`, or `"tok1" OR "tok2"`). Arbitrary raw user queries like
 /// `C++`, `first-aid`, or `foo:bar` return `false` and go directly through [`sanitize_fts_query`].
 fn is_structured_fts_query(q: &str) -> bool {
-    const FTS_COLUMNS: [&str; 4] = ["title", "author", "body_text", "tags"];
-
-    if let Some((col, val)) = q.split_once(':') {
-        if FTS_COLUMNS.contains(&col) && !val.is_empty() {
-            if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-                return !inner.is_empty()
-                    && !inner.contains('"')
-                    && !inner.bytes().any(|b| b.is_ascii_control());
-            }
-            return val.chars().all(|c| c.is_alphanumeric() || c == '_');
-        }
-        return false;
+    if parse_structured_column_query(q).is_some() {
+        return true;
     }
 
     if q.contains(" OR ") {
@@ -708,6 +823,14 @@ fn is_structured_fts_query(q: &str) -> bool {
     }
 
     false
+}
+
+struct RawSolidBlockRow {
+    dict_id: Option<i64>,
+    codec: String,
+    raw_size: i64,
+    data_len: i64,
+    data: Option<Vec<u8>>,
 }
 
 struct RawAssetRow {
@@ -843,6 +966,56 @@ fn decompress_zstd(
     Ok(decoded)
 }
 
+/// Strictly bounded XZ/LZMA2 solid-block decoder.
+///
+/// Rejects streams that exceed `expected_len` (or [`MAX_SOLID_BLOCK_RAW_BYTES`]),
+/// truncate early, fail XZ CRC64 / footer verification, contain trailing bytes after
+/// the XZ stream, or request an excessive LZMA2 dictionary allocation.
+pub(crate) fn decompress_lzma2(data: &[u8], expected_len: usize) -> Result<Vec<u8>> {
+    if expected_len > MAX_SOLID_BLOCK_RAW_BYTES {
+        return Err(PergamonError::InvalidPack(format!(
+            "lzma2 declared raw_size {expected_len} exceeds maximum allowed {MAX_SOLID_BLOCK_RAW_BYTES} bytes"
+        )));
+    }
+
+    let mut decoder = XzReader::new_mem_limit(data, false, MAX_LZMA2_DECODER_MEM_KB);
+    let mut out = Vec::with_capacity(expected_len.min(64 * 1024));
+    let mut buf = [0u8; 16 * 1024];
+
+    loop {
+        let max_read = (expected_len - out.len()).saturating_add(1).min(buf.len());
+        match decoder.read(&mut buf[..max_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() + n > expected_len {
+                    return Err(PergamonError::InvalidPack(format!(
+                        "lzma2 stream expanded beyond declared raw_size {expected_len} bytes"
+                    )));
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(PergamonError::Compression(err.to_string())),
+        }
+    }
+
+    if !decoder.into_inner().is_empty() {
+        return Err(PergamonError::InvalidPack(
+            "lzma2 stream contains unexpected trailing bytes".to_owned(),
+        ));
+    }
+
+    if out.len() != expected_len {
+        return Err(PergamonError::InvalidPack(format!(
+            "decompressed size mismatch: declared {expected_len} bytes, got {} bytes",
+            out.len()
+        )));
+    }
+
+    out.shrink_to_fit();
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -925,6 +1098,7 @@ mod tests {
             compression_level: 3,
             train_dict: true,
             dict_max_bytes: 16 * 1024,
+            ..SolidBlockConfig::default()
         };
 
         let mut writer = PackWriter::create(path, meta_input, config).expect("create writer");
@@ -1163,6 +1337,7 @@ mod tests {
             compression_level: 3,
             train_dict: false,
             dict_max_bytes: 0,
+            ..SolidBlockConfig::default()
         };
 
         let mut writer =
@@ -1342,6 +1517,7 @@ mod tests {
                 compression_level: 3,
                 train_dict: false,
                 dict_max_bytes: 0,
+                ..SolidBlockConfig::default()
             },
         )
         .expect("create writer");
@@ -1541,5 +1717,530 @@ mod tests {
                 "expected InvalidPack for {asset}, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn fts_detail_full_column_and_none_support_search_and_bm25_ranking() {
+        use crate::pack::types::FtsDetail;
+
+        for detail in [FtsDetail::Full, FtsDetail::Column, FtsDetail::None] {
+            let guard = TempFileGuard::new(&format!("fts_detail_{detail}"));
+            let meta_input = PackMetaInput {
+                pack_id: format!("fts-{detail}"),
+                title: "FTS Detail Test".to_owned(),
+                description: "Tests FTS5 detail levels".to_owned(),
+                source_url: "https://example.org/fts".to_owned(),
+                license: "CC0-1.0".to_owned(),
+                language: "en".to_owned(),
+                media_tier: MediaTier::Text,
+                created_at: "2026-12-13T00:00:00Z".to_owned(),
+            };
+            let config = SolidBlockConfig {
+                target_block_bytes: 4096,
+                compression_level: 3,
+                train_dict: false,
+                dict_max_bytes: 0,
+                fts_detail: detail,
+                ..SolidBlockConfig::default()
+            };
+
+            let mut writer =
+                PackWriter::create(&guard.path, meta_input, config).expect("create writer");
+            writer.add_document(make_doc(
+                "high-relevance",
+                "Water Purification",
+                "Purification removes turbidity. Water purification and boiling ensure safe drinking water.",
+                &["water", "purification"],
+                false,
+            ));
+            writer.add_document(make_doc(
+                "low-relevance",
+                "General Wilderness Field Notes",
+                "Shelter construction, timber framing, knot tying, compass navigation, celestial bearings, \
+                 thermal mass masonry, cordage weaving, foraging safety, stove ventilation, and a brief \
+                 passing mention of purification at the end of this long chapter.",
+                &["shelter"],
+                false,
+            ));
+            for i in 0..4 {
+                writer.add_document(make_doc(
+                    &format!("unrelated-{i}"),
+                    &format!("Timber Joinery Part {i}"),
+                    "Mortise and tenon joinery distributes roof loads cleanly without metal fasteners.",
+                    &["carpentry"],
+                    false,
+                ));
+            }
+            writer.finish().expect("finish pack");
+
+            let report = verify_pack(&guard.path).expect("verify_pack");
+            assert!(
+                report.is_ok(),
+                "detail={detail} verify errors: {:?}",
+                report.errors
+            );
+
+            let reader = PackReader::open(&guard.path, 1024, 2).expect("open reader");
+            let hits = reader.search_fts("purification", 10).expect("search_fts");
+            assert_eq!(hits.len(), 2, "detail={detail} expected 2 hits");
+            assert!(
+                hits[0].score.is_finite() && hits[1].score.is_finite(),
+                "detail={detail} BM25 scores must be finite"
+            );
+            assert!(
+                hits[0].score <= hits[1].score,
+                "detail={detail} BM25 must be ordered ascending"
+            );
+            let slugs: Vec<&str> = hits.iter().map(|h| h.slug.as_str()).collect();
+            assert!(slugs.contains(&"high-relevance"));
+            assert!(slugs.contains(&"low-relevance"));
+            if detail == FtsDetail::Full {
+                assert!(
+                    hits[0].score < hits[1].score,
+                    "detail=full must differentiate BM25 scores: {} vs {}",
+                    hits[0].score,
+                    hits[1].score
+                );
+                assert_eq!(
+                    hits[0].slug, "high-relevance",
+                    "detail=full higher term density doc must rank first"
+                );
+            }
+
+            let filtered = reader
+                .search_fts_filtered(
+                    "purification",
+                    PackSearchFilter {
+                        taxon: Some("water"),
+                        doc_type: None,
+                        language: None,
+                    },
+                    10,
+                )
+                .expect("filtered search");
+            assert_eq!(filtered.len(), 1);
+            assert_eq!(filtered[0].slug, "high-relevance");
+
+            let multi = reader
+                .search_fts("water purification", 10)
+                .expect("multi-term search");
+            assert_eq!(multi.len(), 1);
+            assert_eq!(multi[0].slug, "high-relevance");
+
+            let col_hits = reader
+                .search_fts("tags:\"water/purification\"", 10)
+                .expect("tags:\"water/purification\"");
+            assert_eq!(
+                col_hits.len(),
+                1,
+                "detail={detail} tags:\"water/purification\" must match"
+            );
+            assert_eq!(col_hits[0].slug, "high-relevance");
+
+            if detail != FtsDetail::None {
+                let single_col_hits = reader.search_fts("tags:water", 10).expect("tags:water");
+                assert_eq!(single_col_hits.len(), 1);
+                assert_eq!(single_col_hits[0].slug, "high-relevance");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_v1_schema_without_codec_column_opens_reads_and_verifies() {
+        use crate::pack::verify::{compute_all_table_digests, compute_root_hash};
+
+        let guard = TempFileGuard::new("legacy_v1_no_codec");
+        let raw_body = b"<article><h1>Legacy V1</h1><p>Pure zstd solid block without codec column.</p></article>";
+        let comp_body = zstd::bulk::compress(raw_body, 3).expect("compress legacy block");
+        let block_hash = *blake3::hash(raw_body).as_bytes();
+
+        {
+            let conn = Connection::open(&guard.path).expect("create legacy db");
+            conn.execute_batch(&format!(
+                "PRAGMA page_size = 4096;\n\
+                 PRAGMA application_id = {};\n\
+                 PRAGMA journal_mode = DELETE;\n\
+                 PRAGMA foreign_keys = ON;\n\
+                 CREATE TABLE pack_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);\n\
+                 CREATE TABLE zstd_dicts (dict_id INTEGER PRIMARY KEY, dict BLOB NOT NULL);\n\
+                 CREATE TABLE solid_blocks (\n\
+                     block_id INTEGER PRIMARY KEY,\n\
+                     dict_id  INTEGER REFERENCES zstd_dicts(dict_id),\n\
+                     raw_size INTEGER NOT NULL,\n\
+                     blake3   BLOB NOT NULL,\n\
+                     data     BLOB NOT NULL\n\
+                 );\n\
+                 CREATE TABLE documents (\n\
+                     doc_id         INTEGER PRIMARY KEY,\n\
+                     slug           TEXT NOT NULL UNIQUE,\n\
+                     parent_doc_id  INTEGER,\n\
+                     doc_type       TEXT NOT NULL,\n\
+                     title          TEXT NOT NULL,\n\
+                     subtitle       TEXT,\n\
+                     author         TEXT,\n\
+                     published_year INTEGER,\n\
+                     language       TEXT NOT NULL DEFAULT 'en',\n\
+                     summary        TEXT,\n\
+                     content_format TEXT NOT NULL,\n\
+                     block_id       INTEGER REFERENCES solid_blocks(block_id),\n\
+                     block_offset   INTEGER,\n\
+                     block_length   INTEGER,\n\
+                     toc_json       TEXT,\n\
+                     metadata_json  TEXT,\n\
+                     word_count     INTEGER NOT NULL DEFAULT 0\n\
+                 );\n\
+                 CREATE TABLE blobs (\n\
+                     blob_id   INTEGER PRIMARY KEY,\n\
+                     hash      BLOB NOT NULL UNIQUE,\n\
+                     mime_type TEXT NOT NULL,\n\
+                     encoding  TEXT NOT NULL,\n\
+                     dict_id   INTEGER REFERENCES zstd_dicts(dict_id),\n\
+                     raw_size  INTEGER NOT NULL,\n\
+                     data      BLOB NOT NULL\n\
+                 );\n\
+                 CREATE TABLE asset_paths (\n\
+                     path    TEXT PRIMARY KEY,\n\
+                     blob_id INTEGER NOT NULL REFERENCES blobs(blob_id)\n\
+                 );\n\
+                 CREATE TABLE document_taxonomy (\n\
+                     doc_id     INTEGER NOT NULL REFERENCES documents(doc_id),\n\
+                     taxon_slug TEXT NOT NULL,\n\
+                     PRIMARY KEY (doc_id, taxon_slug)\n\
+                 );\n\
+                 CREATE VIRTUAL TABLE fts_documents USING fts5(\n\
+                     title, author, body_text, tags,\n\
+                     content='',\n\
+                     tokenize='porter unicode61 remove_diacritics 2'\n\
+                 );\n\
+                 CREATE TABLE integrity_chunks (\n\
+                     chunk_id    INTEGER PRIMARY KEY,\n\
+                     target      TEXT NOT NULL,\n\
+                     blake3_hash BLOB NOT NULL\n\
+                 );",
+                schema::PERG_APPLICATION_ID
+            ))
+            .expect("init legacy schema");
+
+            assert!(
+                !schema::has_solid_blocks_codec_column(&conn).expect("check codec column"),
+                "legacy schema must not have codec column"
+            );
+
+            conn.execute(
+                "INSERT INTO pack_meta (key, value) VALUES ('format_version', '1')",
+                [],
+            )
+            .expect("insert format_version");
+            conn.execute(
+                "INSERT INTO solid_blocks (block_id, dict_id, raw_size, blake3, data) VALUES (1, NULL, ?1, ?2, ?3)",
+                params![raw_body.len() as i64, &block_hash[..], &comp_body],
+            )
+            .expect("insert solid_block");
+            conn.execute(
+                "INSERT INTO documents (
+                    doc_id, slug, parent_doc_id, doc_type, title, subtitle, author, published_year,
+                    language, summary, content_format, block_id, block_offset, block_length,
+                    toc_json, metadata_json, word_count
+                 ) VALUES (
+                    1, 'legacy-doc', NULL, 'article', 'Legacy V1', NULL, 'Archivist', 2025,
+                    'en', 'Legacy summary', 'html', 1, 0, ?1, NULL, NULL, 8
+                 )",
+                params![raw_body.len() as i64],
+            )
+            .expect("insert document");
+            conn.execute(
+                "INSERT INTO fts_documents (rowid, title, author, body_text, tags)
+                 VALUES (1, 'Legacy V1', 'Archivist', 'Pure zstd solid block without codec column.', 'legacy')",
+                [],
+            )
+            .expect("insert fts");
+            conn.execute(
+                "INSERT INTO integrity_chunks (target, blake3_hash) VALUES ('solid_block:1', ?1)",
+                params![&block_hash[..]],
+            )
+            .expect("insert block chunk");
+
+            PackMeta {
+                pack_id: "legacy-v1".to_owned(),
+                title: "Legacy V1 Pack".to_owned(),
+                description: "Pre-codec schema".to_owned(),
+                source_url: "https://example.org/legacy".to_owned(),
+                license: "CC0-1.0".to_owned(),
+                language: "en".to_owned(),
+                media_tier: MediaTier::Text,
+                created_at: "2025-01-01T00:00:00Z".to_owned(),
+                document_count: 1,
+                raw_bytes: raw_body.len() as u64,
+                compressed_bytes: comp_body.len() as u64,
+                root_hash: String::new(),
+            }
+            .write_to_conn(&conn)
+            .expect("write pack_meta");
+
+            for (target, digest) in compute_all_table_digests(&conn).expect("table digests") {
+                conn.execute(
+                    "INSERT INTO integrity_chunks (target, blake3_hash) VALUES (?1, ?2)",
+                    params![target, digest.as_slice()],
+                )
+                .expect("insert table chunk");
+            }
+            let root_hash = compute_root_hash(&conn).expect("root hash");
+            conn.execute(
+                "INSERT OR REPLACE INTO pack_meta (key, value) VALUES ('root_hash', ?1)",
+                params![root_hash],
+            )
+            .expect("update root_hash");
+        }
+
+        let report = verify_pack(&guard.path).expect("verify legacy pack");
+        assert!(report.is_ok(), "legacy verify errors: {:?}", report.errors);
+
+        let reader = PackReader::open(&guard.path, 1024, 2).expect("open legacy pack");
+        let doc = reader.get_document_by_slug("legacy-doc").expect("get doc");
+        let body = reader.read_document_body(&doc).expect("read legacy body");
+        assert_eq!(body.as_slice(), raw_body);
+
+        let hits = reader.search_fts("zstd", 5).expect("search legacy fts");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].slug, "legacy-doc");
+    }
+
+    #[test]
+    fn lzma2_zip_bomb_corrupted_truncated_and_trailing_payloads_rejected_by_reader() {
+        use lzma_rust2::{XzOptions, XzWriter};
+        use std::io::Write;
+
+        let guard = TempFileGuard::new("lzma2_bomb_and_corrupt");
+        let meta_input = PackMetaInput {
+            pack_id: "lzma2-sec".to_owned(),
+            title: "LZMA2 Security Test".to_owned(),
+            description: "Tests bounded LZMA2 decoding".to_owned(),
+            source_url: "https://example.org/lzma2-sec".to_owned(),
+            license: "CC0-1.0".to_owned(),
+            language: "en".to_owned(),
+            media_tier: MediaTier::Text,
+            created_at: "2026-12-13T00:00:00Z".to_owned(),
+        };
+        let config = SolidBlockConfig {
+            target_block_bytes: 4096,
+            compression_level: 1,
+            train_dict: false,
+            dict_max_bytes: 0,
+            codec: BlockCodec::Lzma2,
+            ..SolidBlockConfig::default()
+        };
+
+        let mut writer =
+            PackWriter::create(&guard.path, meta_input, config).expect("create writer");
+        writer.add_document(make_doc(
+            "target-doc",
+            "Target",
+            "Sample LZMA2 document body for bounded decoding tests.",
+            &["water"],
+            false,
+        ));
+        writer.finish().expect("finish pack");
+
+        let (orig_raw_size, orig_xz): (i64, Vec<u8>) = {
+            let conn = Connection::open(&guard.path).expect("open db");
+            conn.query_row(
+                "SELECT raw_size, data FROM solid_blocks WHERE block_id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("read original block")
+        };
+
+        // 1. Zip bomb: 256 KiB of zeros compressed into a tiny XZ stream, claiming raw_size = 64.
+        let mut bomb_writer =
+            XzWriter::new(Vec::new(), XzOptions::with_preset(0)).expect("xz writer");
+        bomb_writer
+            .write_all(&vec![0u8; 256 * 1024])
+            .expect("write bomb");
+        let bomb_xz = bomb_writer.finish().expect("finish bomb");
+        {
+            let conn = Connection::open(&guard.path).expect("open writable");
+            conn.execute(
+                "UPDATE solid_blocks SET raw_size = 64, data = ?1 WHERE block_id = 1",
+                params![&bomb_xz],
+            )
+            .expect("write bomb");
+        }
+        let reader = PackReader::open(&guard.path, 1024, 2).expect("open reader");
+        let doc = reader.get_document_by_slug("target-doc").expect("get doc");
+        let err = reader
+            .read_document_body(&doc)
+            .expect_err("zip bomb must be rejected");
+        assert!(matches!(err, PergamonError::InvalidPack(_)), "{err:?}");
+        assert_eq!(reader.cache_stats(), (0, 0));
+
+        // 2. Corrupted byte in valid XZ stream.
+        let mut corrupted = orig_xz.clone();
+        let mid = corrupted.len() / 2;
+        corrupted[mid] ^= 0xFF;
+        {
+            let conn = Connection::open(&guard.path).expect("open writable");
+            conn.execute(
+                "UPDATE solid_blocks SET raw_size = ?1, data = ?2 WHERE block_id = 1",
+                params![orig_raw_size, &corrupted],
+            )
+            .expect("write corrupted");
+        }
+        let reader = PackReader::open(&guard.path, 1024, 2).expect("open reader");
+        let err = reader
+            .read_document_body(&doc)
+            .expect_err("corrupted xz must be rejected");
+        assert!(matches!(err, PergamonError::Compression(_)), "{err:?}");
+
+        // 3. Truncated XZ stream.
+        let truncated = &orig_xz[..orig_xz.len() / 2];
+        {
+            let conn = Connection::open(&guard.path).expect("open writable");
+            conn.execute(
+                "UPDATE solid_blocks SET raw_size = ?1, data = ?2 WHERE block_id = 1",
+                params![orig_raw_size, truncated],
+            )
+            .expect("write truncated");
+        }
+        let reader = PackReader::open(&guard.path, 1024, 2).expect("open reader");
+        let err = reader
+            .read_document_body(&doc)
+            .expect_err("truncated xz must be rejected");
+        assert!(matches!(err, PergamonError::Compression(_)), "{err:?}");
+
+        // 4. Inflated raw_size > actual stream output length.
+        {
+            let conn = Connection::open(&guard.path).expect("open writable");
+            conn.execute(
+                "UPDATE solid_blocks SET raw_size = ?1, data = ?2 WHERE block_id = 1",
+                params![orig_raw_size + 128, &orig_xz],
+            )
+            .expect("write inflated raw_size");
+        }
+        let reader = PackReader::open(&guard.path, 1024, 2).expect("open reader");
+        let err = reader
+            .read_document_body(&doc)
+            .expect_err("inflated raw_size must be rejected");
+        assert!(matches!(err, PergamonError::InvalidPack(_)), "{err:?}");
+
+        // 5. Trailing bytes after valid XZ stream.
+        let mut trailing = orig_xz.clone();
+        trailing.extend_from_slice(b"junk");
+        {
+            let conn = Connection::open(&guard.path).expect("open writable");
+            conn.execute(
+                "UPDATE solid_blocks SET raw_size = ?1, data = ?2 WHERE block_id = 1",
+                params![orig_raw_size, &trailing],
+            )
+            .expect("write trailing bytes");
+        }
+        let reader = PackReader::open(&guard.path, 1024, 2).expect("open reader");
+        let err = reader
+            .read_document_body(&doc)
+            .expect_err("trailing bytes must be rejected");
+        assert!(matches!(err, PergamonError::InvalidPack(_)), "{err:?}");
+    }
+
+    #[test]
+    fn lzma2_rejects_unclamped_64mib_dict_header_and_clamps_high_preset_writes() {
+        use lzma_rust2::{XzOptions, XzWriter};
+        use std::io::Write;
+
+        // Unclamped preset 9 encodes a 64 MiB dictionary header, exceeding MAX_LZMA2_DECODER_MEM_KB (17 MiB).
+        let payload = b"small payload wrapped in an oversized 64 MiB LZMA2 dictionary header";
+        let mut writer =
+            XzWriter::new(Vec::new(), XzOptions::with_preset(9)).expect("xz writer preset 9");
+        writer.write_all(payload).expect("write payload");
+        let huge_dict_xz = writer.finish().expect("finish xz");
+
+        let err = decompress_lzma2(&huge_dict_xz, payload.len())
+            .expect_err("64 MiB dict header must be rejected before allocation");
+        assert!(matches!(err, PergamonError::Compression(_)), "{err:?}");
+
+        // PackWriter with BlockCodec::Lzma2 and compression_level 19 clamps preset & dict_size
+        // so reading and verification succeed well within the 17 MiB decoder cap.
+        let guard = TempFileGuard::new("lzma2_clamped_level19");
+        let meta_input = PackMetaInput {
+            pack_id: "lzma2-clamped".to_owned(),
+            title: "LZMA2 Clamped".to_owned(),
+            description: "Tests LZMA2 dict_size clamping at high compression levels".to_owned(),
+            source_url: "https://example.org/lzma2-clamped".to_owned(),
+            license: "CC0-1.0".to_owned(),
+            language: "en".to_owned(),
+            media_tier: MediaTier::Text,
+            created_at: "2026-12-13T00:00:00Z".to_owned(),
+        };
+        let config = SolidBlockConfig {
+            target_block_bytes: 8192,
+            compression_level: 19,
+            train_dict: false,
+            dict_max_bytes: 0,
+            codec: BlockCodec::Lzma2,
+            ..SolidBlockConfig::default()
+        };
+        let mut pack_writer =
+            PackWriter::create(&guard.path, meta_input, config).expect("create writer");
+        let doc_in = make_doc(
+            "clamped-doc",
+            "Clamped LZMA2",
+            &"Solar water disinfection field notes compressed with clamped LZMA2 dictionary. "
+                .repeat(20),
+            &["water"],
+            false,
+        );
+        let expected_body = doc_in.body.clone();
+        pack_writer.add_document(doc_in);
+        pack_writer.finish().expect("finish pack");
+
+        let report = verify_pack(&guard.path).expect("verify_pack");
+        assert!(report.is_ok(), "unexpected errors: {:?}", report.errors);
+
+        let reader = PackReader::open(&guard.path, 1024, 2).expect("open reader");
+        let doc = reader.get_document_by_slug("clamped-doc").expect("get doc");
+        let body = reader.read_document_body(&doc).expect("read body");
+        assert_eq!(body, expected_body);
+    }
+
+    #[test]
+    fn oversized_solid_block_zeroblob_is_rejected_without_materializing() {
+        let guard = TempFileGuard::new("oversized_solid_block_zeroblob");
+        build_sample_pack(&guard.path, 4096);
+
+        let oversized = (MAX_STORED_SOLID_BLOCK_BYTES + 1) as i64;
+        let block_id: i64 = {
+            let conn = Connection::open(&guard.path).expect("open writable");
+            let bid: i64 = conn
+                .query_row(
+                    "SELECT block_id FROM documents WHERE slug = 'alpha-solar'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("lookup alpha-solar block_id");
+            conn.execute(
+                "UPDATE solid_blocks SET raw_size = 16, data = ZEROBLOB(?1) WHERE block_id = ?2",
+                params![oversized, bid],
+            )
+            .expect("inject oversized solid_block zeroblob");
+            bid
+        };
+
+        let reader = PackReader::open(&guard.path, 1024, 2).expect("open reader");
+        let doc = reader.get_document_by_slug("alpha-solar").expect("get doc");
+        let err = reader
+            .read_document_body(&doc)
+            .expect_err("oversized solid_block zeroblob must be rejected");
+        assert!(matches!(err, PergamonError::InvalidPack(_)), "{err:?}");
+        assert_eq!(reader.cache_stats(), (0, 0));
+
+        let report = verify_pack(&guard.path).expect("verify_pack must not OOM");
+        assert!(!report.is_ok());
+        assert!(
+            report.errors.iter().any(|e| {
+                e.contains(&format!("solid_block:{block_id}"))
+                    && e.contains("exceeds maximum allowed")
+            }),
+            "errors: {:?}",
+            report.errors
+        );
     }
 }

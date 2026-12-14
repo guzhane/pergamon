@@ -971,6 +971,7 @@ mod tests {
             compression_level: 3,
             train_dict: false,
             dict_max_bytes: 0,
+            ..SolidBlockConfig::default()
         };
         let mut writer = PackWriter::create(&pack_path, meta, block_cfg).expect("create pack");
         writer

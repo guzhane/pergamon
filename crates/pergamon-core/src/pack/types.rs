@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use rusqlite::{Connection, params};
@@ -169,6 +169,126 @@ impl FromStr for BlobEncoding {
             ))),
         }
     }
+}
+
+/// Solid-block compression codec stored in `solid_blocks.codec`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BlockCodec {
+    Zstd,
+    Lzma2,
+}
+
+impl fmt::Display for BlockCodec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::Zstd => "zstd",
+            Self::Lzma2 => "lzma2",
+        };
+        f.write_str(s)
+    }
+}
+
+impl FromStr for BlockCodec {
+    type Err = PergamonError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "zstd" => Ok(Self::Zstd),
+            "lzma2" => Ok(Self::Lzma2),
+            _ => Err(PergamonError::InvalidPack(format!(
+                "unknown block codec '{s}'"
+            ))),
+        }
+    }
+}
+
+/// SQLite FTS5 `detail` storage mode for `fts_documents`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FtsDetail {
+    Full,
+    Column,
+    None,
+}
+
+impl fmt::Display for FtsDetail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::Full => "full",
+            Self::Column => "column",
+            Self::None => "none",
+        };
+        f.write_str(s)
+    }
+}
+
+impl FromStr for FtsDetail {
+    type Err = PergamonError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "full" => Ok(Self::Full),
+            "column" => Ok(Self::Column),
+            "none" => Ok(Self::None),
+            _ => Err(PergamonError::InvalidPack(format!(
+                "unknown fts_detail '{s}'"
+            ))),
+        }
+    }
+}
+
+/// Preset compression profile balancing build speed, read latency, and `.perg` size.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CompressionProfile {
+    Fast,
+    Compact,
+    Archive,
+}
+
+impl fmt::Display for CompressionProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::Fast => "fast",
+            Self::Compact => "compact",
+            Self::Archive => "archive",
+        };
+        f.write_str(s)
+    }
+}
+
+impl FromStr for CompressionProfile {
+    type Err = PergamonError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fast" => Ok(Self::Fast),
+            "compact" => Ok(Self::Compact),
+            "archive" => Ok(Self::Archive),
+            _ => Err(PergamonError::InvalidPack(format!(
+                "unknown compression profile '{s}'"
+            ))),
+        }
+    }
+}
+
+/// Strips `.perg.zdb` or `.perg` suffix (case-insensitive) to obtain the pack stem path
+/// used for companion `.media/` directories and `.perg-vec` sidecars.
+///
+/// Falls back to [`Path::with_extension`] with `""` when neither suffix matches.
+#[must_use]
+pub fn pack_stem_path(pack_path: &Path) -> PathBuf {
+    if let Some(name) = pack_path.file_name().and_then(|n| n.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        for suffix in [".perg.zdb", ".perg"] {
+            if lower.ends_with(suffix) && name.len() > suffix.len() {
+                let stem = &name[..name.len() - suffix.len()];
+                return pack_path.with_file_name(stem);
+            }
+        }
+    }
+    pack_path.with_extension("")
 }
 
 /// Pack-level metadata stored in the `pack_meta` key-value table.
@@ -371,5 +491,111 @@ impl VerifyReport {
     #[must_use]
     pub fn is_ok(&self) -> bool {
         self.errors.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_codec_display_from_str_and_serde_roundtrip() {
+        for (codec, text) in [(BlockCodec::Zstd, "zstd"), (BlockCodec::Lzma2, "lzma2")] {
+            assert_eq!(codec.to_string(), text);
+            assert_eq!(BlockCodec::from_str(text).expect("parse"), codec);
+            assert_eq!(
+                BlockCodec::from_str(&format!("  {}  ", text.to_uppercase()))
+                    .expect("parse case-insensitive"),
+                codec
+            );
+            let json = serde_json::to_string(&codec).expect("serialize");
+            assert_eq!(json, format!("\"{text}\""));
+            let back: BlockCodec = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(back, codec);
+        }
+        assert!(matches!(
+            BlockCodec::from_str("brotli"),
+            Err(PergamonError::InvalidPack(_))
+        ));
+    }
+
+    #[test]
+    fn fts_detail_display_from_str_and_serde_roundtrip() {
+        for (detail, text) in [
+            (FtsDetail::Full, "full"),
+            (FtsDetail::Column, "column"),
+            (FtsDetail::None, "none"),
+        ] {
+            assert_eq!(detail.to_string(), text);
+            assert_eq!(FtsDetail::from_str(text).expect("parse"), detail);
+            assert_eq!(
+                FtsDetail::from_str(&text.to_uppercase()).expect("parse upper"),
+                detail
+            );
+            let json = serde_json::to_string(&detail).expect("serialize");
+            assert_eq!(json, format!("\"{text}\""));
+            let back: FtsDetail = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(back, detail);
+        }
+        assert!(matches!(
+            FtsDetail::from_str("partial"),
+            Err(PergamonError::InvalidPack(_))
+        ));
+    }
+
+    #[test]
+    fn compression_profile_display_from_str_and_serde_roundtrip() {
+        for (profile, text) in [
+            (CompressionProfile::Fast, "fast"),
+            (CompressionProfile::Compact, "compact"),
+            (CompressionProfile::Archive, "archive"),
+        ] {
+            assert_eq!(profile.to_string(), text);
+            assert_eq!(CompressionProfile::from_str(text).expect("parse"), profile);
+            assert_eq!(
+                CompressionProfile::from_str(&text.to_uppercase()).expect("parse upper"),
+                profile
+            );
+            let json = serde_json::to_string(&profile).expect("serialize");
+            assert_eq!(json, format!("\"{text}\""));
+            let back: CompressionProfile = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(back, profile);
+        }
+        assert!(matches!(
+            CompressionProfile::from_str("ultra"),
+            Err(PergamonError::InvalidPack(_))
+        ));
+    }
+
+    #[test]
+    fn pack_stem_path_strips_perg_and_perg_zdb_case_insensitively() {
+        assert_eq!(
+            pack_stem_path(Path::new("/data/packs/wiki.perg")),
+            PathBuf::from("/data/packs/wiki")
+        );
+        assert_eq!(
+            pack_stem_path(Path::new("/data/packs/wiki.perg.zdb")),
+            PathBuf::from("/data/packs/wiki")
+        );
+        assert_eq!(
+            pack_stem_path(Path::new("/data/packs/wiki.PERG.ZDB")),
+            PathBuf::from("/data/packs/wiki")
+        );
+        assert_eq!(
+            pack_stem_path(Path::new("/data/packs/wiki.PERG")),
+            PathBuf::from("/data/packs/wiki")
+        );
+        assert_eq!(
+            pack_stem_path(Path::new("field.manual.v1.perg.zdb")),
+            PathBuf::from("field.manual.v1")
+        );
+        assert_eq!(
+            pack_stem_path(Path::new("/data/packs/custom.sqlite")),
+            PathBuf::from("/data/packs/custom")
+        );
+        assert_eq!(
+            pack_stem_path(Path::new("/data/packs/noext")),
+            PathBuf::from("/data/packs/noext")
+        );
     }
 }

@@ -1291,6 +1291,7 @@ mod tests {
             compression_level: 3,
             train_dict: false,
             dict_max_bytes: 0,
+            ..SolidBlockConfig::default()
         };
         let mut writer =
             PackWriter::create(&dir.join("01-field-med.perg"), meta, cfg).expect("create pack");

@@ -2552,6 +2552,7 @@ mod tests {
             compression_level: 3,
             train_dict: false,
             dict_max_bytes: 0,
+            ..SolidBlockConfig::default()
         };
         let mut writer_a = PackWriter::create(&dir.join("01-med.perg"), meta_a, cfg.clone())
             .expect("create pack A");
@@ -3001,6 +3002,7 @@ mod tests {
                 compression_level: 3,
                 train_dict: false,
                 dict_max_bytes: 0,
+                ..SolidBlockConfig::default()
             },
         )
         .expect("create pack");
@@ -3881,6 +3883,7 @@ mod tests {
                 compression_level: 3,
                 train_dict: false,
                 dict_max_bytes: 0,
+                ..SolidBlockConfig::default()
             },
         )
         .expect("create video pack");

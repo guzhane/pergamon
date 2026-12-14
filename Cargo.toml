@@ -16,6 +16,7 @@ rust-version = "1.85"
 [workspace.dependencies]
 rusqlite = { version = "0.35", features = ["bundled", "modern_sqlite"] }
 zstd = "0.13"
+lzma-rust2 = "0.26"
 blake3 = "1.8"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 axum = { version = "0.8", features = ["multipart"] }

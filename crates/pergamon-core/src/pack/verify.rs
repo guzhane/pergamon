@@ -13,12 +13,14 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 
 use crate::error::{PergamonError, Result};
+use crate::pack::reader::decompress_lzma2;
 use crate::pack::schema;
 use crate::pack::types::{
-    BlobEncoding, MAX_BLOB_RAW_BYTES, MAX_SOLID_BLOCK_RAW_BYTES, PackMeta, VerifyReport,
+    BlobEncoding, BlockCodec, MAX_BLOB_RAW_BYTES, MAX_SOLID_BLOCK_RAW_BYTES, PackMeta,
+    VerifyReport, pack_stem_path,
 };
 
 /// SQLite page-cache budget (KiB) used when opening a pack for verification.
@@ -26,6 +28,14 @@ const VERIFY_CACHE_KB: usize = 2048;
 
 /// Streaming chunk size (64 KiB) used when hashing companion media and map files.
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Maximum stored byte length permitted for a `solid_blocks.data` cell before materializing
+/// it from SQLite (`MAX_SOLID_BLOCK_RAW_BYTES` + 64 KiB framing headroom).
+const MAX_STORED_SOLID_BLOCK_BYTES: usize = MAX_SOLID_BLOCK_RAW_BYTES + 64 * 1024;
+
+/// Maximum stored byte length permitted for a `blobs.data` cell before materializing
+/// it from SQLite (`MAX_BLOB_RAW_BYTES` + 64 KiB framing headroom).
+const MAX_STORED_BLOB_BYTES: usize = MAX_BLOB_RAW_BYTES + 64 * 1024;
 
 /// Required `table:*` targets that must exist in `integrity_chunks` for every `.perg` v1 pack.
 pub(crate) const REQUIRED_TABLE_TARGETS: [&str; 7] = [
@@ -50,6 +60,7 @@ enum Payload<'a> {
         data: &'a [u8],
         dict_id: Option<i64>,
     },
+    Lzma2(&'a [u8]),
     Raw(&'a [u8]),
 }
 
@@ -416,32 +427,60 @@ fn verify_solid_blocks(
     dicts: &Dicts,
     report: &mut VerifyReport,
 ) -> Result<BlockIndex> {
-    let mut stmt = conn.prepare(
-        "SELECT block_id, dict_id, raw_size, blake3, data FROM solid_blocks ORDER BY block_id",
-    )?;
-    let mut rows = stmt.query([])?;
+    let has_codec = schema::has_solid_blocks_codec_column(conn)?;
+    let max_stored_i64 = i64::try_from(MAX_STORED_SOLID_BLOCK_BYTES).unwrap_or(i64::MAX);
+    let sql = if has_codec {
+        "SELECT block_id, dict_id, codec, raw_size, blake3, LENGTH(data),
+                CASE WHEN LENGTH(data) <= ?1 THEN data ELSE NULL END
+         FROM solid_blocks
+         ORDER BY block_id"
+    } else {
+        "SELECT block_id, dict_id, 'zstd', raw_size, blake3, LENGTH(data),
+                CASE WHEN LENGTH(data) <= ?1 THEN data ELSE NULL END
+         FROM solid_blocks
+         ORDER BY block_id"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = stmt.query(params![max_stored_i64])?;
     let mut stored = HashMap::new();
     while let Some(row) = rows.next()? {
         let block_id: i64 = row.get(0)?;
         let dict_id: Option<i64> = row.get(1)?;
-        let raw_size: i64 = row.get(2)?;
-        let blake3_hash: Vec<u8> = row.get(3)?;
-        let data: Vec<u8> = row.get(4)?;
+        let codec_str: String = row.get(2)?;
+        let raw_size: i64 = row.get(3)?;
+        let blake3_hash: Vec<u8> = row.get(4)?;
+        let data_len: i64 = row.get(5)?;
+        let data: Option<Vec<u8>> = row.get(6)?;
 
         let label = format!("solid_block:{block_id}");
-        let payload = Payload::Zstd {
-            data: &data,
-            dict_id,
-        };
-        if let Some(err) = check_payload(
-            &label,
-            payload,
-            raw_size,
-            MAX_SOLID_BLOCK_RAW_BYTES,
-            &blake3_hash,
-            dicts,
-        ) {
-            report.errors.push(err);
+        if let Some(data) = data {
+            let payload = match codec_str.parse::<BlockCodec>() {
+                Ok(BlockCodec::Zstd) => Some(Payload::Zstd {
+                    data: &data,
+                    dict_id,
+                }),
+                Ok(BlockCodec::Lzma2) => Some(Payload::Lzma2(&data)),
+                Err(err) => {
+                    report.errors.push(format!("{label}: {err}"));
+                    None
+                }
+            };
+            if let Some(payload) = payload
+                && let Some(err) = check_payload(
+                    &label,
+                    payload,
+                    raw_size,
+                    MAX_SOLID_BLOCK_RAW_BYTES,
+                    &blake3_hash,
+                    dicts,
+                )
+            {
+                report.errors.push(err);
+            }
+        } else {
+            report.errors.push(format!(
+                "{label}: stored length {data_len} exceeds maximum allowed {MAX_STORED_SOLID_BLOCK_BYTES} bytes"
+            ));
         }
         report.blocks_checked += 1;
         stored.insert(block_id, (raw_size, blake3_hash));
@@ -455,10 +494,14 @@ fn verify_blobs(
     dicts: &Dicts,
     report: &mut VerifyReport,
 ) -> Result<HashMap<i64, Vec<u8>>> {
+    let max_stored_i64 = i64::try_from(MAX_STORED_BLOB_BYTES).unwrap_or(i64::MAX);
     let mut stmt = conn.prepare(
-        "SELECT blob_id, hash, encoding, dict_id, raw_size, data FROM blobs ORDER BY blob_id",
+        "SELECT blob_id, hash, encoding, dict_id, raw_size, LENGTH(data),
+                CASE WHEN LENGTH(data) <= ?1 THEN data ELSE NULL END
+         FROM blobs
+         ORDER BY blob_id",
     )?;
-    let mut rows = stmt.query([])?;
+    let mut rows = stmt.query(params![max_stored_i64])?;
     let mut stored = HashMap::new();
     while let Some(row) = rows.next()? {
         let blob_id: i64 = row.get(0)?;
@@ -466,25 +509,32 @@ fn verify_blobs(
         let encoding: String = row.get(2)?;
         let dict_id: Option<i64> = row.get(3)?;
         let raw_size: i64 = row.get(4)?;
-        let data: Vec<u8> = row.get(5)?;
+        let data_len: i64 = row.get(5)?;
+        let data: Option<Vec<u8>> = row.get(6)?;
 
         let label = format!("blob:{blob_id}");
-        let payload = match encoding.parse::<BlobEncoding>() {
-            Ok(BlobEncoding::Zstd) => Some(Payload::Zstd {
-                data: &data,
-                dict_id,
-            }),
-            Ok(BlobEncoding::Raw) => Some(Payload::Raw(&data)),
-            Err(err) => {
-                report.errors.push(format!("{label}: {err}"));
-                None
+        if let Some(data) = data {
+            let payload = match encoding.parse::<BlobEncoding>() {
+                Ok(BlobEncoding::Zstd) => Some(Payload::Zstd {
+                    data: &data,
+                    dict_id,
+                }),
+                Ok(BlobEncoding::Raw) => Some(Payload::Raw(&data)),
+                Err(err) => {
+                    report.errors.push(format!("{label}: {err}"));
+                    None
+                }
+            };
+            if let Some(payload) = payload
+                && let Some(err) =
+                    check_payload(&label, payload, raw_size, MAX_BLOB_RAW_BYTES, &hash, dicts)
+            {
+                report.errors.push(err);
             }
-        };
-        if let Some(payload) = payload
-            && let Some(err) =
-                check_payload(&label, payload, raw_size, MAX_BLOB_RAW_BYTES, &hash, dicts)
-        {
-            report.errors.push(err);
+        } else {
+            report.errors.push(format!(
+                "{label}: stored length {data_len} exceeds maximum allowed {MAX_STORED_BLOB_BYTES} bytes"
+            ));
         }
         report.blobs_checked += 1;
         stored.insert(blob_id, hash);
@@ -798,6 +848,10 @@ fn check_payload(
                 Err(err) => return Some(format!("{label}: {err}")),
             }
         }
+        Payload::Lzma2(data) => match decompress_lzma2(data, expected_len) {
+            Ok(decoded) => Cow::Owned(decoded),
+            Err(err) => return Some(format!("{label}: {err}")),
+        },
     };
 
     if raw.len() != expected_len {
@@ -834,9 +888,9 @@ fn decompress_zstd(
     }
 }
 
-/// Companion media directory: `<pack_without_ext>.media/`.
+/// Companion media directory: `<pack_stem>.media/`.
 fn media_root_for(path: &Path) -> PathBuf {
-    let mut root = path.with_extension("").into_os_string();
+    let mut root = pack_stem_path(path).into_os_string();
     root.push(".media");
     PathBuf::from(root)
 }
@@ -877,7 +931,6 @@ mod tests {
     use crate::pack::reader::PackReader;
     use crate::pack::schema::init_schema;
     use crate::pack::types::MediaTier;
-    use rusqlite::params;
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1368,5 +1421,191 @@ mod tests {
             .get_asset_by_path("images/diagram.svg")
             .expect_err("reader must reject huge blob raw_size");
         assert!(matches!(blob_err, PergamonError::InvalidPack(_)));
+    }
+
+    #[test]
+    fn lzma2_solid_blocks_verify_and_reject_corruption_zip_bomb_and_unknown_codec() {
+        use crate::pack::types::{ContentFormat, DocType, DocumentInput, PackMetaInput};
+        use crate::pack::writer::{PackWriter, SolidBlockConfig};
+        use lzma_rust2::{XzOptions, XzWriter};
+        use std::io::Write;
+
+        let fx = Fixture::new("lzma2_verify");
+        let meta = PackMetaInput {
+            pack_id: "lzma2-verify".to_owned(),
+            title: "LZMA2 Verify".to_owned(),
+            description: "Tests LZMA2 block verification".to_owned(),
+            source_url: "https://example.org/lzma2".to_owned(),
+            license: "CC0-1.0".to_owned(),
+            language: "en".to_owned(),
+            media_tier: MediaTier::Text,
+            created_at: "2026-12-13T00:00:00Z".to_owned(),
+        };
+        let config = SolidBlockConfig {
+            target_block_bytes: 4096,
+            compression_level: 1,
+            train_dict: false,
+            dict_max_bytes: 0,
+            codec: BlockCodec::Lzma2,
+            ..SolidBlockConfig::default()
+        };
+        let mut writer = PackWriter::create(&fx.path, meta, config).expect("create writer");
+        let body = b"<article><p>LZMA2 verified archival payload.</p></article>".repeat(8);
+        writer.add_document(DocumentInput {
+            slug: "lzma2-doc".to_owned(),
+            parent_slug: None,
+            doc_type: DocType::Article,
+            title: "LZMA2 Doc".to_owned(),
+            subtitle: None,
+            author: None,
+            published_year: None,
+            language: "en".to_owned(),
+            summary: None,
+            content_format: ContentFormat::Html,
+            body,
+            plain_text: "LZMA2 verified archival payload.".to_owned(),
+            toc_json: None,
+            metadata_json: None,
+            word_count: 4,
+            taxonomy: vec!["archive".to_owned()],
+        });
+        writer.finish().expect("finish pack");
+
+        let report = verify_pack(&fx.path).expect("verify valid lzma2 pack");
+        assert!(report.is_ok(), "unexpected errors: {:?}", report.errors);
+
+        let (orig_raw_size, orig_xz): (i64, Vec<u8>) = {
+            let conn = Connection::open(&fx.path).expect("open db");
+            conn.query_row(
+                "SELECT raw_size, data FROM solid_blocks WHERE block_id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("read block 1")
+        };
+
+        // 1. Corrupt a byte in the XZ payload.
+        let mut corrupted = orig_xz.clone();
+        let mid = corrupted.len() / 2;
+        corrupted[mid] ^= 0xFF;
+        {
+            let conn = Connection::open(&fx.path).expect("open writable");
+            conn.execute(
+                "UPDATE solid_blocks SET data = ?1 WHERE block_id = 1",
+                params![&corrupted],
+            )
+            .expect("corrupt block");
+        }
+        let report = verify_pack(&fx.path).expect("verify corrupted lzma2");
+        assert!(!report.is_ok());
+        assert!(
+            report.errors.iter().any(|e| e.contains("solid_block:1")),
+            "errors: {:?}",
+            report.errors
+        );
+
+        // 2. Replace with an XZ zip bomb (256 KiB of zeros declaring raw_size = 64).
+        let mut bomb_writer =
+            XzWriter::new(Vec::new(), XzOptions::with_preset(0)).expect("xz writer");
+        bomb_writer
+            .write_all(&vec![0u8; 256 * 1024])
+            .expect("write bomb");
+        let bomb_xz = bomb_writer.finish().expect("finish bomb");
+        {
+            let conn = Connection::open(&fx.path).expect("open writable");
+            conn.execute(
+                "UPDATE solid_blocks SET raw_size = 64, data = ?1 WHERE block_id = 1",
+                params![&bomb_xz],
+            )
+            .expect("write bomb");
+        }
+        let report = verify_pack(&fx.path).expect("verify lzma2 zip bomb");
+        assert!(!report.is_ok());
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("solid_block:1")
+                    && e.contains("expanded beyond declared raw_size")),
+            "errors: {:?}",
+            report.errors
+        );
+
+        // 3. Unknown codec name is reported cleanly.
+        {
+            let conn = Connection::open(&fx.path).expect("open writable");
+            conn.execute(
+                "UPDATE solid_blocks SET raw_size = ?1, data = ?2, codec = 'brotli' WHERE block_id = 1",
+                params![orig_raw_size, &orig_xz],
+            )
+            .expect("set unknown codec");
+        }
+        let report = verify_pack(&fx.path).expect("verify unknown codec");
+        assert!(!report.is_ok());
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("solid_block:1") && e.contains("unknown block codec")),
+            "errors: {:?}",
+            report.errors
+        );
+    }
+
+    #[test]
+    fn media_root_for_handles_perg_and_perg_zdb() {
+        assert_eq!(
+            media_root_for(Path::new("/packs/wiki.perg")),
+            PathBuf::from("/packs/wiki.media")
+        );
+        assert_eq!(
+            media_root_for(Path::new("/packs/wiki.perg.zdb")),
+            PathBuf::from("/packs/wiki.media")
+        );
+        assert_eq!(
+            media_root_for(Path::new("/packs/wiki.PERG.ZDB")),
+            PathBuf::from("/packs/wiki.media")
+        );
+    }
+
+    #[test]
+    fn oversized_stored_zeroblobs_in_solid_blocks_and_blobs_are_rejected_without_oom() {
+        let fx = Fixture::new("oversized_zeroblobs");
+        build_valid_pack(&fx);
+
+        let oversized_block = (MAX_STORED_SOLID_BLOCK_BYTES + 1) as i64;
+        let oversized_blob = (MAX_STORED_BLOB_BYTES + 1) as i64;
+        {
+            let conn = Connection::open(&fx.path).expect("open writable");
+            conn.execute(
+                "UPDATE solid_blocks SET raw_size = 16, data = ZEROBLOB(?1) WHERE block_id = 1",
+                params![oversized_block],
+            )
+            .expect("set oversized solid_block zeroblob");
+            conn.execute(
+                "UPDATE blobs SET raw_size = 16, data = ZEROBLOB(?1) WHERE blob_id = 1",
+                params![oversized_blob],
+            )
+            .expect("set oversized blob zeroblob");
+        }
+
+        let report = verify_pack(&fx.path).expect("verify_pack must not OOM");
+        assert!(!report.is_ok());
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("solid_block:1") && e.contains("exceeds maximum allowed")),
+            "errors: {:?}",
+            report.errors
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("blob:1") && e.contains("exceeds maximum allowed")),
+            "errors: {:?}",
+            report.errors
+        );
     }
 }

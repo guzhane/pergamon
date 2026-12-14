@@ -5,6 +5,7 @@ use std::path::Path;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::error::{PergamonError, Result};
+use crate::pack::types::FtsDetail;
 
 /// SQLite `application_id` magic bytes (`"PERG"`) identifying a `.perg` archive.
 pub const PERG_APPLICATION_ID: i32 = 0x5045_5247;
@@ -26,6 +27,7 @@ CREATE TABLE zstd_dicts (
 CREATE TABLE solid_blocks (
     block_id INTEGER PRIMARY KEY,
     dict_id  INTEGER REFERENCES zstd_dicts(dict_id),
+    codec    TEXT NOT NULL DEFAULT 'zstd',
     raw_size INTEGER NOT NULL,
     blake3   BLOB NOT NULL,
     data     BLOB NOT NULL
@@ -75,15 +77,6 @@ CREATE TABLE document_taxonomy (
 );
 CREATE INDEX idx_doc_taxon_slug ON document_taxonomy(taxon_slug);
 
-CREATE VIRTUAL TABLE fts_documents USING fts5(
-    title,
-    author,
-    body_text,
-    tags,
-    content='',
-    tokenize='porter unicode61 remove_diacritics 2'
-);
-
 CREATE TABLE integrity_chunks (
     chunk_id    INTEGER PRIMARY KEY,
     target      TEXT NOT NULL,
@@ -91,14 +84,42 @@ CREATE TABLE integrity_chunks (
 );
 "#;
 
-/// Initializes a fresh `.perg` v1 SQLite database with required PRAGMAs, tables, indexes, and `format_version`.
+/// Initializes a fresh `.perg` v1 SQLite database with default options (`page_size = 16384`,
+/// `fts_detail = FtsDetail::Full`).
 pub fn init_schema(conn: &Connection) -> Result<()> {
+    init_schema_with_options(conn, 16_384, FtsDetail::Full)
+}
+
+/// Initializes a fresh `.perg` v1 SQLite database with explicit SQLite `page_size` and FTS5
+/// `detail` mode.
+///
+/// `page_size` must be a power of two in `4096..=65536`.
+pub fn init_schema_with_options(
+    conn: &Connection,
+    page_size: u32,
+    fts_detail: FtsDetail,
+) -> Result<()> {
+    if !(4096..=65_536).contains(&page_size) || !page_size.is_power_of_two() {
+        return Err(PergamonError::InvalidPack(format!(
+            "invalid SQLite page_size {page_size} (must be a power of two in 4096..=65536)"
+        )));
+    }
+
     conn.execute_batch(&format!(
-        "PRAGMA page_size = 4096;\n\
+        "PRAGMA page_size = {page_size};\n\
          PRAGMA application_id = {PERG_APPLICATION_ID};\n\
          PRAGMA journal_mode = DELETE;\n\
          PRAGMA foreign_keys = ON;\n\
-         {SCHEMA_SQL}"
+         {SCHEMA_SQL}\n\
+         CREATE VIRTUAL TABLE fts_documents USING fts5(\n\
+             title,\n\
+             author,\n\
+             body_text,\n\
+             tags,\n\
+             content='',\n\
+             detail={fts_detail},\n\
+             tokenize='porter unicode61 remove_diacritics 2'\n\
+         );"
     ))?;
 
     conn.execute(
@@ -107,6 +128,22 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     )?;
 
     Ok(())
+}
+
+/// Returns `true` when `solid_blocks` contains the `codec` column.
+///
+/// Legacy `.perg` v1 files created before `codec` was added remain readable and default
+/// to `BlockCodec::Zstd`.
+pub fn has_solid_blocks_codec_column(conn: &Connection) -> Result<bool> {
+    let mut stmt = conn.prepare("PRAGMA table_info(solid_blocks)")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name.eq_ignore_ascii_case("codec") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Validates that `conn` has the `.perg` `application_id` magic and supported `format_version`.
@@ -278,5 +315,84 @@ mod tests {
             )
             .expect("query fts_documents MATCH");
         assert_eq!(matched_id, 1);
+    }
+
+    #[test]
+    fn init_schema_sets_default_page_size_16384_and_codec_column() {
+        let guard = TempFileGuard::new("default_page_size");
+        let conn = Connection::open(&guard.path).expect("open temp db");
+        init_schema(&conn).expect("init_schema");
+
+        let page_size: u32 = conn
+            .query_row("PRAGMA page_size", [], |r| r.get(0))
+            .expect("query page_size");
+        assert_eq!(page_size, 16_384);
+        assert!(has_solid_blocks_codec_column(&conn).expect("has_codec"));
+
+        let fts_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'fts_documents'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("query fts_documents sql");
+        assert!(
+            fts_sql.contains("detail=full"),
+            "expected detail=full in DDL: {fts_sql}"
+        );
+    }
+
+    #[test]
+    fn init_schema_with_options_validates_page_size_and_fts_detail() {
+        for bad in [0, 512, 2048, 5000, 12_288, 65_537, 131_072] {
+            let conn = Connection::open_in_memory().expect("open in-memory");
+            let err = init_schema_with_options(&conn, bad, FtsDetail::Column)
+                .expect_err(&format!("page_size {bad} must fail"));
+            assert!(matches!(err, PergamonError::InvalidPack(_)));
+        }
+
+        for valid_size in [4096_u32, 8192, 16_384, 32_768, 65_536] {
+            let guard = TempFileGuard::new(&format!("page_{valid_size}"));
+            let conn = Connection::open(&guard.path).expect("open temp db");
+            init_schema_with_options(&conn, valid_size, FtsDetail::Column)
+                .expect("init_schema_with_options");
+            let actual: u32 = conn
+                .query_row("PRAGMA page_size", [], |r| r.get(0))
+                .expect("query page_size");
+            assert_eq!(actual, valid_size);
+        }
+
+        for detail in [FtsDetail::Full, FtsDetail::Column, FtsDetail::None] {
+            let conn = Connection::open_in_memory().expect("open in-memory");
+            init_schema_with_options(&conn, 16_384, detail).expect("init_schema_with_options");
+            let fts_sql: String = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE name = 'fts_documents'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("query fts_documents sql");
+            assert!(
+                fts_sql.contains(&format!("detail={detail}")),
+                "expected detail={detail} in DDL: {fts_sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn has_solid_blocks_codec_column_returns_false_for_legacy_schema() {
+        let conn = Connection::open_in_memory().expect("open in-memory");
+        conn.execute_batch(
+            "CREATE TABLE solid_blocks (
+                 block_id INTEGER PRIMARY KEY,
+                 dict_id  INTEGER,
+                 raw_size INTEGER NOT NULL,
+                 blake3   BLOB NOT NULL,
+                 data     BLOB NOT NULL
+             );",
+        )
+        .expect("create legacy solid_blocks");
+
+        assert!(!has_solid_blocks_codec_column(&conn).expect("check legacy codec column"));
     }
 }

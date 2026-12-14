@@ -1905,6 +1905,7 @@ mod tests {
             compression_level: 3,
             train_dict: false,
             dict_max_bytes: 0,
+            ..SolidBlockConfig::default()
         };
 
         // 1. Gazetteer pack with DocType::Place records.
@@ -2486,6 +2487,7 @@ mod tests {
             compression_level: 3,
             train_dict: false,
             dict_max_bytes: 0,
+            ..SolidBlockConfig::default()
         };
 
         let meta = PackMetaInput {

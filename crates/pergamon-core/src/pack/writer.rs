@@ -3,16 +3,18 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use lzma_rust2::{XzOptions, XzWriter};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::{PergamonError, Result};
 use crate::pack::schema;
 use crate::pack::types::{
-    BlobEncoding, DocType, DocumentInput, MAX_BLOB_RAW_BYTES, MAX_SOLID_BLOCK_RAW_BYTES, PackMeta,
-    PackMetaInput,
+    BlobEncoding, BlockCodec, CompressionProfile, DocType, DocumentInput, FtsDetail,
+    MAX_BLOB_RAW_BYTES, MAX_SOLID_BLOCK_RAW_BYTES, PackMeta, PackMetaInput,
 };
 use crate::pack::verify;
 
@@ -28,27 +30,64 @@ const DICT_RESERVOIR_MAX_SAMPLE_BYTES: usize = 16 * 1024;
 /// Monotonic process-local counter for sibling temp file names.
 static WRITER_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Configuration for solid-block Zstd compression and dictionary training.
+/// Configuration for solid-block compression, dictionary training, FTS5 detail, and SQLite page size.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SolidBlockConfig {
     /// Target uncompressed size for each solid block in bytes (default: 128 KiB).
     pub target_block_bytes: usize,
-    /// Zstd compression level (default: 19).
+    /// Compression level: Zstd `1..=22` or LZMA2/XZ preset `0..=9` (default: 19).
     pub compression_level: i32,
     /// Whether to train a shared Zstd dictionary across document bodies (default: true).
     pub train_dict: bool,
     /// Maximum trained dictionary size in bytes (default: 112 KiB).
     pub dict_max_bytes: usize,
+    /// Solid-block compression codec (default: [`BlockCodec::Zstd`]).
+    pub codec: BlockCodec,
+    /// SQLite FTS5 `detail` storage mode (default: [`FtsDetail::Full`]).
+    pub fts_detail: FtsDetail,
+    /// SQLite database page size in bytes, power of two in `4096..=65536` (default: 16384).
+    pub page_size: u32,
+}
+
+impl SolidBlockConfig {
+    /// Constructs a [`SolidBlockConfig`] preset from a [`CompressionProfile`].
+    #[must_use]
+    pub fn from_profile(profile: CompressionProfile) -> Self {
+        match profile {
+            CompressionProfile::Fast => Self {
+                target_block_bytes: 131_072,
+                compression_level: 19,
+                train_dict: true,
+                dict_max_bytes: 112 * 1024,
+                codec: BlockCodec::Zstd,
+                fts_detail: FtsDetail::Full,
+                page_size: 16_384,
+            },
+            CompressionProfile::Compact => Self {
+                target_block_bytes: 524_288,
+                compression_level: 22,
+                train_dict: true,
+                dict_max_bytes: 256 * 1024,
+                codec: BlockCodec::Zstd,
+                fts_detail: FtsDetail::Column,
+                page_size: 16_384,
+            },
+            CompressionProfile::Archive => Self {
+                target_block_bytes: 2 * 1024 * 1024,
+                compression_level: 6,
+                train_dict: false,
+                dict_max_bytes: 0,
+                codec: BlockCodec::Lzma2,
+                fts_detail: FtsDetail::Column,
+                page_size: 16_384,
+            },
+        }
+    }
 }
 
 impl Default for SolidBlockConfig {
     fn default() -> Self {
-        Self {
-            target_block_bytes: 131_072,
-            compression_level: 19,
-            train_dict: true,
-            dict_max_bytes: 112 * 1024,
-        }
+        Self::from_profile(CompressionProfile::Fast)
     }
 }
 
@@ -156,7 +195,7 @@ impl PackWriter {
             }
         };
 
-        if let Err(err) = init_building_db(&conn) {
+        if let Err(err) = init_building_db(&conn, &config) {
             drop(conn);
             remove_sqlite_file_and_sidecars(&building_path);
             return Err(err);
@@ -220,7 +259,7 @@ impl PackWriter {
             return;
         }
 
-        if self.config.train_dict {
+        if self.config.train_dict && self.config.codec == BlockCodec::Zstd {
             self.reservoir.consider(&doc.body);
         }
 
@@ -475,6 +514,7 @@ impl PackWriter {
             meta.root_hash = root_hash;
 
             conn.execute_batch("ANALYZE;\nCOMMIT;")?;
+            conn.execute_batch("VACUUM;")?;
             meta
         };
 
@@ -505,7 +545,7 @@ impl PackWriter {
     }
 
     fn train_and_store_dict(&self) -> Result<Option<(i64, Vec<u8>)>> {
-        if !self.config.train_dict {
+        if !self.config.train_dict || self.config.codec != BlockCodec::Zstd {
             return Ok(None);
         }
 
@@ -539,14 +579,18 @@ impl PackWriter {
             PergamonError::InvalidPack("pack writer staging connection closed".to_owned())
         })?;
 
-        let mut dict_compressor = match dict {
-            Some((_, dict_bytes)) => Some(
+        let mut dict_compressor = match (self.config.codec, dict) {
+            (BlockCodec::Zstd, Some((_, dict_bytes))) => Some(
                 zstd::bulk::Compressor::with_dictionary(self.config.compression_level, dict_bytes)
                     .map_err(|err| PergamonError::Compression(err.to_string()))?,
             ),
-            None => None,
+            _ => None,
         };
-        let dict_id = dict.map(|(id, _)| *id);
+        let dict_id = if self.config.codec == BlockCodec::Zstd {
+            dict.map(|(id, _)| *id)
+        } else {
+            None
+        };
         let effective_block_cap = self
             .config
             .target_block_bytes
@@ -585,7 +629,7 @@ impl PackWriter {
              VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
         let mut block_stmt = conn.prepare(
-            "INSERT INTO solid_blocks (dict_id, raw_size, blake3, data) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO solid_blocks (dict_id, codec, raw_size, blake3, data) VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
         let mut chunk_stmt =
             conn.prepare("INSERT INTO integrity_chunks (target, blake3_hash) VALUES (?1, ?2)")?;
@@ -663,6 +707,7 @@ impl PackWriter {
                         &mut block_stmt,
                         &mut chunk_stmt,
                         &mut update_doc_block_stmt,
+                        self.config.codec,
                         &mut dict_compressor,
                         dict_id,
                         self.config.compression_level,
@@ -686,6 +731,7 @@ impl PackWriter {
                 &mut block_stmt,
                 &mut chunk_stmt,
                 &mut update_doc_block_stmt,
+                self.config.codec,
                 &mut dict_compressor,
                 dict_id,
                 self.config.compression_level,
@@ -743,8 +789,8 @@ fn doc_type_rank(doc_type: DocType) -> i64 {
     }
 }
 
-fn init_building_db(conn: &Connection) -> Result<()> {
-    schema::init_schema(conn)?;
+fn init_building_db(conn: &Connection, config: &SolidBlockConfig) -> Result<()> {
+    schema::init_schema_with_options(conn, config.page_size, config.fts_detail)?;
     conn.execute_batch("BEGIN IMMEDIATE;")?;
     Ok(())
 }
@@ -800,12 +846,28 @@ fn remove_sqlite_file_and_sidecars(path: &Path) {
     }
 }
 
+fn compress_lzma2(raw: &[u8], level: i32) -> Result<Vec<u8>> {
+    let preset = level.clamp(0, 9) as u32;
+    let mut options = XzOptions::with_preset(preset);
+    let max_dict = raw.len().clamp(4096, MAX_SOLID_BLOCK_RAW_BYTES) as u32;
+    options.lzma_options.dict_size = options.lzma_options.dict_size.min(max_dict);
+    let mut writer = XzWriter::new(Vec::new(), options)
+        .map_err(|err| PergamonError::Compression(err.to_string()))?;
+    writer
+        .write_all(raw)
+        .map_err(|err| PergamonError::Compression(err.to_string()))?;
+    writer
+        .finish()
+        .map_err(|err| PergamonError::Compression(err.to_string()))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn flush_block(
     conn: &Connection,
     block_stmt: &mut rusqlite::Statement<'_>,
     chunk_stmt: &mut rusqlite::Statement<'_>,
     update_doc_block_stmt: &mut rusqlite::Statement<'_>,
+    codec: BlockCodec,
     dict_compressor: &mut Option<zstd::bulk::Compressor<'_>>,
     dict_id: Option<i64>,
     compression_level: i32,
@@ -814,17 +876,25 @@ fn flush_block(
 ) -> Result<(u64, u64)> {
     let raw_len = current_buf.len() as u64;
     let block_hash = blake3::hash(current_buf);
-    let compressed = match dict_compressor {
-        Some(compressor) => compressor
-            .compress(current_buf)
-            .map_err(|err| PergamonError::Compression(err.to_string()))?,
-        None => zstd::bulk::compress(current_buf, compression_level)
-            .map_err(|err| PergamonError::Compression(err.to_string()))?,
+    let (stored_dict_id, compressed) = match codec {
+        BlockCodec::Zstd => {
+            let comp = match dict_compressor {
+                Some(compressor) => compressor
+                    .compress(current_buf)
+                    .map_err(|err| PergamonError::Compression(err.to_string()))?,
+                None => zstd::bulk::compress(current_buf, compression_level)
+                    .map_err(|err| PergamonError::Compression(err.to_string()))?,
+            };
+            (dict_id, comp)
+        }
+        BlockCodec::Lzma2 => (None, compress_lzma2(current_buf, compression_level)?),
     };
     let comp_len = compressed.len() as u64;
+    let codec_str = codec.to_string();
 
     block_stmt.execute(params![
-        dict_id,
+        stored_dict_id,
+        codec_str,
         raw_len as i64,
         &block_hash.as_bytes()[..],
         &compressed,
@@ -927,6 +997,7 @@ mod tests {
             compression_level: 3,
             train_dict: true,
             dict_max_bytes: 16 * 1024,
+            ..SolidBlockConfig::default()
         };
 
         let mut writer =
@@ -1387,5 +1458,200 @@ mod tests {
                 .all(|s| s.len() == DICT_RESERVOIR_MAX_SAMPLE_BYTES)
         );
         assert_eq!(a.samples, b.samples);
+    }
+
+    #[test]
+    fn compression_profiles_fast_compact_archive_roundtrip_and_vacuum_page_size() {
+        use crate::pack::reader::PackReader;
+
+        let fast = SolidBlockConfig::from_profile(CompressionProfile::Fast);
+        assert_eq!(fast, SolidBlockConfig::default());
+        assert_eq!(fast.target_block_bytes, 131_072);
+        assert_eq!(fast.compression_level, 19);
+        assert!(fast.train_dict);
+        assert_eq!(fast.dict_max_bytes, 112 * 1024);
+        assert_eq!(fast.codec, BlockCodec::Zstd);
+        assert_eq!(fast.fts_detail, FtsDetail::Full);
+        assert_eq!(fast.page_size, 16_384);
+
+        let compact = SolidBlockConfig::from_profile(CompressionProfile::Compact);
+        assert_eq!(compact.target_block_bytes, 524_288);
+        assert_eq!(compact.compression_level, 22);
+        assert!(compact.train_dict);
+        assert_eq!(compact.dict_max_bytes, 256 * 1024);
+        assert_eq!(compact.codec, BlockCodec::Zstd);
+        assert_eq!(compact.fts_detail, FtsDetail::Column);
+        assert_eq!(compact.page_size, 16_384);
+
+        let archive = SolidBlockConfig::from_profile(CompressionProfile::Archive);
+        assert_eq!(archive.target_block_bytes, 2 * 1024 * 1024);
+        assert_eq!(archive.compression_level, 6);
+        assert!(!archive.train_dict);
+        assert_eq!(archive.dict_max_bytes, 0);
+        assert_eq!(archive.codec, BlockCodec::Lzma2);
+        assert_eq!(archive.fts_detail, FtsDetail::Column);
+        assert_eq!(archive.page_size, 16_384);
+
+        for profile in [
+            CompressionProfile::Fast,
+            CompressionProfile::Compact,
+            CompressionProfile::Archive,
+        ] {
+            let guard = TempFileGuard::new(&format!("profile_{profile}"));
+            let config = SolidBlockConfig::from_profile(profile);
+            let expected_codec = config.codec;
+
+            let mut writer = PackWriter::create(&guard.path, sample_meta_input(), config)
+                .expect("create writer");
+            let docs = vec![
+                make_doc(
+                    "water-boil",
+                    None,
+                    DocType::Article,
+                    "Boiling Water Safety",
+                    &"Rolling boil for one minute inactivates enteric pathogens cleanly. "
+                        .repeat(24),
+                    &["water", "survival"],
+                ),
+                make_doc(
+                    "solar-sodis",
+                    None,
+                    DocType::Article,
+                    "Solar Water Disinfection",
+                    &"Direct sunlight through clear PET bottles disinfects drinking water. "
+                        .repeat(24),
+                    &["water", "solar"],
+                ),
+                make_doc(
+                    "timber-brace",
+                    None,
+                    DocType::Manual,
+                    "Timber Frame Bracing",
+                    &"Diagonal knee braces resist lateral wind loads in timber structures. "
+                        .repeat(24),
+                    &["shelter", "carpentry"],
+                ),
+                make_doc(
+                    "oral-rehydration",
+                    None,
+                    DocType::Manual,
+                    "Oral Rehydration Formula",
+                    &"Mix six teaspoons sugar and half teaspoon salt per liter of clean water. "
+                        .repeat(24),
+                    &["medical", "hydration"],
+                ),
+            ];
+            let expected_bodies: Vec<(String, Vec<u8>)> = docs
+                .iter()
+                .map(|d| (d.slug.clone(), d.body.clone()))
+                .collect();
+            for doc in docs {
+                writer.add_document(doc);
+            }
+            let meta = writer.finish().expect("finish pack");
+            assert_eq!(meta.document_count, 4);
+
+            // Verify SQLite page_size=16384, VACUUM (freelist_count=0), and stored codec.
+            let conn = schema::open_readonly(&guard.path, 1024).expect("open_readonly");
+            let page_size: u32 = conn
+                .query_row("PRAGMA page_size", [], |r| r.get(0))
+                .expect("query page_size");
+            assert_eq!(page_size, 16_384, "profile {profile} page_size");
+            let freelist: i64 = conn
+                .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+                .expect("query freelist_count");
+            assert_eq!(
+                freelist, 0,
+                "profile {profile} VACUUM must reclaim freelist"
+            );
+
+            let (codec_str, dict_id, data): (String, Option<i64>, Vec<u8>) = conn
+                .query_row(
+                    "SELECT codec, dict_id, data FROM solid_blocks WHERE block_id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .expect("query solid_block 1");
+            assert_eq!(codec_str, expected_codec.to_string());
+            if expected_codec == BlockCodec::Lzma2 {
+                assert_eq!(dict_id, None, "LZMA2 blocks must not attach a zstd dict");
+                assert!(
+                    data.starts_with(b"\xfd7zXZ\x00"),
+                    "LZMA2 solid block must be standard XZ stream"
+                );
+                let dict_rows: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM zstd_dicts", [], |r| r.get(0))
+                    .expect("count dicts");
+                assert_eq!(dict_rows, 0);
+            }
+
+            // Full integrity verification must pass.
+            let report = verify_pack(&guard.path).expect("verify_pack");
+            assert!(
+                report.is_ok(),
+                "profile {profile} verify errors: {:?}",
+                report.errors
+            );
+
+            // PackReader round-trip must return exact document bodies and FTS hits.
+            let reader = PackReader::open(&guard.path, 1024, 4).expect("open PackReader");
+            for (slug, expected_body) in &expected_bodies {
+                let doc = reader.get_document_by_slug(slug).expect("get doc");
+                let body = reader.read_document_body(&doc).expect("read body");
+                assert_eq!(
+                    &body, expected_body,
+                    "profile {profile} mismatch for {slug}"
+                );
+            }
+            let hits = reader.search_fts("pathogens", 5).expect("search_fts");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].slug, "water-boil");
+        }
+    }
+
+    #[test]
+    fn lzma2_never_trains_or_attaches_zstd_dict_even_when_train_dict_enabled() {
+        let guard = TempFileGuard::new("lzma2_no_dict");
+        let config = SolidBlockConfig {
+            target_block_bytes: 2048,
+            compression_level: 1,
+            train_dict: true,
+            dict_max_bytes: 16 * 1024,
+            codec: BlockCodec::Lzma2,
+            ..SolidBlockConfig::default()
+        };
+
+        let mut writer =
+            PackWriter::create(&guard.path, sample_meta_input(), config).expect("create writer");
+        for i in 0..8 {
+            writer.add_document(make_doc(
+                &format!("doc-{i}"),
+                None,
+                DocType::Article,
+                &format!("Field Note {i}"),
+                &"Boiling water and solar disinfection purify drinking water in emergencies. "
+                    .repeat(20),
+                &["water"],
+            ));
+        }
+        writer.finish().expect("finish pack");
+
+        let conn = schema::open_readonly(&guard.path, 1024).expect("open_readonly");
+        let dict_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM zstd_dicts", [], |r| r.get(0))
+            .expect("count dicts");
+        assert_eq!(dict_count, 0);
+
+        let attached_dicts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM solid_blocks WHERE dict_id IS NOT NULL OR codec != 'lzma2'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("check solid_blocks");
+        assert_eq!(attached_dicts, 0);
+
+        let report = verify_pack(&guard.path).expect("verify_pack");
+        assert!(report.is_ok(), "unexpected errors: {:?}", report.errors);
     }
 }
