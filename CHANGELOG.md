@@ -11,8 +11,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - **Top bar on phones**: Below 720px the nav links no longer overflow and squeeze the search box to nothing; they collapse into a labelled "Menu" button that works without JavaScript.
-- **Stale styles after upgrade**: The stylesheet URL is now versioned, so browsers stop using a day-old cached copy against new markup.
+- **Stale styles after upgrade**: The stylesheet URL now carries a hash of the stylesheet, so any CSS change reaches browsers immediately instead of after a day-old cached copy expires.
 - **Missing active nav state** on the Maps and field-note history pages.
+- **Mixed typefaces**: Reading text (library documents, field notes, uploads, Keeper answers) and printed field sheets used a serif font while the rest of the app was sans-serif; the whole app now uses one sans-serif family.
 
 ### Added
 - **Unified `.perg` archival format & compression engine**: SQLite v1 schema (`application_id = "PERG"`), topic-sorted solid Zstd/LZMA2 blocks, domain Zstd dictionary training, contentless FTS5 search, BLAKE3 content-addressed blobs and chunk integrity (`pergamon verify`), tiered compression profiles (`fast`, `compact`, `archive`), automatic random-access 64 KiB Zstd-paged SQLite VFS container (`PERGZDB1`), in-place repacker (`pergamon repack`), and 50-year recovery export (`pergamon export-sqlite`).

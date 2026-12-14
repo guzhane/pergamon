@@ -342,7 +342,7 @@ Official `.perg` packs are built once centrally (deterministically and reproduci
 
 ## 11. User Interface & Reading Experience
 
-- **Warm Archival / Editorial Aesthetic**: Bookish serif reading mode (self-hosted Literata/Source Serif), crisp sans-serif navigation, monospace for code/tables—**zero external requests**.
+- **Warm Archival / Editorial Aesthetic**: One sans-serif family throughout—navigation, headings, and reading text alike (no serif fonts anywhere, including print)—with monospace for code/tables, and **zero external requests**.
 - **Themes**: **Archival Light**, **Night Study Dark**, and **E-Ink High Contrast** (pure `#FFF`/`#000`, crisp borders, zero animations).
 - **100% Server-Rendered HTML + CSS** with minimal progressive vanilla JS (works on Kindle/Kobo e-ink and ancient phones).
 - **Home Page & Navigation**:
@@ -356,7 +356,7 @@ Official `.perg` packs are built once centrally (deterministically and reproduci
   - **Small screens** (`≤ 720px`): The primary nav collapses into the zero-JS `<details>` menu, which then also lists the primary destinations; the search box takes the freed width. Nothing in the top bar may overflow at `360px`.
   - **Page header**: Every non-home page has a `page-head` (title + one-line subtitle on the left, `page-actions` on the right). Top-level pages (one step below Home: Search, Topic, Maps, Keeper, Field Notes, Upload, Bookmarks, Notes, Profiles, System) start directly with the title—a "Library / X" breadcrumb would only repeat the title beneath it. Breadcrumbs appear only on nested pages, where they show the parent path (e.g. `Library / Field Notes / <note> / History`, `Library / Uploads / <file>`). There are no "Back to Library" buttons—the logo and Library link already go home. `page-actions` holds actions only (New, Edit, Cancel, Rescan). Keeper follows the same pattern, with the chat title as the page title and its status pills as `page-actions`. Reader and video shells keep a single "← Library" link at the top of their sidebar instead of a breadcrumb.
   - **Shared primitives over inline styles**: Status colours use pill classes (`pill-ok`, `pill-danger`); new components belong in `archival.css`, not page-local `<style>` blocks.
-  - **Versioned stylesheet**: `base.html` links `/static/archival.css?v=<crate version>` so an upgraded server never renders new markup against a browser's cached copy of the old CSS.
+  - **Versioned stylesheet**: `base.html` links `/static/archival.css?v=<content hash>` (first 12 hex chars of the stylesheet's BLAKE3 hash), so any CSS change gets a new URL and a browser never renders new markup against its cached copy of the old CSS.
 - **Viewers & Cross-Pack Discovery**:
   - **Book & Article Reader**: `65–72ch` measure, collapsible TOC, chapter navigation, margin notes, highlights, bookmarks.
   - **"Related Across Your Library" Sidebar**: Lightweight automatic cross-pack discovery—when reading any article, Pergamon runs a fast bounded lookup by shared taxonomy + title/key terms across all other mounted packs (e.g., linking a Wikipedia medical article directly to *Where There Is No Doctor*, *Survivor Library* manuals, Stack Exchange threads, and instructional videos) with zero extra storage overhead.

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}Pergamon{% endblock %}</title>
   <link rel="icon" type="image/svg+xml" href="/static/logo.svg">
-  <link rel="stylesheet" href="/static/archival.css?v={{ crate::theme::ASSET_VERSION }}">
+  <link rel="stylesheet" href="/static/archival.css?v={{ crate::theme::asset_version() }}">
 </head>
 <body class="{{ theme.css_class() }} {% block body_extra_class %}{% endblock %}">
   <header class="topbar">

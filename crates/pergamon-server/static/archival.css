@@ -51,7 +51,6 @@ body.theme-light {
   --radius-lg: 14px;
   --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-  --font-serif: Georgia, "Liberation Serif", "DejaVu Serif", serif;
   --prose-size: 1.0625rem;
   /* Layout widths: every page shell and the top bar share --page-max so their
      edges line up; long-form reading sheets use the narrower --measure. */
@@ -933,7 +932,7 @@ a.pill:hover {
   margin-top: 10px;
 }
 
-.prose { max-width: 66ch; font-family: var(--font-serif); font-size: var(--prose-size); line-height: 1.72; }
+.prose { max-width: 66ch; font-family: var(--font-sans); font-size: var(--prose-size); line-height: 1.68; }
 .prose h1 { font-family: "Manrope", var(--font-sans); font-size: 1.9375rem; font-weight: 700; line-height: 1.18; letter-spacing: -0.025em; margin-bottom: 10px; }
 .prose h2 { font-family: "Manrope", var(--font-sans); font-size: 1.3125rem; font-weight: 700; letter-spacing: -0.015em; margin: 34px 0 12px; scroll-margin-top: 80px; }
 .prose h3 { font-family: "Manrope", var(--font-sans); font-size: 1.125rem; font-weight: 700; margin: 24px 0 10px; scroll-margin-top: 80px; }
@@ -1379,7 +1378,7 @@ body.theme-eink .wiki-diff-removed {
   .prose {
     max-width: none;
     width: 100%;
-    font-family: var(--font-serif), Georgia, serif;
+    font-family: var(--font-sans);
     font-size: 11pt;
     line-height: 1.5;
     orphans: 3;

@@ -14,9 +14,16 @@ pub const ARCHIVAL_CSS: &str = include_str!("../static/archival.css");
 
 /// Cache-busting token appended to the stylesheet URL (`/static/archival.css?v=...`).
 ///
-/// The stylesheet is served with a day-long `Cache-Control`, so without a versioned URL an
-/// upgraded server would render new markup against a browser's stale copy of the old CSS.
-pub const ASSET_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The stylesheet is served with a day-long `Cache-Control`, so the URL must change whenever
+/// the CSS does; otherwise browsers render new markup against a stale cached copy. Deriving the
+/// token from the stylesheet's own content (first 12 hex chars of its BLAKE3 hash) means any
+/// edit busts the cache, without relying on someone remembering to bump the crate version.
+pub fn asset_version() -> &'static str {
+    static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        blake3::hash(ARCHIVAL_CSS.as_bytes()).to_hex()[..12].to_string()
+    });
+    VERSION.as_str()
+}
 
 /// Pergamon Doric column brand mark, embedded at compile time and served at `/static/logo.svg`.
 pub const LOGO_SVG: &str = include_str!("../static/logo.svg");
@@ -240,6 +247,15 @@ mod tests {
     }
 
     #[test]
+    fn archival_css_uses_no_serif_fonts() {
+        // The app uses one sans-serif family everywhere, including reading text and print.
+        let css = ARCHIVAL_CSS.to_ascii_lowercase().replace("sans-serif", "");
+        for banned in ["serif", "georgia", "times new roman", "literata"] {
+            assert!(!css.contains(banned), "archival.css must not use {banned}");
+        }
+    }
+
+    #[test]
     fn archival_css_defines_all_theme_scopes() {
         assert!(ARCHIVAL_CSS.contains("body.theme-light"));
         assert!(ARCHIVAL_CSS.contains("body.theme-dark"));
@@ -355,8 +371,14 @@ mod tests {
     #[test]
     fn base_layout_keeps_primary_nav_short_and_versions_stylesheet() {
         let base = include_str!("../templates/base.html");
-        assert!(base.contains("/static/archival.css?v={{ crate::theme::ASSET_VERSION }}"));
-        assert!(!ASSET_VERSION.is_empty());
+        assert!(base.contains("/static/archival.css?v={{ crate::theme::asset_version() }}"));
+        assert_eq!(asset_version().len(), 12);
+        assert!(asset_version().chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(
+            asset_version(),
+            &blake3::hash(ARCHIVAL_CSS.as_bytes()).to_hex()[..12],
+            "stylesheet URL token must track the stylesheet content"
+        );
 
         let nav_start = base
             .find("<nav class=\"nav-desktop\"")
