@@ -19,6 +19,7 @@ MAX_READ_P95_MS="${MAX_READ_P95_MS:-75}"
 MAX_CONCURRENT_P95_MS="${MAX_CONCURRENT_P95_MS:-250}"
 CONCURRENT_WORKERS="${CONCURRENT_WORKERS:-4}"
 CONCURRENT_REQS_PER_WORKER="${CONCURRENT_REQS_PER_WORKER:-15}"
+BENCH_COMPARE_PROFILES="${BENCH_COMPARE_PROFILES:-0}"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SERVER_PID=""
@@ -810,3 +811,69 @@ if failures:
 
 print("PASS: All packs verified, RSS budget satisfied, and sequential + concurrent p95 latency budgets met.")
 PYEOF
+
+# 6. Optional tiered compression profile & .perg.zdb size comparison
+if [[ "${BENCH_COMPARE_PROFILES}" == "1" ]]; then
+    if "${PERGAMON_BIN}" repack --help >/dev/null 2>&1 && "${PERGAMON_BIN}" pack-zdb --help >/dev/null 2>&1; then
+        echo "==> Running tiered compression profile comparison (BENCH_COMPARE_PROFILES=1)..."
+        COMPARE_DIR="${WORK_DIR}/profile-compare"
+        mkdir -p "${COMPARE_DIR}"
+        COMPARE_SRC="${PACKS_DIR}/gutenberg-starter.perg"
+
+        "${PERGAMON_BIN}" repack \
+            --input "${COMPARE_SRC}" \
+            --output "${COMPARE_DIR}/gutenberg-compact.perg" \
+            --profile compact >/dev/null
+        "${PERGAMON_BIN}" repack \
+            --input "${COMPARE_SRC}" \
+            --output "${COMPARE_DIR}/gutenberg-archive.perg" \
+            --profile archive >/dev/null
+        "${PERGAMON_BIN}" pack-zdb \
+            --input "${COMPARE_SRC}" \
+            --output "${COMPARE_DIR}/gutenberg-fast.perg.zdb" >/dev/null
+        "${PERGAMON_BIN}" pack-zdb \
+            --input "${COMPARE_DIR}/gutenberg-compact.perg" \
+            --output "${COMPARE_DIR}/gutenberg-compact.perg.zdb" >/dev/null
+
+        python3 - \
+            "${COMPARE_SRC}" \
+            "${COMPARE_DIR}/gutenberg-compact.perg" \
+            "${COMPARE_DIR}/gutenberg-archive.perg" \
+            "${COMPARE_DIR}/gutenberg-fast.perg.zdb" \
+            "${COMPARE_DIR}/gutenberg-compact.perg.zdb" <<'PYEOF'
+import os
+import sys
+
+fast_path, compact_path, archive_path, fast_zdb_path, compact_zdb_path = sys.argv[1:6]
+
+def fmt_bytes(n: int) -> str:
+    if n >= 1024 * 1024:
+        return f"{n / (1024 * 1024):.2f} MiB"
+    return f"{n / 1024:.1f} KiB"
+
+rows = [
+    ("`fast` (`.perg`, baseline)", fast_path),
+    ("`compact` (`.perg`)", compact_path),
+    ("`archive` (`.perg`)", archive_path),
+    ("`fast` + `.perg.zdb`", fast_zdb_path),
+    ("`compact` + `.perg.zdb`", compact_zdb_path),
+]
+
+baseline = os.path.getsize(fast_path)
+
+print()
+print("### 3. Tiered Compression Profile Comparison (`gutenberg-starter`)")
+print()
+print("| Variant | File Size | vs. `fast` `.perg` |")
+print("| --- | ---: | ---: |")
+for label, path in rows:
+    size = os.path.getsize(path)
+    delta_pct = ((size - baseline) / baseline * 100.0) if baseline > 0 else 0.0
+    delta_str = "baseline" if path == fast_path else f"{delta_pct:+.1f}%"
+    print(f"| {label} | {fmt_bytes(size)} | {delta_str} |")
+print()
+PYEOF
+    else
+        echo "==> Skipping BENCH_COMPARE_PROFILES=1: pergamon binary does not support repack/pack-zdb."
+    fi
+fi

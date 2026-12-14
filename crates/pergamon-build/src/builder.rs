@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use pergamon_core::error::Result;
 use pergamon_core::pack::types::{
-    BlobEncoding, ContentFormat, DocType, DocumentInput, MediaTier, PackMeta,
+    BlobEncoding, CompressionProfile, ContentFormat, DocType, DocumentInput, FtsDetail, MediaTier,
+    PackMeta,
 };
 use pergamon_core::pack::writer::{PackWriter, SolidBlockConfig};
 use pergamon_core::taxonomy::classify_taxonomy;
@@ -32,6 +33,22 @@ impl Default for BuildOptions {
             default_taxonomy: Vec::new(),
             max_documents: None,
         }
+    }
+}
+
+impl BuildOptions {
+    /// Configures `solid_block` from a tiered [`CompressionProfile`] preset.
+    #[must_use]
+    pub fn with_compression_profile(mut self, profile: CompressionProfile) -> Self {
+        self.solid_block = SolidBlockConfig::from_profile(profile);
+        self
+    }
+
+    /// Overrides the SQLite FTS5 `detail` storage mode on `solid_block`.
+    #[must_use]
+    pub fn with_fts_detail(mut self, detail: FtsDetail) -> Self {
+        self.solid_block.fts_detail = detail;
+        self
     }
 }
 
@@ -1270,5 +1287,28 @@ mod tests {
             std_body.contains(r#"src="data:image/png;base64,iVBORw0KGgo=""#),
             "{std_body}"
         );
+    }
+
+    #[test]
+    fn build_options_with_compression_profile_and_fts_detail() {
+        let fast = BuildOptions::default().with_compression_profile(CompressionProfile::Fast);
+        assert_eq!(
+            fast.solid_block,
+            SolidBlockConfig::from_profile(CompressionProfile::Fast)
+        );
+
+        let compact = BuildOptions::default().with_compression_profile(CompressionProfile::Compact);
+        assert_eq!(
+            compact.solid_block,
+            SolidBlockConfig::from_profile(CompressionProfile::Compact)
+        );
+        assert_eq!(compact.solid_block.fts_detail, FtsDetail::Column);
+
+        let archive_none = BuildOptions::default()
+            .with_compression_profile(CompressionProfile::Archive)
+            .with_fts_detail(FtsDetail::None);
+        let mut expected = SolidBlockConfig::from_profile(CompressionProfile::Archive);
+        expected.fts_detail = FtsDetail::None;
+        assert_eq!(archive_none.solid_block, expected);
     }
 }
