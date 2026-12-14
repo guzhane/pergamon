@@ -286,6 +286,11 @@ mod tests {
                 template.contains("class=\"ws-shell") && template.contains("class=\"ws-sidebar\""),
                 "{name} must use the shared .ws-shell / .ws-sidebar layout"
             );
+            // Sidebar titles are labels, not links: navigation lives in the breadcrumb.
+            assert!(
+                !template.contains("<a class=\"sb-title\""),
+                "{name} sidebar title must not be a link"
+            );
         }
         for (name, template) in [
             (
