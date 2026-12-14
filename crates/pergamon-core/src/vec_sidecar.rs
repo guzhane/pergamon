@@ -126,10 +126,12 @@ pub fn cosine_similarity_i8(a: &[i8], a_norm: f32, b: &[i8], b_norm: f32) -> f32
     (dot as f64 / denom).clamp(-1.0, 1.0) as f32
 }
 
-/// Returns the `.perg-vec` sidecar path corresponding to a `.perg` pack path
-/// (`<pack_without_ext>.perg-vec`).
+/// Returns the `.perg-vec` sidecar path corresponding to a `.perg` or `.perg.zdb` pack path
+/// (`<pack_stem>.perg-vec`).
 pub fn sidecar_path_for_pack(pack_path: &Path) -> PathBuf {
-    pack_path.with_extension("perg-vec")
+    let mut stem = crate::pack::types::pack_stem_path(pack_path).into_os_string();
+    stem.push(".perg-vec");
+    PathBuf::from(stem)
 }
 
 /// Combines ranked document ID lists from BM25 and vector search using Reciprocal Rank Fusion:
@@ -836,6 +838,26 @@ mod tests {
         assert_eq!(
             sidecar_path_for_pack(Path::new("packs/medical.v2.perg")),
             PathBuf::from("packs/medical.v2.perg-vec")
+        );
+        assert_eq!(
+            sidecar_path_for_pack(Path::new("foo.perg")),
+            PathBuf::from("foo.perg-vec")
+        );
+        assert_eq!(
+            sidecar_path_for_pack(Path::new("foo.perg.zdb")),
+            PathBuf::from("foo.perg-vec")
+        );
+        assert_eq!(
+            sidecar_path_for_pack(Path::new("/dir.v1/foo.PERG.ZDB")),
+            PathBuf::from("/dir.v1/foo.perg-vec")
+        );
+        assert_eq!(
+            sidecar_path_for_pack(Path::new("/dir.v1/foo.v2.perg.zdb")),
+            PathBuf::from("/dir.v1/foo.v2.perg-vec")
+        );
+        assert_eq!(
+            sidecar_path_for_pack(Path::new("/dir.v1/noext")),
+            PathBuf::from("/dir.v1/noext.perg-vec")
         );
     }
 

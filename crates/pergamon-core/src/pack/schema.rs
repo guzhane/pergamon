@@ -170,17 +170,25 @@ pub fn validate_pack_header(conn: &Connection) -> Result<()> {
     }
 }
 
-/// Opens an existing `.perg` file in strict read-only mode with bounded SQLite page cache and header validation.
+/// Opens an existing `.perg` or `.perg.zdb` file in strict read-only mode with bounded SQLite
+/// page cache and header validation.
 pub fn open_readonly(path: &Path, cache_kb: usize) -> Result<Connection> {
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-
-    conn.execute_batch(&format!(
-        "PRAGMA cache_size = -{cache_kb};\n\
-         PRAGMA query_only = ON;"
-    ))?;
+    let conn = if crate::pack::zdb::is_zdb_file(path)? {
+        crate::pack::zdb::open_zdb_readonly(path, cache_kb)?
+    } else {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let cache_kb_capped = u64::try_from(cache_kb)
+            .unwrap_or(u64::MAX)
+            .min(i32::MAX as u64);
+        conn.execute_batch(&format!(
+            "PRAGMA cache_size = -{cache_kb_capped};\n\
+             PRAGMA query_only = ON;"
+        ))?;
+        conn
+    };
 
     validate_pack_header(&conn)?;
     Ok(conn)
@@ -394,5 +402,86 @@ mod tests {
         .expect("create legacy solid_blocks");
 
         assert!(!has_solid_blocks_codec_column(&conn).expect("check legacy codec column"));
+    }
+
+    #[test]
+    fn open_readonly_and_pack_reader_transparently_open_zdb_pack() {
+        use crate::pack::reader::PackReader;
+        use crate::pack::types::{ContentFormat, DocType, DocumentInput, PackMetaInput};
+        use crate::pack::writer::{PackWriter, SolidBlockConfig};
+        use crate::pack::zdb::{DEFAULT_ZDB_CHUNK_SIZE, pack_zdb};
+
+        let perg_guard = TempFileGuard::new("zdb_src");
+        let zdb_guard = TempFileGuard {
+            path: perg_guard.path.with_extension("perg.zdb"),
+        };
+
+        let meta = PackMetaInput {
+            pack_id: "zdb-transparent".to_owned(),
+            title: "ZDB Transparent Open".to_owned(),
+            description: "Tests transparent .perg.zdb opening".to_owned(),
+            source_url: "https://example.org/zdb".to_owned(),
+            license: "CC0-1.0".to_owned(),
+            language: "en".to_owned(),
+            media_tier: MediaTier::Text,
+            created_at: "2026-12-14T00:00:00Z".to_owned(),
+        };
+        let mut writer = PackWriter::create(&perg_guard.path, meta, SolidBlockConfig::default())
+            .expect("create pack writer");
+        writer.add_document(DocumentInput {
+            slug: "solar-still".to_owned(),
+            parent_slug: None,
+            doc_type: DocType::Article,
+            title: "Solar Still Construction".to_owned(),
+            subtitle: None,
+            author: Some("Field Guild".to_owned()),
+            published_year: Some(2026),
+            language: "en".to_owned(),
+            summary: Some("Condensing potable water from soil moisture.".to_owned()),
+            content_format: ContentFormat::Html,
+            body: b"<article><p>Dig a shallow pit and drape clear plastic sheeting.</p></article>"
+                .to_vec(),
+            plain_text: "Dig a shallow pit and drape clear plastic sheeting for condensation."
+                .to_owned(),
+            toc_json: None,
+            metadata_json: None,
+            word_count: 11,
+            taxonomy: vec!["survival/water".to_owned()],
+        });
+        writer.finish().expect("finish .perg");
+
+        pack_zdb(&perg_guard.path, &zdb_guard.path, 3, DEFAULT_ZDB_CHUNK_SIZE).expect("pack_zdb");
+
+        // schema::open_readonly transparently opens the .perg.zdb container and enforces read-only.
+        let conn = open_readonly(&zdb_guard.path, 2048).expect("open_readonly on .perg.zdb");
+        let loaded_meta = PackMeta::read_from_conn(&conn).expect("read pack_meta from zdb");
+        assert_eq!(loaded_meta.pack_id, "zdb-transparent");
+        let write_err = conn
+            .execute(
+                "INSERT INTO pack_meta (key, value) VALUES ('ro_test', 'fail')",
+                [],
+            )
+            .expect_err("zdb connection must reject writes");
+        assert!(matches!(write_err, rusqlite::Error::SqliteFailure(_, _)));
+        drop(conn);
+
+        // PackReader::open transparently reads documents and runs FTS5 search over .perg.zdb.
+        let reader = PackReader::open(&zdb_guard.path, 2048, 4).expect("PackReader::open on zdb");
+        let doc = reader
+            .get_document_by_slug("solar-still")
+            .expect("get_document_by_slug");
+        assert_eq!(doc.title, "Solar Still Construction");
+        let body = reader.read_document_body(&doc).expect("read_document_body");
+        assert!(
+            std::str::from_utf8(&body)
+                .expect("utf8 body")
+                .contains("clear plastic sheeting")
+        );
+
+        let hits = reader
+            .search_fts("condensation", 5)
+            .expect("FTS5 search on zdb");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].slug, "solar-still");
     }
 }

@@ -375,6 +375,10 @@ pub(crate) fn is_safe_map_filename(filename: &str) -> bool {
 /// Mismatches are collected into the returned report's `errors`; `Err` is reserved
 /// for conditions that prevent verification from running at all.
 pub fn verify_pack(path: &Path) -> Result<VerifyReport> {
+    if crate::pack::zdb::is_zdb_file(path)? {
+        crate::pack::zdb::verify_zdb_container(path)?;
+    }
+
     let conn = schema::open_readonly(path, VERIFY_CACHE_KB)?;
     let meta = PackMeta::read_from_conn(&conn)?;
     let dicts = load_dicts(&conn)?;
@@ -1606,6 +1610,54 @@ mod tests {
                 .any(|e| e.contains("blob:1") && e.contains("exceeds maximum allowed")),
             "errors: {:?}",
             report.errors
+        );
+    }
+
+    #[test]
+    fn verify_pack_succeeds_on_valid_zdb_and_fails_on_corrupted_zdb() {
+        use crate::pack::zdb::{DEFAULT_ZDB_CHUNK_SIZE, pack_zdb};
+
+        let fx = Fixture::new("zdb_verify");
+        build_valid_pack(&fx);
+
+        let zdb_path = fx.dir.join("pack.perg.zdb");
+        pack_zdb(&fx.path, &zdb_path, 3, DEFAULT_ZDB_CHUNK_SIZE).expect("pack_zdb");
+
+        let report = verify_pack(&zdb_path).expect("verify_pack on valid .perg.zdb");
+        assert!(report.is_ok(), "unexpected errors: {:?}", report.errors);
+        assert_eq!(report.pack_id, "test-pack");
+        assert_eq!(report.blocks_checked, 2);
+        assert_eq!(report.blobs_checked, 2);
+        assert_eq!(report.media_files_checked, 2);
+        assert_eq!(report.root_hash.len(), 64);
+
+        // Flip a byte inside the compressed chunk payload (after the 64-byte header).
+        let original = fs::read(&zdb_path).expect("read valid zdb");
+        let mut flipped_chunk = original.clone();
+        flipped_chunk[64 + 8] ^= 0xFF;
+        fs::write(&zdb_path, &flipped_chunk).expect("write byte-flipped zdb");
+
+        let err = verify_pack(&zdb_path).expect_err("corrupted ZDB chunk must return Err");
+        assert!(
+            matches!(
+                err,
+                PergamonError::Compression(_)
+                    | PergamonError::IntegrityMismatch { .. }
+                    | PergamonError::InvalidPack(_)
+            ),
+            "unexpected error variant: {err:?}"
+        );
+
+        // Flip a byte in the header raw_blake3 digest (bytes 32..64).
+        let mut flipped_hash = original;
+        flipped_hash[40] ^= 0x01;
+        fs::write(&zdb_path, &flipped_hash).expect("write hash-flipped zdb");
+
+        let hash_err =
+            verify_pack(&zdb_path).expect_err("ZDB header raw_blake3 mismatch must return Err");
+        assert!(
+            matches!(hash_err, PergamonError::IntegrityMismatch { .. }),
+            "expected IntegrityMismatch, got {hash_err:?}"
         );
     }
 }
