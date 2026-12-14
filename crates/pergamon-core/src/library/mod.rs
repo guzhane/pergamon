@@ -3,6 +3,7 @@
 
 pub mod annotations;
 pub mod bookmarks;
+pub mod keeper_chats;
 pub mod profiles;
 pub mod schema;
 pub mod sync;

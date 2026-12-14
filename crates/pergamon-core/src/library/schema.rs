@@ -119,6 +119,28 @@ CREATE VIRTUAL TABLE IF NOT EXISTS fts_local USING fts5(
     tags,
     tokenize='porter unicode61 remove_diacritics 2'
 );
+
+CREATE TABLE IF NOT EXISTS keeper_chats (
+    chat_id    TEXT PRIMARY KEY,
+    profile_id TEXT REFERENCES profiles(profile_id) ON DELETE CASCADE,
+    title      TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_keeper_chats_profile_updated ON keeper_chats(profile_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS keeper_messages (
+    message_id         TEXT PRIMARY KEY,
+    chat_id            TEXT NOT NULL REFERENCES keeper_chats(chat_id) ON DELETE CASCADE,
+    role               TEXT NOT NULL,
+    content            TEXT NOT NULL,
+    tier               TEXT NOT NULL DEFAULT '',
+    model              TEXT NOT NULL DEFAULT '',
+    citations_json     TEXT NOT NULL DEFAULT '[]',
+    safety_banner_json TEXT NOT NULL DEFAULT '',
+    created_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_keeper_messages_chat_created ON keeper_messages(chat_id, created_at ASC);
 "#;
 
 /// Initializes all M2 `library.db` tables, indexes, FTS5 virtual tables, and idempotent
@@ -283,6 +305,8 @@ mod tests {
             "wiki_revisions",
             "uploads",
             "fts_local",
+            "keeper_chats",
+            "keeper_messages",
         ];
 
         for table in expected_tables {

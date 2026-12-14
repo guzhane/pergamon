@@ -891,6 +891,75 @@ explicitly state what cannot be answered from the mounted library."
     ]
 }
 
+/// Builds grounded chat messages including recent prior conversation turns budgeted by tier.
+pub fn build_grounded_messages_with_history(
+    question: &str,
+    passages: &[RetrievedPassage],
+    history: &[ChatMessage],
+    tier: KeeperTier,
+) -> Vec<ChatMessage> {
+    let mut base = build_grounded_messages(question, passages, tier);
+    let max_history = match tier {
+        KeeperTier::Tier0 => 0,
+        KeeperTier::Tier1 => 2,
+        KeeperTier::Tier2 => 4,
+        KeeperTier::Tier3 | KeeperTier::Tier4 => 6,
+    };
+    if max_history == 0 || history.is_empty() || base.len() < 2 {
+        return base;
+    }
+
+    let user_msg = base.pop().expect("user message");
+    let start = history.len().saturating_sub(max_history);
+    for msg in &history[start..] {
+        if msg.role != "user" && msg.role != "assistant" {
+            continue;
+        }
+        let clipped = truncate_chars_on_word_boundary(msg.content.trim(), 400);
+        if clipped.is_empty() {
+            continue;
+        }
+        base.push(ChatMessage {
+            role: msg.role.clone(),
+            content: clipped,
+        });
+    }
+    base.push(user_msg);
+    base
+}
+
+async fn retrieve_passages_with_history_fallback(
+    registry: &PackRegistry,
+    library: Arc<LibraryDb>,
+    client: &KeeperClient,
+    question: &str,
+    history: &[ChatMessage],
+    tier: KeeperTier,
+) -> Vec<RetrievedPassage> {
+    let passages =
+        retrieve_passages_shared(registry, Arc::clone(&library), client, question, tier).await;
+    if !passages.is_empty() || history.is_empty() {
+        return passages;
+    }
+
+    // Follow-up prompts like "Explain to me step by step" or "What materials do I need?"
+    // often lack the topic nouns from earlier turns. Walk backwards through prior user
+    // questions to recover the active thread's grounded passages.
+    for prev_user in history.iter().rev().filter(|m| m.role == "user").take(3) {
+        let prev_q = prev_user.content.trim();
+        if prev_q.is_empty() || prev_q.eq_ignore_ascii_case(question.trim()) {
+            continue;
+        }
+        let fallback =
+            retrieve_passages_shared(registry, Arc::clone(&library), client, prev_q, tier).await;
+        if !fallback.is_empty() {
+            return fallback;
+        }
+    }
+
+    Vec::new()
+}
+
 /// Runs the full non-streaming grounded Library Keeper pipeline.
 ///
 /// Returns an error if `Tier0` or unconfigured. When no matching documents exist in the
@@ -935,16 +1004,30 @@ pub async fn ask_keeper(
 }
 
 /// Shared-`Arc` variant of [`ask_keeper`] running all retrieval inside `spawn_blocking`.
+#[allow(dead_code)]
 pub(crate) async fn ask_keeper_shared(
     registry: &PackRegistry,
     library: Arc<LibraryDb>,
     client: &KeeperClient,
     question: &str,
 ) -> std::result::Result<KeeperAnswer, String> {
+    ask_keeper_shared_with_history(registry, library, client, question, &[]).await
+}
+
+/// Shared-`Arc` variant of [`ask_keeper`] with multi-turn chat history support.
+pub(crate) async fn ask_keeper_shared_with_history(
+    registry: &PackRegistry,
+    library: Arc<LibraryDb>,
+    client: &KeeperClient,
+    question: &str,
+    history: &[ChatMessage],
+) -> std::result::Result<KeeperAnswer, String> {
     let tier = validate_keeper_request(client, question)?;
     let budget = budget_for_tier(tier);
 
-    let passages = retrieve_passages_shared(registry, library, client, question, tier).await;
+    let passages =
+        retrieve_passages_with_history_fallback(registry, library, client, question, history, tier)
+            .await;
     let safety_banner = detect_safety_banner(question, &passages);
 
     if passages.is_empty() {
@@ -958,7 +1041,7 @@ pub(crate) async fn ask_keeper_shared(
         });
     }
 
-    let messages = build_grounded_messages(question, &passages, tier);
+    let messages = build_grounded_messages_with_history(question, &passages, history, tier);
     let completion = client
         .chat_completion(messages, budget.max_output_tokens, GROUNDED_TEMPERATURE)
         .await?;
@@ -1011,6 +1094,7 @@ pub async fn ask_keeper_stream(
 }
 
 /// Shared-`Arc` variant of [`ask_keeper_stream`] running all retrieval inside `spawn_blocking`.
+#[allow(dead_code)]
 pub(crate) async fn ask_keeper_stream_shared(
     registry: &PackRegistry,
     library: Arc<LibraryDb>,
@@ -1024,10 +1108,30 @@ pub(crate) async fn ask_keeper_stream_shared(
     ),
     String,
 > {
+    ask_keeper_stream_shared_with_history(registry, library, client, question, &[]).await
+}
+
+/// Shared-`Arc` variant of [`ask_keeper_stream`] with multi-turn chat history support.
+pub(crate) async fn ask_keeper_stream_shared_with_history(
+    registry: &PackRegistry,
+    library: Arc<LibraryDb>,
+    client: &KeeperClient,
+    question: &str,
+    history: &[ChatMessage],
+) -> std::result::Result<
+    (
+        Vec<RetrievedPassage>,
+        Option<SafetyBanner>,
+        mpsc::Receiver<std::result::Result<String, String>>,
+    ),
+    String,
+> {
     let tier = validate_keeper_request(client, question)?;
     let budget = budget_for_tier(tier);
 
-    let passages = retrieve_passages_shared(registry, library, client, question, tier).await;
+    let passages =
+        retrieve_passages_with_history_fallback(registry, library, client, question, history, tier)
+            .await;
     let safety_banner = detect_safety_banner(question, &passages);
 
     if passages.is_empty() {
@@ -1036,7 +1140,7 @@ pub(crate) async fn ask_keeper_stream_shared(
         return Ok((Vec::new(), safety_banner, rx));
     }
 
-    let messages = build_grounded_messages(question, &passages, tier);
+    let messages = build_grounded_messages_with_history(question, &passages, history, tier);
     let rx = client
         .chat_completion_stream(messages, budget.max_output_tokens, GROUNDED_TEMPERATURE)
         .await?;
@@ -1295,9 +1399,16 @@ fn run_fts_candidates(
             .then_with(|| a.2.slug.cmp(&b.2.slug))
     });
 
-    for (_, _, hit) in extra {
+    // When the strict multi-term query already returned hits, require fallback candidates
+    // to match at least 2 query keywords so generic single-word hits (e.g. "build") do not
+    // pollute the retrieved context and Sources drawer.
+    let min_fallback_overlap = if hits.is_empty() { 1 } else { 2 };
+    for (overlap, _, hit) in extra {
         if hits.len() >= limit {
             break;
+        }
+        if overlap < min_fallback_overlap {
+            continue;
         }
         if seen.insert((hit.pack_id.clone(), hit.slug.clone())) {
             hits.push(hit);

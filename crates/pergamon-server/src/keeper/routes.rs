@@ -10,7 +10,7 @@ use std::task::{Context, Poll};
 
 use askama::Template;
 use axum::body::{Body, Bytes};
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -21,10 +21,12 @@ use pergamon_core::library::annotations::{
     MAX_DOC_TITLE_CHARS, MAX_NOTE_BODY_CHARS, MAX_PACK_ID_CHARS, MAX_SLUG_CHARS,
     MAX_TEXT_QUOTE_CHARS, NewAnnotation,
 };
+use pergamon_core::library::keeper_chats::{KeeperChat, KeeperChatMessage, NewKeeperMessage};
 use pergamon_core::library::wiki::{DEFAULT_WIKI_AUTHOR, MAX_WIKI_SLUG_LEN, slugify_wiki_title};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+use crate::keeper::client::ChatMessage;
 use crate::keeper::rag::{self, RetrievedPassage, SafetyBanner};
 use crate::profiles_routes;
 use crate::routes::{AppState, theme_from_headers};
@@ -46,6 +48,10 @@ pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/keeper", get(keeper_get_handler).post(keeper_post_handler))
         .route("/keeper/stream", post(keeper_stream_handler))
+        .route(
+            "/keeper/chats/{chat_id}/delete",
+            post(keeper_delete_chat_handler),
+        )
         .route("/keeper/save-wiki", post(keeper_save_wiki_handler))
         .route("/keeper/save-note", post(keeper_save_note_handler))
 }
@@ -59,17 +65,40 @@ struct KeeperTemplate {
     tier: String,
     model_label: String,
     question: String,
-    has_answer: bool,
-    answer_html: String,
-    answer_raw: String,
-    answer_model: String,
-    safety_banner: Option<SafetyBanner>,
+    active_chat_id: String,
+    active_chat_title: String,
+    chats: Vec<KeeperChatSidebarItem>,
+    messages: Vec<KeeperMessageView>,
+    error: Option<String>,
+}
+
+struct KeeperChatSidebarItem {
+    chat_id: String,
+    title: String,
+    updated_label: String,
+    message_count: u64,
+    is_active: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct StoredSafetyBanner {
+    domain: String,
+    message: String,
+}
+
+struct KeeperMessageView {
+    is_user: bool,
+    content_raw: String,
+    content_html: String,
+    tier: String,
+    model: String,
+    safety_banner: Option<StoredSafetyBanner>,
     passages: Vec<KeeperPassageView>,
+    question_for_save: String,
     citations_json: String,
     note_pack_id: String,
     note_slug: String,
     note_doc_title: String,
-    error: Option<String>,
 }
 
 struct KeeperPassageView {
@@ -98,12 +127,16 @@ impl From<&RetrievedPassage> for KeeperPassageView {
 struct KeeperQueryParams {
     #[serde(default)]
     q: String,
+    #[serde(default)]
+    chat: String,
 }
 
 #[derive(Deserialize)]
 struct KeeperAskForm {
     #[serde(default)]
     question: String,
+    #[serde(default)]
+    chat_id: String,
 }
 
 #[derive(Deserialize)]
@@ -149,6 +182,8 @@ struct SavedCitation {
 
 #[derive(Serialize)]
 struct SseMetaPayload {
+    chat_id: String,
+    chat_title: String,
     passages: Vec<RetrievedPassage>,
     safety_banner: Option<SafetyBanner>,
     tier: String,
@@ -178,9 +213,21 @@ async fn keeper_get_handler(
     let theme = theme_from_headers(&headers);
     let current = profiles_routes::current_profile(&state, &headers);
     let is_signed_in = current.is_some();
+    let profile_id = current.as_ref().map(|p| p.profile_id.clone());
     let active_profile = current.map(|p| p.display_name);
     let question = sanitize_question(&query.q);
+    let requested_chat = query.chat.trim().to_owned();
     let model_label = status.model.unwrap_or_else(|| "local-model".to_owned());
+
+    let (chats, active_chat, raw_messages) =
+        load_chat_context(&state.library, profile_id.as_deref(), &requested_chat).await;
+
+    let (active_chat_id, active_chat_title) = match active_chat {
+        Some(chat) => (chat.chat_id, chat.title),
+        None => (String::new(), "New Chat".to_owned()),
+    };
+    let sidebar = build_sidebar_items(&chats, &active_chat_id);
+    let messages = build_message_views(&raw_messages, &model_label);
 
     render_template(
         StatusCode::OK,
@@ -191,16 +238,10 @@ async fn keeper_get_handler(
             tier: status.tier.to_string(),
             model_label,
             question,
-            has_answer: false,
-            answer_html: String::new(),
-            answer_raw: String::new(),
-            answer_model: String::new(),
-            safety_banner: None,
-            passages: Vec::new(),
-            citations_json: "[]".to_owned(),
-            note_pack_id: "keeper".to_owned(),
-            note_slug: "keeper-note".to_owned(),
-            note_doc_title: "Library Keeper Answer".to_owned(),
+            active_chat_id,
+            active_chat_title,
+            chats: sidebar,
+            messages,
             error: None,
         },
     )
@@ -219,11 +260,22 @@ async fn keeper_post_handler(
     let theme = theme_from_headers(&headers);
     let current = profiles_routes::current_profile(&state, &headers);
     let is_signed_in = current.is_some();
+    let profile_id = current.as_ref().map(|p| p.profile_id.clone());
     let active_profile = current.map(|p| p.display_name);
     let question = sanitize_question(&form.question);
+    let requested_chat = form.chat_id.trim().to_owned();
     let default_model = status.model.unwrap_or_else(|| "local-model".to_owned());
 
     if question.is_empty() {
+        let (chats, active_chat, raw_messages) =
+            load_chat_context(&state.library, profile_id.as_deref(), &requested_chat).await;
+        let (active_chat_id, active_chat_title) = match active_chat {
+            Some(chat) => (chat.chat_id, chat.title),
+            None => (String::new(), "New Chat".to_owned()),
+        };
+        let sidebar = build_sidebar_items(&chats, &active_chat_id);
+        let messages = build_message_views(&raw_messages, &default_model);
+
         return render_template(
             StatusCode::BAD_REQUEST,
             &KeeperTemplate {
@@ -233,46 +285,86 @@ async fn keeper_post_handler(
                 tier: status.tier.to_string(),
                 model_label: default_model,
                 question,
-                has_answer: false,
-                answer_html: String::new(),
-                answer_raw: String::new(),
-                answer_model: String::new(),
-                safety_banner: None,
-                passages: Vec::new(),
-                citations_json: "[]".to_owned(),
-                note_pack_id: "keeper".to_owned(),
-                note_slug: "keeper-note".to_owned(),
-                note_doc_title: "Library Keeper Answer".to_owned(),
+                active_chat_id,
+                active_chat_title,
+                chats: sidebar,
+                messages,
                 error: Some("Please enter a question to ask the Library Keeper.".to_owned()),
             },
         );
     }
 
-    match rag::ask_keeper_shared(
+    let (chat, history) = ensure_chat_and_history(
+        &state.library,
+        profile_id.as_deref(),
+        &requested_chat,
+        &question,
+    )
+    .await;
+
+    match rag::ask_keeper_shared_with_history(
         &state.registry,
         Arc::clone(&state.library),
         &state.keeper,
         &question,
+        &history,
     )
     .await
     {
         Ok(result) => {
-            let answer_html = render_answer_with_citations_html(&result.answer, &result.passages);
             let answer_model = if result.model.trim().is_empty() {
                 default_model.clone()
             } else {
                 result.model.clone()
             };
-            let saved_citations = to_saved_citations(&result.passages);
-            let citations_json =
-                serde_json::to_string(&saved_citations).unwrap_or_else(|_| "[]".to_owned());
-            let (note_pack_id, note_slug, note_doc_title) =
-                resolve_note_target(&result.passages, &question);
-            let passage_views: Vec<KeeperPassageView> = result
-                .passages
-                .iter()
-                .map(KeeperPassageView::from)
-                .collect();
+            let passages_json =
+                serde_json::to_string(&result.passages).unwrap_or_else(|_| "[]".to_owned());
+            let banner_json = result
+                .safety_banner
+                .as_ref()
+                .and_then(|b| serde_json::to_string(b).ok())
+                .unwrap_or_default();
+
+            if let Some(ref active) = chat {
+                let lib = Arc::clone(&state.library);
+                let chat_id = active.chat_id.clone();
+                let q_clone = question.clone();
+                let ans_clone = result.answer.clone();
+                let tier_str = result.tier.to_string();
+                let model_clone = answer_model.clone();
+                let p_json = passages_json.clone();
+                let b_json = banner_json.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = lib.append_keeper_message(NewKeeperMessage {
+                        chat_id: &chat_id,
+                        role: "user",
+                        content: &q_clone,
+                        tier: "",
+                        model: "",
+                        citations_json: "[]",
+                        safety_banner_json: "",
+                    });
+                    let _ = lib.append_keeper_message(NewKeeperMessage {
+                        chat_id: &chat_id,
+                        role: "assistant",
+                        content: &ans_clone,
+                        tier: &tier_str,
+                        model: &model_clone,
+                        citations_json: &p_json,
+                        safety_banner_json: &b_json,
+                    });
+                })
+                .await;
+            }
+
+            let active_chat_id = chat.as_ref().map(|c| c.chat_id.clone()).unwrap_or_default();
+            let (chats, active_chat, raw_messages) =
+                load_chat_context(&state.library, profile_id.as_deref(), &active_chat_id).await;
+            let active_chat_title = active_chat
+                .map(|c| c.title)
+                .unwrap_or_else(|| "New Chat".to_owned());
+            let sidebar = build_sidebar_items(&chats, &active_chat_id);
+            let messages = build_message_views(&raw_messages, &answer_model);
 
             render_template(
                 StatusCode::OK,
@@ -281,24 +373,27 @@ async fn keeper_post_handler(
                     active_profile,
                     is_signed_in,
                     tier: result.tier.to_string(),
-                    model_label: answer_model.clone(),
-                    question,
-                    has_answer: true,
-                    answer_html,
-                    answer_raw: result.answer,
-                    answer_model,
-                    safety_banner: result.safety_banner,
-                    passages: passage_views,
-                    citations_json,
-                    note_pack_id,
-                    note_slug,
-                    note_doc_title,
+                    model_label: answer_model,
+                    question: String::new(),
+                    active_chat_id,
+                    active_chat_title,
+                    chats: sidebar,
+                    messages,
                     error: None,
                 },
             )
         }
         Err(err) => {
             tracing::warn!(error = %err, "Keeper request failed");
+            let active_chat_id = chat.as_ref().map(|c| c.chat_id.clone()).unwrap_or_default();
+            let (chats, active_chat, raw_messages) =
+                load_chat_context(&state.library, profile_id.as_deref(), &active_chat_id).await;
+            let active_chat_title = active_chat
+                .map(|c| c.title)
+                .unwrap_or_else(|| "New Chat".to_owned());
+            let sidebar = build_sidebar_items(&chats, &active_chat_id);
+            let messages = build_message_views(&raw_messages, &default_model);
+
             render_template(
                 StatusCode::BAD_GATEWAY,
                 &KeeperTemplate {
@@ -308,16 +403,10 @@ async fn keeper_post_handler(
                     tier: status.tier.to_string(),
                     model_label: default_model,
                     question,
-                    has_answer: false,
-                    answer_html: String::new(),
-                    answer_raw: String::new(),
-                    answer_model: String::new(),
-                    safety_banner: None,
-                    passages: Vec::new(),
-                    citations_json: "[]".to_owned(),
-                    note_pack_id: "keeper".to_owned(),
-                    note_slug: "keeper-note".to_owned(),
-                    note_doc_title: "Library Keeper Answer".to_owned(),
+                    active_chat_id,
+                    active_chat_title,
+                    chats: sidebar,
+                    messages,
                     error: Some(format!("Library Keeper could not answer right now: {err}")),
                 },
             )
@@ -339,8 +428,8 @@ async fn keeper_stream_handler(
         return (StatusCode::PAYLOAD_TOO_LARGE, "Request body too large").into_response();
     }
 
-    let raw_question = match parse_stream_question(&headers, &body) {
-        Ok(q) => q,
+    let (raw_question, raw_chat_id) = match parse_stream_request(&headers, &body) {
+        Ok(parts) => parts,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
     };
     let question = sanitize_question(&raw_question);
@@ -348,33 +437,114 @@ async fn keeper_stream_handler(
         return (StatusCode::BAD_REQUEST, "Question must not be empty").into_response();
     }
 
-    let (passages, safety_banner, rx) = match rag::ask_keeper_stream_shared(
-        &state.registry,
-        Arc::clone(&state.library),
-        &state.keeper,
+    let current = profiles_routes::current_profile(&state, &headers);
+    let profile_id = current.as_ref().map(|p| p.profile_id.clone());
+    let (chat, history) = ensure_chat_and_history(
+        &state.library,
+        profile_id.as_deref(),
+        &raw_chat_id,
         &question,
     )
-    .await
-    {
-        Ok(parts) => parts,
-        Err(err) => {
-            tracing::warn!(error = %err, "Keeper stream request failed");
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("Library Keeper error: {err}"),
-            )
-                .into_response();
-        }
+    .await;
+
+    let (passages, safety_banner, mut upstream_rx) =
+        match rag::ask_keeper_stream_shared_with_history(
+            &state.registry,
+            Arc::clone(&state.library),
+            &state.keeper,
+            &question,
+            &history,
+        )
+        .await
+        {
+            Ok(parts) => parts,
+            Err(err) => {
+                tracing::warn!(error = %err, "Keeper stream request failed");
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    format!("Library Keeper error: {err}"),
+                )
+                    .into_response();
+            }
+        };
+
+    let model_name = status.model.unwrap_or_else(|| "local-model".to_owned());
+    let tier_str = status.tier.to_string();
+    let (chat_id, chat_title) = match &chat {
+        Some(c) => (c.chat_id.clone(), c.title.clone()),
+        None => (String::new(), "New Chat".to_owned()),
     };
 
+    if !chat_id.is_empty() {
+        let lib = Arc::clone(&state.library);
+        let cid = chat_id.clone();
+        let q_clone = question.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = lib.append_keeper_message(NewKeeperMessage {
+                chat_id: &cid,
+                role: "user",
+                content: &q_clone,
+                tier: "",
+                model: "",
+                citations_json: "[]",
+                safety_banner_json: "",
+            });
+        })
+        .await;
+    }
+
+    let passages_json = serde_json::to_string(&passages).unwrap_or_else(|_| "[]".to_owned());
+    let banner_json = safety_banner
+        .as_ref()
+        .and_then(|b| serde_json::to_string(b).ok())
+        .unwrap_or_default();
+
     let meta_payload = SseMetaPayload {
+        chat_id: chat_id.clone(),
+        chat_title,
         passages,
         safety_banner,
-        tier: status.tier.to_string(),
-        model: status.model.unwrap_or_else(|| "local-model".to_owned()),
+        tier: tier_str.clone(),
+        model: model_name.clone(),
     };
     let meta_json = serde_json::to_string(&meta_payload).unwrap_or_else(|_| "{}".to_owned());
     let meta_frame = Bytes::from(format!("event: meta\ndata: {meta_json}\n\n"));
+
+    let (tx, rx) = mpsc::channel::<std::result::Result<String, String>>(64);
+    let lib_persist = Arc::clone(&state.library);
+    tokio::spawn(async move {
+        let mut accumulated = String::new();
+        let mut had_error = false;
+        while let Some(item) = upstream_rx.recv().await {
+            match item {
+                Ok(delta) => {
+                    accumulated.push_str(&delta);
+                    if tx.send(Ok(delta)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    had_error = true;
+                    let _ = tx.send(Err(err)).await;
+                    break;
+                }
+            }
+        }
+        if !had_error && !chat_id.is_empty() && !accumulated.trim().is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = lib_persist.append_keeper_message(NewKeeperMessage {
+                    chat_id: &chat_id,
+                    role: "assistant",
+                    content: accumulated.trim(),
+                    tier: &tier_str,
+                    model: &model_name,
+                    citations_json: &passages_json,
+                    safety_banner_json: &banner_json,
+                });
+            })
+            .await;
+        }
+    });
 
     let stream = KeeperSseStream {
         meta_frame: Some(meta_frame),
@@ -401,6 +571,29 @@ async fn keeper_stream_handler(
         Body::from_stream(stream),
     )
         .into_response()
+}
+
+async fn keeper_delete_chat_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(chat_id): Path<String>,
+) -> Response {
+    if !state.keeper.is_available().await {
+        return keeper_not_found();
+    }
+
+    let current = profiles_routes::current_profile(&state, &headers);
+    let profile_id = current.map(|p| p.profile_id);
+    let lib = Arc::clone(&state.library);
+    let cid = chat_id.trim().to_owned();
+    if !cid.is_empty() {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = lib.delete_keeper_chat(&cid, profile_id.as_deref());
+        })
+        .await;
+    }
+
+    Redirect::to("/keeper").into_response()
 }
 
 async fn keeper_save_wiki_handler(
@@ -678,7 +871,147 @@ fn sanitize_question(raw: &str) -> String {
     cleaned.trim().to_owned()
 }
 
-fn parse_stream_question(headers: &HeaderMap, body: &[u8]) -> std::result::Result<String, String> {
+async fn load_chat_context(
+    library: &Arc<pergamon_core::library::LibraryDb>,
+    profile_id: Option<&str>,
+    requested_chat_id: &str,
+) -> (Vec<KeeperChat>, Option<KeeperChat>, Vec<KeeperChatMessage>) {
+    let lib = Arc::clone(library);
+    let pid = profile_id.map(str::to_owned);
+    let req_cid = requested_chat_id.trim().to_owned();
+    tokio::task::spawn_blocking(move || {
+        let chats = lib
+            .list_keeper_chats(pid.as_deref(), 50)
+            .unwrap_or_default();
+        if req_cid.is_empty() {
+            return (chats, None, Vec::new());
+        }
+        let active = lib.get_keeper_chat(&req_cid, pid.as_deref()).ok().flatten();
+        let messages = if active.is_some() {
+            lib.list_keeper_messages(&req_cid, pid.as_deref())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        (chats, active, messages)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+async fn ensure_chat_and_history(
+    library: &Arc<pergamon_core::library::LibraryDb>,
+    profile_id: Option<&str>,
+    requested_chat_id: &str,
+    question: &str,
+) -> (Option<KeeperChat>, Vec<ChatMessage>) {
+    let lib = Arc::clone(library);
+    let pid = profile_id.map(str::to_owned);
+    let req_cid = requested_chat_id.trim().to_owned();
+    let q = question.to_owned();
+    tokio::task::spawn_blocking(move || {
+        if !req_cid.is_empty()
+            && let Ok(Some(existing)) = lib.get_keeper_chat(&req_cid, pid.as_deref())
+        {
+            let prior = lib
+                .list_keeper_messages(&existing.chat_id, pid.as_deref())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|m| ChatMessage {
+                    role: m.role,
+                    content: m.content,
+                })
+                .collect();
+            return (Some(existing), prior);
+        }
+        let created = lib.create_keeper_chat(pid.as_deref(), &q).ok();
+        (created, Vec::new())
+    })
+    .await
+    .unwrap_or((None, Vec::new()))
+}
+
+fn build_sidebar_items(chats: &[KeeperChat], active_chat_id: &str) -> Vec<KeeperChatSidebarItem> {
+    chats
+        .iter()
+        .map(|c| {
+            let updated_label = c.updated_at.get(0..10).unwrap_or(&c.updated_at).to_owned();
+            KeeperChatSidebarItem {
+                chat_id: c.chat_id.clone(),
+                title: c.title.clone(),
+                updated_label,
+                message_count: c.message_count,
+                is_active: !active_chat_id.is_empty() && c.chat_id == active_chat_id,
+            }
+        })
+        .collect()
+}
+
+fn build_message_views(raw: &[KeeperChatMessage], fallback_model: &str) -> Vec<KeeperMessageView> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut last_user_question = String::new();
+    for msg in raw {
+        if msg.role == "user" {
+            last_user_question = msg.content.clone();
+            out.push(KeeperMessageView {
+                is_user: true,
+                content_raw: msg.content.clone(),
+                content_html: String::new(),
+                tier: String::new(),
+                model: String::new(),
+                safety_banner: None,
+                passages: Vec::new(),
+                question_for_save: String::new(),
+                citations_json: "[]".to_owned(),
+                note_pack_id: "keeper".to_owned(),
+                note_slug: "keeper-note".to_owned(),
+                note_doc_title: "Library Keeper Answer".to_owned(),
+            });
+        } else {
+            let passages: Vec<RetrievedPassage> =
+                serde_json::from_str(&msg.citations_json).unwrap_or_default();
+            let safety_banner: Option<StoredSafetyBanner> =
+                if msg.safety_banner_json.trim().is_empty() {
+                    None
+                } else {
+                    serde_json::from_str(&msg.safety_banner_json).ok()
+                };
+            let content_html = render_answer_with_citations_html(&msg.content, &passages);
+            let saved_citations = to_saved_citations(&passages);
+            let citations_json =
+                serde_json::to_string(&saved_citations).unwrap_or_else(|_| "[]".to_owned());
+            let (note_pack_id, note_slug, note_doc_title) =
+                resolve_note_target(&passages, &last_user_question);
+            let passage_views: Vec<KeeperPassageView> =
+                passages.iter().map(KeeperPassageView::from).collect();
+            let model = if msg.model.trim().is_empty() {
+                fallback_model.to_owned()
+            } else {
+                msg.model.clone()
+            };
+            out.push(KeeperMessageView {
+                is_user: false,
+                content_raw: msg.content.clone(),
+                content_html,
+                tier: msg.tier.clone(),
+                model,
+                safety_banner,
+                passages: passage_views,
+                question_for_save: last_user_question.clone(),
+                citations_json,
+                note_pack_id,
+                note_slug,
+                note_doc_title,
+            });
+        }
+    }
+    out
+}
+
+fn parse_stream_request(
+    headers: &HeaderMap,
+    body: &[u8],
+) -> std::result::Result<(String, String), String> {
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -691,22 +1024,27 @@ fn parse_stream_question(headers: &HeaderMap, body: &[u8]) -> std::result::Resul
     {
         let payload: KeeperAskForm =
             serde_json::from_slice(body).map_err(|err| format!("Invalid JSON body: {err}"))?;
-        return Ok(payload.question);
+        return Ok((payload.question, payload.chat_id));
     }
 
     let raw_str =
         std::str::from_utf8(body).map_err(|_| "Request body must be valid UTF-8".to_owned())?;
+    let mut question = None;
+    let mut chat_id = String::new();
     for pair in raw_str.split('&') {
         if pair.is_empty() {
             continue;
         }
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        if percent_decode_form(k) == "question" {
-            return Ok(percent_decode_form(v));
+        match percent_decode_form(k).as_str() {
+            "question" => question = Some(percent_decode_form(v)),
+            "chat_id" => chat_id = percent_decode_form(v),
+            _ => {}
         }
     }
 
-    Err("Missing 'question' field".to_owned())
+    let q = question.ok_or_else(|| "Missing 'question' field".to_owned())?;
+    Ok((q, chat_id))
 }
 
 fn percent_decode_form(input: &str) -> String {
@@ -766,18 +1104,110 @@ fn render_answer_with_citations_html(answer: &str, passages: &[RetrievedPassage]
 
     let normalized = answer.replace("\r\n", "\n");
     let mut out = String::with_capacity(normalized.len() + 64);
+    let lines: Vec<&str> = normalized.lines().collect();
+    let mut i = 0;
 
-    for block in normalized.split("\n\n") {
-        let trimmed = block.trim();
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
         if trimmed.is_empty() {
+            i += 1;
             continue;
         }
+
+        // Fenced code block
+        if trimmed.starts_with("```") {
+            i += 1;
+            out.push_str("<pre><code>");
+            let mut first = true;
+            while i < lines.len() && !lines[i].trim().starts_with("```") {
+                if !first {
+                    out.push('\n');
+                }
+                first = false;
+                out.push_str(&escape_html(lines[i]));
+                i += 1;
+            }
+            if i < lines.len() {
+                i += 1;
+            }
+            out.push_str("</code></pre>");
+            continue;
+        }
+
+        // Heading (# / ## / ###)
+        if let Some(rest) = trimmed
+            .strip_prefix("### ")
+            .or_else(|| trimmed.strip_prefix("## "))
+            .or_else(|| trimmed.strip_prefix("# "))
+        {
+            out.push_str("<h4>");
+            write_inline_markdown_with_citations(&mut out, rest.trim(), &href_by_index);
+            out.push_str("</h4>");
+            i += 1;
+            continue;
+        }
+
+        // Unordered list (- or *)
+        if strip_unordered_bullet(trimmed).is_some() {
+            out.push_str("<ul>");
+            while i < lines.len() {
+                let t = lines[i].trim();
+                if let Some(item) = strip_unordered_bullet(t) {
+                    out.push_str("<li>");
+                    write_inline_markdown_with_citations(&mut out, item, &href_by_index);
+                    out.push_str("</li>");
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            out.push_str("</ul>");
+            continue;
+        }
+
+        // Ordered list (1. / 2. / ...)
+        if let Some((start_num, _)) = strip_ordered_bullet(trimmed) {
+            if start_num > 1 {
+                let _ = write!(out, "<ol start=\"{start_num}\">");
+            } else {
+                out.push_str("<ol>");
+            }
+            while i < lines.len() {
+                let t = lines[i].trim();
+                if let Some((_, item)) = strip_ordered_bullet(t) {
+                    out.push_str("<li>");
+                    write_inline_markdown_with_citations(&mut out, item, &href_by_index);
+                    out.push_str("</li>");
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            out.push_str("</ol>");
+            continue;
+        }
+
+        // Paragraph (group consecutive plain lines)
         out.push_str("<p>");
-        for (line_idx, line) in trimmed.split('\n').enumerate() {
-            if line_idx > 0 {
+        let mut first_line = true;
+        while i < lines.len() {
+            let t = lines[i].trim();
+            if t.is_empty()
+                || t.starts_with("```")
+                || t.starts_with("# ")
+                || t.starts_with("## ")
+                || t.starts_with("### ")
+                || strip_unordered_bullet(t).is_some()
+                || strip_ordered_bullet(t).is_some()
+            {
+                break;
+            }
+            if !first_line {
                 out.push_str("<br>");
             }
-            write_line_with_citations_html(&mut out, line, &href_by_index);
+            first_line = false;
+            write_inline_markdown_with_citations(&mut out, lines[i], &href_by_index);
+            i += 1;
         }
         out.push_str("</p>");
     }
@@ -787,6 +1217,91 @@ fn render_answer_with_citations_html(answer: &str, passages: &[RetrievedPassage]
     }
 
     out
+}
+
+fn strip_unordered_bullet(trimmed: &str) -> Option<&str> {
+    trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("• "))
+}
+
+fn strip_ordered_bullet(trimmed: &str) -> Option<(u32, &str)> {
+    let bytes = trimmed.as_bytes();
+    let mut digits = 0;
+    while digits < bytes.len() && bytes[digits].is_ascii_digit() {
+        digits += 1;
+    }
+    if digits == 0 || digits > 3 || digits + 2 > bytes.len() {
+        return None;
+    }
+    if (bytes[digits] == b'.' || bytes[digits] == b')') && bytes[digits + 1] == b' ' {
+        let num = trimmed[..digits].parse::<u32>().ok()?;
+        Some((num, &trimmed[digits + 2..]))
+    } else {
+        None
+    }
+}
+
+fn write_inline_markdown_with_citations(
+    out: &mut String,
+    line: &str,
+    href_by_index: &HashMap<usize, &str>,
+) {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        // Inline code: `...`
+        if bytes[i] == b'`'
+            && let Some(end_rel) = line[i + 1..].find('`')
+            && end_rel > 0
+        {
+            out.push_str("<code>");
+            out.push_str(&escape_html(&line[i + 1..i + 1 + end_rel]));
+            out.push_str("</code>");
+            i += end_rel + 2;
+            continue;
+        }
+
+        // Bold: **...**
+        if i + 3 < len
+            && bytes[i] == b'*'
+            && bytes[i + 1] == b'*'
+            && let Some(end_rel) = line[i + 2..].find("**")
+            && end_rel > 0
+        {
+            out.push_str("<strong>");
+            write_line_with_citations_html(out, &line[i + 2..i + 2 + end_rel], href_by_index);
+            out.push_str("</strong>");
+            i += end_rel + 4;
+            continue;
+        }
+
+        // Citation group: [1] or [1, 2]
+        if bytes[i] == b'['
+            && let Some((end_bracket, nums)) = parse_citation_group(line, i)
+            && nums.iter().any(|num| href_by_index.contains_key(num))
+        {
+            write_line_with_citations_html(out, &line[i..=end_bracket], href_by_index);
+            i = end_bracket + 1;
+            continue;
+        }
+
+        let Some(ch) = line[i..].chars().next() else {
+            break;
+        };
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+        i += ch.len_utf8();
+    }
 }
 
 fn write_line_with_citations_html(
