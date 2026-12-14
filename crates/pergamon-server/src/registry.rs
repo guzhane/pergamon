@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use pergamon_core::config::Config;
 use pergamon_core::error::Result;
 use pergamon_core::pack::reader::{PackReader, SharedBlockCache};
-use pergamon_core::pack::types::PackMeta;
+use pergamon_core::pack::types::{PackMeta, pack_stem_path};
 use pergamon_core::taxonomy::CIVILIZATION_PILLARS;
 use pergamon_core::vec_sidecar::{VecSidecarReader, sidecar_path_for_pack};
 
@@ -123,11 +123,13 @@ impl PackRegistry {
         Ok(registry)
     }
 
-    /// Scans `packs_dir` for **all** `*.perg` files sorted by path, updates the full pack
-    /// catalog (reusing unchanged `(path, file_size_bytes, mtime)` entries and warm open
+    /// Scans `packs_dir` for **all** `*.perg` and `*.perg.zdb` files sorted by path, updates the
+    /// full pack catalog (reusing unchanged `(path, file_size_bytes, mtime)` entries and warm open
     /// handles), and enforces the `max_open_packs` LRU pool cap.
     ///
-    /// Invalid or corrupt `.perg` files are logged with `tracing::warn!` and skipped.
+    /// Invalid or corrupt pack files are logged with `tracing::warn!` and skipped. If multiple
+    /// files share the same `pack_id`, the first sorted path is kept deterministically and
+    /// duplicates are logged and skipped.
     pub fn rescan(&self) -> Result<usize> {
         let prev_catalog = self
             .inner
@@ -173,7 +175,7 @@ impl PackRegistry {
         for entry in std::fs::read_dir(&self.inner.packs_dir)? {
             let entry = entry?;
             let path = entry.path();
-            if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("perg") {
+            if path.is_file() && is_pack_file(&path) {
                 paths.push(path);
             }
         }
@@ -217,6 +219,15 @@ impl PackRegistry {
                 && prev.entry.file_size_bytes == file_size_bytes
                 && prev.modified_time == modified_time
             {
+                if let Some(existing) = next_catalog.get(&prev.entry.pack_id) {
+                    tracing::warn!(
+                        pack_id = %prev.entry.pack_id,
+                        kept_path = %existing.entry.path.display(),
+                        duplicate_path = %path.display(),
+                        "duplicate pack_id in packs_dir; keeping first sorted pack"
+                    );
+                    continue;
+                }
                 let mut reused = prev.clone();
                 reused.entry.vec_sidecar_path = vec_sidecar_path;
                 reused.entry.media_dir = media_dir;
@@ -232,6 +243,15 @@ impl PackRegistry {
                 Ok(reader) => {
                     let meta = reader.meta().clone();
                     let pack_id = meta.pack_id.clone();
+                    if let Some(existing) = next_catalog.get(&pack_id) {
+                        tracing::warn!(
+                            pack_id = %pack_id,
+                            kept_path = %existing.entry.path.display(),
+                            duplicate_path = %path.display(),
+                            "duplicate pack_id in packs_dir; keeping first sorted pack"
+                        );
+                        continue;
+                    }
                     let mut pillar_counts = HashMap::with_capacity(CIVILIZATION_PILLARS.len());
                     for pillar in CIVILIZATION_PILLARS {
                         let count = reader.count_documents_by_taxon(pillar.slug).unwrap_or(0);
@@ -735,8 +755,22 @@ fn evict_pool_to_cap(pool: &mut HashMap<String, PooledReader>, cap: usize) {
     }
 }
 
+/// Returns `true` when `path` has a non-hidden filename ending in `.perg` or `.perg.zdb`
+/// (case-insensitive).
+fn is_pack_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.starts_with('.') {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    (lower.ends_with(".perg") && name.len() > ".perg".len())
+        || (lower.ends_with(".perg.zdb") && name.len() > ".perg.zdb".len())
+}
+
 fn media_dir_for_pack(pack_path: &Path) -> PathBuf {
-    let mut root = pack_path.with_extension("").into_os_string();
+    let mut root = pack_stem_path(pack_path).into_os_string();
     root.push(".media");
     PathBuf::from(root)
 }
@@ -748,6 +782,7 @@ mod tests {
         ContentFormat, DocType, DocumentInput, MediaTier, PackMetaInput,
     };
     use pergamon_core::pack::writer::{PackWriter, SolidBlockConfig};
+    use pergamon_core::pack::zdb::{DEFAULT_ZDB_CHUNK_SIZE, pack_zdb};
     use pergamon_core::vec_sidecar::VecSidecarWriter;
 
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -815,6 +850,14 @@ mod tests {
             });
         }
         writer.finish().expect("finish pack");
+    }
+
+    fn write_test_zdb_pack(zdb_path: &Path, pack_id: &str, docs: Vec<(&str, &str, &[&str])>) {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let staging_perg = zdb_path.with_extension(format!("src_{seq}.tmp"));
+        write_test_pack(&staging_perg, pack_id, docs);
+        pack_zdb(&staging_perg, zdb_path, 3, DEFAULT_ZDB_CHUNK_SIZE).expect("pack zdb");
+        std::fs::remove_file(&staging_perg).expect("remove staging perg");
     }
 
     fn config_for_dir(dir: &Path, max_open_packs: Option<usize>) -> Config {
@@ -1019,5 +1062,234 @@ mod tests {
             .expect("reloaded sidecar");
         assert!(!Arc::ptr_eq(&v1, &v3));
         assert_eq!(v3.len(), 2);
+    }
+
+    #[test]
+    fn is_pack_file_matches_perg_and_perg_zdb_case_insensitively() {
+        assert!(is_pack_file(Path::new("/packs/wiki.perg")));
+        assert!(is_pack_file(Path::new("/packs/wiki.perg.zdb")));
+        assert!(is_pack_file(Path::new("/packs/wiki.PERG")));
+        assert!(is_pack_file(Path::new("/packs/wiki.PERG.ZDB")));
+        assert!(is_pack_file(Path::new("field.manual.v1.Perg.Zdb")));
+
+        assert!(!is_pack_file(Path::new("/packs/.perg")));
+        assert!(!is_pack_file(Path::new("/packs/.perg.zdb")));
+        assert!(!is_pack_file(Path::new("/packs/.hidden.perg")));
+        assert!(!is_pack_file(Path::new("/packs/.hidden.perg.zdb")));
+        assert!(!is_pack_file(Path::new("/packs/wiki.perg.tmp")));
+        assert!(!is_pack_file(Path::new("/packs/wiki.perg.zdb.tmp")));
+        assert!(!is_pack_file(Path::new("/packs/wiki.zdb")));
+        assert!(!is_pack_file(Path::new("/packs/wiki.perg-vec")));
+        assert!(!is_pack_file(Path::new("/packs/notes.txt")));
+        assert!(!is_pack_file(Path::new("")));
+    }
+
+    #[test]
+    fn discovers_searches_and_reads_zdb_packs_alongside_standard_perg() {
+        let guard = TempDirGuard::new("zdb_mixed", true);
+        let perg_path = guard.path.join("01-plain.perg");
+        let zdb_path = guard.path.join("02-compressed.perg.zdb");
+        let upper_zdb_path = guard.path.join("03-upper.PERG.ZDB");
+
+        write_test_pack(
+            &perg_path,
+            "plain-pack",
+            vec![("plain-doc", "Bandage Guide", &["medicine/first-aid"])],
+        );
+        write_test_zdb_pack(
+            &zdb_path,
+            "zdb-pack",
+            vec![
+                ("solar-still", "Solar Still", &["agriculture/water"]),
+                ("knot-tying", "Bowline Knot", &["shelter"]),
+            ],
+        );
+        write_test_zdb_pack(
+            &upper_zdb_path,
+            "upper-zdb-pack",
+            vec![("wind-vane", "Wind Turbine", &["energy"])],
+        );
+        // Hidden and non-pack files should be ignored.
+        std::fs::write(guard.path.join(".hidden.perg.zdb"), b"ignored").expect("write hidden");
+        std::fs::write(guard.path.join("staging.perg.zdb.tmp"), b"ignored").expect("write tmp");
+
+        let cfg = config_for_dir(&guard.path, Some(10));
+        let registry = PackRegistry::new(&cfg).expect("create registry");
+
+        assert_eq!(registry.pack_count(), 3);
+        assert_eq!(registry.total_documents(), 4);
+        assert_eq!(registry.count_by_taxon("medicine"), 1);
+        assert_eq!(registry.count_by_taxon("agriculture"), 1);
+        assert_eq!(registry.count_by_taxon("shelter"), 1);
+        assert_eq!(registry.count_by_taxon("energy"), 1);
+
+        let zdb_entry = registry.get_catalog("zdb-pack").expect("zdb catalog entry");
+        assert_eq!(zdb_entry.path, zdb_path);
+        assert!(zdb_entry.file_size_bytes > 0);
+
+        // Search and read document body through PackRegistry identically to `.perg`.
+        let plain_reader = registry.get_reader("plain-pack").expect("plain reader");
+        let zdb_reader = registry.get_reader("zdb-pack").expect("zdb reader");
+
+        let plain_hits = plain_reader.search_fts("Bandage", 5).expect("plain fts");
+        assert_eq!(plain_hits.len(), 1);
+        assert_eq!(plain_hits[0].slug, "plain-doc");
+
+        let zdb_hits = zdb_reader.search_fts("Solar", 5).expect("zdb fts");
+        assert_eq!(zdb_hits.len(), 1);
+        assert_eq!(zdb_hits[0].slug, "solar-still");
+
+        let doc = zdb_reader
+            .get_document_by_slug("solar-still")
+            .expect("get zdb doc");
+        let body = zdb_reader.read_document_body(&doc).expect("read zdb body");
+        assert_eq!(body, b"<p>Solar Still body text.</p>");
+
+        let upper_mounted = registry.get("upper-zdb-pack").expect("upper mounted");
+        assert_eq!(upper_mounted.path, upper_zdb_path);
+        let upper_doc = upper_mounted
+            .reader
+            .get_document_by_slug("wind-vane")
+            .expect("get upper doc");
+        assert_eq!(
+            upper_mounted
+                .reader
+                .read_document_body(&upper_doc)
+                .expect("read upper body"),
+            b"<p>Wind Turbine body text.</p>"
+        );
+    }
+
+    #[test]
+    fn zdb_pack_resolves_companion_media_dir_and_vec_sidecar() {
+        let guard = TempDirGuard::new("zdb_companions", true);
+        let zdb_path = guard.path.join("atlas.perg.zdb");
+        write_test_zdb_pack(
+            &zdb_path,
+            "atlas-pack",
+            vec![("map-1", "Topographic Map", &["shelter"])],
+        );
+
+        let expected_media_dir = guard.path.join("atlas.media");
+        std::fs::create_dir_all(&expected_media_dir).expect("create media dir");
+
+        let expected_sidecar = guard.path.join("atlas.perg-vec");
+        assert_eq!(sidecar_path_for_pack(&zdb_path), expected_sidecar);
+        let mut sw = VecSidecarWriter::new(4, "nomic-embed-text");
+        sw.add_embedding(1, 0, "Topographic map excerpt", &[0.0, 1.0, 0.0, 0.0])
+            .expect("add embedding");
+        sw.write_to_file(&expected_sidecar).expect("write sidecar");
+
+        let cfg = config_for_dir(&guard.path, Some(4));
+        let registry = PackRegistry::new(&cfg).expect("create registry");
+
+        let entry = registry.get_catalog("atlas-pack").expect("atlas entry");
+        assert_eq!(
+            entry.media_dir.as_deref(),
+            Some(expected_media_dir.as_path())
+        );
+        assert_eq!(
+            entry.vec_sidecar_path.as_deref(),
+            Some(expected_sidecar.as_path())
+        );
+
+        let sidecar = registry
+            .get_vec_sidecar("atlas-pack")
+            .expect("load zdb vec sidecar");
+        assert_eq!(sidecar.len(), 1);
+    }
+
+    #[test]
+    fn hot_rescan_discovers_added_and_replaced_zdb_packs() {
+        let guard = TempDirGuard::new("zdb_rescan", true);
+        let first_zdb = guard.path.join("01-first.perg.zdb");
+        write_test_zdb_pack(
+            &first_zdb,
+            "first-zdb",
+            vec![("a", "Water Filter", &["agriculture"])],
+        );
+
+        let cfg = config_for_dir(&guard.path, Some(10));
+        let registry = PackRegistry::new(&cfg).expect("create registry");
+        let first_reader_v1 = registry.get_reader("first-zdb").expect("first reader");
+        assert_eq!(registry.pack_count(), 1);
+        assert_eq!(registry.total_documents(), 1);
+
+        // Add a second `.perg.zdb` pack and rescan -> first handle is reused, second is mounted.
+        let second_zdb = guard.path.join("02-second.perg.zdb");
+        write_test_zdb_pack(
+            &second_zdb,
+            "second-zdb",
+            vec![("b", "Camp Stove", &["energy"])],
+        );
+        assert_eq!(registry.rescan().expect("rescan add"), 2);
+        let first_reader_still_v1 = registry
+            .get_reader("first-zdb")
+            .expect("first reader reused");
+        assert!(Arc::ptr_eq(&first_reader_v1, &first_reader_still_v1));
+        assert_eq!(registry.total_documents(), 2);
+
+        // Replace `01-first.perg.zdb` with an updated version containing an extra document.
+        write_test_zdb_pack(
+            &first_zdb,
+            "first-zdb",
+            vec![
+                ("a", "Water Filter", &["agriculture"]),
+                ("a2", "Charcoal Purifier", &["agriculture/water"]),
+            ],
+        );
+        assert_eq!(registry.rescan().expect("rescan replace"), 2);
+        let first_reader_v2 = registry
+            .get_reader("first-zdb")
+            .expect("first reader refreshed");
+        assert!(!Arc::ptr_eq(&first_reader_v1, &first_reader_v2));
+        assert_eq!(registry.total_documents(), 3);
+
+        let hits = first_reader_v2
+            .search_fts("Charcoal", 5)
+            .expect("search updated zdb");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].slug, "a2");
+    }
+
+    #[test]
+    fn duplicate_pack_id_across_perg_and_zdb_is_handled_deterministically() {
+        let guard = TempDirGuard::new("dup_pack_id", true);
+        let perg_path = guard.path.join("shared.perg");
+        let zdb_path = guard.path.join("shared.perg.zdb");
+
+        write_test_pack(
+            &perg_path,
+            "dup-pack",
+            vec![("doc-perg", "Plain Copy", &["medicine"])],
+        );
+        write_test_zdb_pack(
+            &zdb_path,
+            "dup-pack",
+            vec![("doc-zdb", "Compressed Copy", &["energy"])],
+        );
+
+        let cfg = config_for_dir(&guard.path, Some(4));
+        let registry = PackRegistry::new(&cfg).expect("create registry");
+
+        // Sorted path order puts `shared.perg` before `shared.perg.zdb`.
+        assert_eq!(registry.pack_count(), 1);
+        let entry = registry.get_catalog("dup-pack").expect("dup-pack entry");
+        assert_eq!(entry.path, perg_path);
+        assert_eq!(registry.open_handle_count(), 1);
+
+        let reader = registry.get_reader("dup-pack").expect("reader");
+        assert!(reader.get_document_by_slug("doc-perg").is_ok());
+
+        // Removing `shared.perg` lets the next rescan cleanly switch over to `shared.perg.zdb`.
+        std::fs::remove_file(&perg_path).expect("remove perg");
+        assert_eq!(registry.rescan().expect("rescan after remove"), 1);
+
+        let entry_after = registry
+            .get_catalog("dup-pack")
+            .expect("dup-pack entry after");
+        assert_eq!(entry_after.path, zdb_path);
+        let zdb_reader = registry.get_reader("dup-pack").expect("zdb reader");
+        assert!(zdb_reader.get_document_by_slug("doc-zdb").is_ok());
     }
 }
