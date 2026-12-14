@@ -6,7 +6,7 @@ Downloads real open-access / public-domain upstream datasets across all 10
 Civilization Pillars, offline PMTiles v3 maps + GeoNames gazetteer, and
 Tier 1-4 Library Keeper GGUF models in 8 sequential, disk-safe parts.
 
-Key design guarantees for desktop build hosts (e.g. `winnie`):
+Key design guarantees for desktop build hosts:
   1. Part-by-part execution (`--part 1`, `--part 2`, `--part 1-3`, `--part all`)
      so you control exactly how much you download and process in each session.
   2. Immediate raw scratch cleanup: after each individual `.perg` pack is built
@@ -321,6 +321,9 @@ class PipelineContext:
         self.keep_raw: bool = args.keep_raw
         self.media_tier: str = args.media_tier
         self.zstd_level: int = args.zstd_level
+        self.compression_profile: str = args.compression_profile
+        self.lang: str = args.lang.strip().lower()
+        self.country: str | None = args.country.strip().upper() if args.country else None
         self.profile: str = args.profile
         self.survivor_limit: int = args.survivor_limit
         self.wiki_shard_docs: int = args.wiki_shard_docs
@@ -329,6 +332,15 @@ class PipelineContext:
         self.keeper_models: str = args.keeper_models
         self.world_map_maxzoom: int = args.world_map_maxzoom
         self.map_bbox: str | None = args.map_bbox
+        if not self.map_bbox and self.country:
+            entry = COUNTRY_BBOXES.get(self.country)
+            if entry is None:
+                supported = ", ".join(sorted(COUNTRY_BBOXES))
+                raise ValueError(
+                    f"Unknown --country '{self.country}'. Supported codes: {supported} "
+                    f"(or pass --map-bbox W,S,E,N directly)."
+                )
+            self.map_bbox = entry[1]
         self.video_codec: str = args.video_codec
         self.skip_transcode: bool = args.skip_transcode
         self.videos_per_pack: int = args.videos_per_pack
@@ -526,6 +538,8 @@ class PipelineContext:
             language,
             "--media-tier",
             tier,
+            "--compression-profile",
+            self.compression_profile,
             "--level",
             str(self.zstd_level),
         ]
@@ -534,7 +548,10 @@ class PipelineContext:
         if extra_args:
             cmd.extend(extra_args)
 
-        log(f"  [Build] {pack_id}.perg ({builder}, level={self.zstd_level}, tier={tier})...")
+        log(
+            f"  [Build] {pack_id}.perg ({builder}, profile={self.compression_profile}, "
+            f"level={self.zstd_level}, tier={tier})..."
+        )
         subprocess.run(cmd, check=True)
 
         # Verify in staging before installing into packs/
@@ -1146,6 +1163,7 @@ def build_wikimedia_dump_sharded(
     taxonomies: list[str],
     shard_docs: int,
     expected_single_pack: bool = False,
+    language: str = "en",
 ) -> None:
     """
     Downloads a Wikimedia `.xml.bz2` dump and streams mainspace (`<ns>0</ns>`),
@@ -1252,6 +1270,7 @@ def build_wikimedia_dump_sharded(
                 source_url=dump_url,
                 license_id="CC-BY-SA-4.0",
                 taxonomies=taxonomies,
+                language=language,
             )
             shard_xml_path.unlink(missing_ok=True)
             shard_xml_path = None
@@ -1435,6 +1454,7 @@ def build_kiwix_zim_pack(
     taxonomies: list[str],
     shard_docs: int | None = None,
     media_tier: str | None = None,
+    language: str = "en",
 ) -> None:
     """
     Downloads a Kiwix `_maxi_` OpenZIM archive (with diagrams & images), runs
@@ -1476,6 +1496,7 @@ def build_kiwix_zim_pack(
             source_url=zim_url,
             license_id=license_id,
             taxonomies=taxonomies,
+            language=language,
             media_tier=tier,
             extra_args=extra,
         )
@@ -1495,6 +1516,7 @@ def build_kiwix_zim_pack(
             source_url=zim_url,
             license_id=license_id,
             taxonomies=taxonomies,
+            language=language,
             media_tier=tier,
         )
     else:
@@ -1521,9 +1543,11 @@ def build_kiwix_zim_pack(
             "--license",
             license_id,
             "--language",
-            "en",
+            language,
             "--media-tier",
             tier,
+            "--compression-profile",
+            ctx.compression_profile,
             "--level",
             str(ctx.zstd_level),
             "--shard-docs",
@@ -1535,7 +1559,7 @@ def build_kiwix_zim_pack(
 
         log(
             f"  [Build ZIM Sharded] {zim_name} -> {pack_id}-*.perg "
-            f"(tier={tier}, shard_docs={shard_docs:,}, level={ctx.zstd_level})..."
+            f"(profile={ctx.compression_profile}, tier={tier}, shard_docs={shard_docs:,}, level={ctx.zstd_level})..."
         )
         subprocess.run(cmd, check=True)
 
@@ -3030,66 +3054,76 @@ def _fetch_ietf_rfcs(ctx: PipelineContext, rfc_out_dir: Path) -> None:
 def run_part_5(ctx: PipelineContext) -> None:
     banner("PART 5 / 9 — Illustrated Wikibooks/Wikivoyage, Wiktionary, Culture Q&A & STEM/Survival Videos")
 
-    # 5A. Simple English Wikipedia (Single Pack)
-    build_wikimedia_dump_sharded(
-        ctx,
-        dump_url="https://dumps.wikimedia.org/simplewiki/latest/simplewiki-latest-pages-articles.xml.bz2",
-        base_pack_id="wikipedia-simple",
-        base_title="Simple English Wikipedia",
-        description="Complete Simple English Wikipedia distilled for rapid reading and youth education.",
-        taxonomies=["education", "education/reference"],
-        shard_docs=1_000_000,
-        expected_single_pack=True,
-    )
+    lang = ctx.lang
+    lang_upper = lang.upper()
 
-    # 5B. Illustrated English Wikibooks ZIM (with textbook diagrams & figures)
+    # 5A. Simple English Wikipedia (Single Pack; included when lang == en)
+    if lang == "en":
+        build_wikimedia_dump_sharded(
+            ctx,
+            dump_url="https://dumps.wikimedia.org/simplewiki/latest/simplewiki-latest-pages-articles.xml.bz2",
+            base_pack_id="wikipedia-simple",
+            base_title="Simple English Wikipedia",
+            description="Complete Simple English Wikipedia distilled for rapid reading and youth education.",
+            taxonomies=["education", "education/reference"],
+            shard_docs=1_000_000,
+            expected_single_pack=True,
+            language="en",
+        )
+
+    # 5B. Illustrated Wikibooks ZIM (with textbook diagrams & figures)
     build_kiwix_zim_pack(
         ctx,
         dir_url="https://download.kiwix.org/zim/wikibooks/",
-        prefix="wikibooks_en_all_maxi_",
-        fallback_filename="wikibooks_en_all_maxi_2026-10.zim",
-        pack_id="wikibooks-en",
-        title="English Wikibooks Open Textbooks & Handbooks (Illustrated)",
-        description="Complete English Wikibooks open textbooks, engineering guides, and cookbooks with diagrams.",
+        prefix=f"wikibooks_{lang}_all_maxi_",
+        fallback_filename=f"wikibooks_{lang}_all_maxi_2026-10.zim",
+        pack_id=f"wikibooks-{lang}",
+        title=f"Wikibooks ({lang_upper}) Open Textbooks & Handbooks (Illustrated)",
+        description=f"Complete {lang_upper} Wikibooks open textbooks, engineering guides, and cookbooks with diagrams.",
         license_id="CC-BY-SA-4.0",
         taxonomies=["education", "education/textbooks"],
+        language=lang,
     )
 
-    # 5C. Illustrated English Wikivoyage ZIM (with regional & city maps)
+    # 5C. Illustrated Wikivoyage ZIM (with regional & city maps)
     build_kiwix_zim_pack(
         ctx,
         dir_url="https://download.kiwix.org/zim/wikivoyage/",
-        prefix="wikivoyage_en_all_maxi_",
-        fallback_filename="wikivoyage_en_all_maxi_2026-12.zim",
-        pack_id="wikivoyage-en",
-        title="English Wikivoyage World Geography & Regional Field Guide (Illustrated)",
-        description="Complete English Wikivoyage world cities, regions, transport, and regional maps.",
+        prefix=f"wikivoyage_{lang}_all_maxi_",
+        fallback_filename=f"wikivoyage_{lang}_all_maxi_2026-12.zim",
+        pack_id=f"wikivoyage-{lang}",
+        title=f"Wikivoyage ({lang_upper}) World Geography & Regional Field Guide (Illustrated)",
+        description=f"Complete {lang_upper} Wikivoyage world cities, regions, transport, and regional maps.",
         license_id="CC-BY-SA-4.0",
         taxonomies=["local", "education/reference"],
+        language=lang,
     )
 
-    # 5D. English Wikiversity (Open Courses & Curricula)
-    build_wikimedia_dump_sharded(
-        ctx,
-        dump_url="https://dumps.wikimedia.org/enwikiversity/latest/enwikiversity-latest-pages-articles.xml.bz2",
-        base_pack_id="wikiversity-en",
-        base_title="English Wikiversity Open Courses & Curricula",
-        description="Complete English Wikiversity learning modules, STEM courses, and pedagogy.",
-        taxonomies=["education", "education/pedagogy"],
-        shard_docs=1_000_000,
-        expected_single_pack=True,
-    )
+    # 5D. Wikiversity (Open Courses & Curricula; English only if no dump for other lang)
+    if lang == "en":
+        build_wikimedia_dump_sharded(
+            ctx,
+            dump_url="https://dumps.wikimedia.org/enwikiversity/latest/enwikiversity-latest-pages-articles.xml.bz2",
+            base_pack_id="wikiversity-en",
+            base_title="English Wikiversity Open Courses & Curricula",
+            description="Complete English Wikiversity learning modules, STEM courses, and pedagogy.",
+            taxonomies=["education", "education/pedagogy"],
+            shard_docs=1_000_000,
+            expected_single_pack=True,
+            language="en",
+        )
 
-    # 5E. English Wiktionary Multilingual Lexicon (Stream-sharded into ~2M-entry volumes so total pack count stays compact)
+    # 5E. Wiktionary Lexicon (Stream-sharded into ~2M-entry volumes so total pack count stays compact)
     build_wikimedia_dump_sharded(
         ctx,
-        dump_url="https://dumps.wikimedia.org/enwiktionary/latest/enwiktionary-latest-pages-articles.xml.bz2",
-        base_pack_id="wiktionary-en",
-        base_title="English Wiktionary Multilingual Dictionary & Etymology",
-        description="English Wiktionary definitions, grammar, pronunciations, and multilingual translations.",
+        dump_url=f"https://dumps.wikimedia.org/{lang}wiktionary/latest/{lang}wiktionary-latest-pages-articles.xml.bz2",
+        base_pack_id=f"wiktionary-{lang}",
+        base_title=f"Wiktionary ({lang_upper}) Dictionary & Etymology",
+        description=f"{lang_upper} Wiktionary definitions, grammar, pronunciations, and multilingual translations.",
         taxonomies=["culture", "culture/languages"],
         shard_docs=2_000_000,
         expected_single_pack=False,
+        language=lang,
     )
 
     # 5F. History, Law, Philosophy, Linguistics, Music & Pedagogy Q&A
@@ -3538,35 +3572,39 @@ def _gutenberg_txt_to_html(
 
 
 def run_part_7(ctx: PipelineContext) -> None:
-    banner("PART 7 / 9 — Full English Wikipedia WITH Important Images & Diagrams (~7M Articles, Pillar 9)")
+    lang = ctx.lang
+    lang_upper = lang.upper()
+    banner(f"PART 7 / 9 — Full {lang_upper} Wikipedia (Pillar 9)")
 
     if ctx.wiki_source == "xml":
-        log("  [Info] --wiki-source xml selected: building text-only English Wikipedia from Wikimedia XML dump.")
+        log(f"  [Info] --wiki-source xml selected: building text-only {lang_upper} Wikipedia from Wikimedia XML dump.")
         build_wikimedia_dump_sharded(
             ctx,
-            dump_url="https://dumps.wikimedia.org/enwiki/latest/enwiki-latest-pages-articles.xml.bz2",
-            base_pack_id="wikipedia-en",
-            base_title="English Wikipedia Encyclopedia",
-            description="Complete English Wikipedia mainspace encyclopedia in topic-sorted solid Zstd blocks.",
+            dump_url=f"https://dumps.wikimedia.org/{lang}wiki/latest/{lang}wiki-latest-pages-articles.xml.bz2",
+            base_pack_id=f"wikipedia-{lang}",
+            base_title=f"Wikipedia ({lang_upper}) Encyclopedia",
+            description=f"Complete {lang_upper} Wikipedia mainspace encyclopedia in topic-sorted solid blocks.",
             taxonomies=["education", "education/reference"],
             shard_docs=ctx.wiki_shard_docs,
             expected_single_pack=False,
+            language=lang,
         )
     else:
         build_kiwix_zim_pack(
             ctx,
             dir_url="https://download.kiwix.org/zim/wikipedia/",
-            prefix="wikipedia_en_all_maxi_",
-            fallback_filename="wikipedia_en_all_maxi_2026-08.zim",
-            pack_id="wikipedia-en",
-            title="English Wikipedia Encyclopedia (Illustrated)",
+            prefix=f"wikipedia_{lang}_all_maxi_",
+            fallback_filename=f"wikipedia_{lang}_all_maxi_2026-08.zim",
+            pack_id=f"wikipedia-{lang}",
+            title=f"Wikipedia ({lang_upper}) Encyclopedia (Illustrated)",
             description=(
-                "Complete English Wikipedia with technical diagrams, SVGs, formulas, charts, maps "
+                f"Complete {lang_upper} Wikipedia with technical diagrams, SVGs, formulas, charts, maps "
                 "and essential scientific/botanical/medical images filtered by Pergamon media discipline."
             ),
             license_id="CC-BY-SA-4.0",
             taxonomies=["education", "education/reference"],
             shard_docs=ctx.wiki_shard_docs,
+            language=lang,
         )
 
 
@@ -3587,6 +3625,50 @@ class ModelSpec:
     min_bundle: str  # "minimal" | "standard" | "all"
 
 
+COUNTRY_BBOXES: dict[str, tuple[str, str]] = {
+    "AR": ("Argentina", "-73.6,-55.1,-53.6,-21.8"),
+    "AT": ("Austria", "9.5,46.4,17.2,49.0"),
+    "AU": ("Australia", "112.9,-43.7,153.7,-10.0"),
+    "BE": ("Belgium", "2.5,49.5,6.4,51.5"),
+    "BR": ("Brazil", "-74.0,-33.8,-34.7,5.3"),
+    "CA": ("Canada", "-141.0,41.7,-52.6,70.0"),
+    "CH": ("Switzerland", "5.9,45.8,10.5,47.8"),
+    "CL": ("Chile", "-75.7,-55.9,-66.4,-17.5"),
+    "CO": ("Colombia", "-79.0,-4.2,-66.8,12.5"),
+    "CZ": ("Czechia", "12.1,48.5,18.9,51.1"),
+    "DE": ("Germany", "5.8,47.2,15.1,55.1"),
+    "DK": ("Denmark", "8.0,54.5,15.2,57.8"),
+    "EG": ("Egypt", "24.7,22.0,36.9,31.7"),
+    "ES": ("Spain", "-9.3,35.9,4.4,43.8"),
+    "FI": ("Finland", "20.5,59.8,31.6,70.1"),
+    "FR": ("France", "-5.2,41.3,9.6,51.1"),
+    "GB": ("United Kingdom", "-8.6,49.9,1.8,60.9"),
+    "GR": ("Greece", "19.3,34.8,29.7,41.8"),
+    "ID": ("Indonesia", "95.0,-11.0,141.0,6.1"),
+    "IE": ("Ireland", "-10.7,51.4,-5.9,55.4"),
+    "IL": ("Israel", "34.2,29.5,35.9,33.3"),
+    "IN": ("India", "68.1,6.7,97.4,35.5"),
+    "IT": ("Italy", "6.6,35.5,18.6,47.1"),
+    "JP": ("Japan", "122.9,24.0,154.0,45.6"),
+    "KR": ("South Korea", "124.6,33.1,131.0,38.6"),
+    "MX": ("Mexico", "-118.4,14.5,-86.7,32.7"),
+    "NL": ("Netherlands", "3.3,50.7,7.3,53.6"),
+    "NO": ("Norway", "4.5,57.9,31.2,71.2"),
+    "NZ": ("New Zealand", "166.4,-47.3,178.6,-34.3"),
+    "PL": ("Poland", "14.1,49.0,24.2,54.9"),
+    "PT": ("Portugal", "-9.6,36.9,-6.2,42.2"),
+    "RO": ("Romania", "20.2,43.6,29.7,48.3"),
+    "SE": ("Sweden", "10.9,55.3,24.2,69.1"),
+    "SG": ("Singapore", "103.6,1.15,104.1,1.48"),
+    "TH": ("Thailand", "97.3,5.6,105.7,20.5"),
+    "TR": ("Turkey", "25.5,35.8,44.9,42.2"),
+    "TW": ("Taiwan", "119.3,21.8,122.1,25.4"),
+    "UA": ("Ukraine", "22.1,44.3,40.3,52.4"),
+    "US": ("United States (CONUS)", "-125.0,24.4,-66.9,49.4"),
+    "VN": ("Vietnam", "102.1,8.4,109.5,23.4"),
+    "ZA": ("South Africa", "16.4,-34.9,32.9,-22.1"),
+}
+
 KEEPER_MODEL_CATALOG: list[ModelSpec] = [
     ModelSpec(
         filename="qwen2.5-0.5b-instruct-q4_k_m.gguf",
@@ -3597,6 +3679,16 @@ KEEPER_MODEL_CATALOG: list[ModelSpec] = [
         ram_mb=480,
         recommended_flags="-c 1024 -t 3 --mlock",
         min_bundle="minimal",
+    ),
+    ModelSpec(
+        filename="qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        url="https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        name="Qwen2.5 1.5B Instruct (Q4_K_M — 256 GB Compact Keeper)",
+        tier="tier2",
+        role="chat",
+        ram_mb=1600,
+        recommended_flags="-c 4096 -t 4",
+        min_bundle="compact",
     ),
     ModelSpec(
         filename="bge-small-en-v1.5-q8_0.gguf",
@@ -3912,10 +4004,16 @@ def _selected_models(bundle: str) -> list[ModelSpec]:
         return []
     if bundle == "minimal":
         allowed = {"minimal"}
+    elif bundle == "compact":
+        return [
+            m
+            for m in KEEPER_MODEL_CATALOG
+            if m.min_bundle == "compact" or (m.min_bundle == "minimal" and m.role == "embed")
+        ]
     elif bundle == "standard":
         allowed = {"minimal", "standard"}
     else:
-        allowed = {"minimal", "standard", "all"}
+        allowed = {"minimal", "compact", "standard", "all"}
     return [m for m in KEEPER_MODEL_CATALOG if m.min_bundle in allowed]
 
 
@@ -4168,10 +4266,12 @@ def print_parts_list() -> None:
     print("  ./scripts/download_corpus.sh --part 1 --dest ~/pergamon-library")
     print("  ./scripts/download_corpus.sh --part 1-5 --dest /mnt/pergamon --scratch /tmp/perg-scratch")
     print("  ./scripts/download_corpus.sh --part 9 --dest /mnt/pergamon   # Full Khan Academy 480p video library")
-    print("\nExamples (Two-machine laptop download -> winnie offline ingest):")
+    print("\nExamples (Turnkey 256 GB thumb drive customized by country & language):")
+    print("  ./scripts/download_corpus.sh --preset 256gb --country TR --lang en --dest /mnt/pergamon")
+    print("\nExamples (Two-machine laptop download -> desktop/server offline ingest):")
     print("  # On laptop (only needs python3 + curl — no Rust/ffmpeg/poppler):")
     print("  ./scripts/download_corpus.sh --download-only --part 1-4 --cache /mnt/usb/pergamon-raw")
-    print("  # At home on winnie (100% offline; deletes raw files from --cache after verify):")
+    print("  # At home on desktop/server (100% offline; deletes raw files from --cache after verify):")
     print("  ./scripts/download_corpus.sh --process-only  --part 1-4 --cache ~/pergamon-raw --dest ~/pergamon-library")
     print("  ./scripts/download_corpus.sh --status --dest ~/pergamon-library --cache ~/pergamon-raw\n")
 
@@ -4296,6 +4396,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Inspect --dest and print built packs, document counts, maps, models, and readiness.",
     )
     p.add_argument(
+        "--preset",
+        default=None,
+        choices=["256gb", "stronghold"],
+        help=(
+            "Turnkey sizing preset: '256gb' (Parts 1-8 including Part 5 videos, "
+            "--compression-profile compact, --keeper-models compact [Qwen2.5-1.5B ~1.1 GiB], "
+            "--wiki-source xml so everything fits cleanly on a single 256 GB thumb drive) or "
+            "'stronghold' (Parts 1-8 full illustrated maxi Wikipedia + standard models)."
+        ),
+    )
+    p.add_argument(
+        "--lang",
+        default="en",
+        metavar="CODE",
+        help=(
+            "Primary ISO-639-1 language code for Wikipedia, Wiktionary, Wikibooks & Wikivoyage "
+            "(default: en; e.g. tr, es, de, fr, pt, ar, zh)."
+        ),
+    )
+    p.add_argument(
+        "--country",
+        default=None,
+        metavar="ISO2",
+        help=(
+            "Optional ISO-3166-1 alpha-2 country code (e.g. TR, US, DE, GB, JP) for a "
+            "street-level zoom-15 regional map cutout in Part 8 (shorthand for --map-bbox)."
+        ),
+    )
+    p.add_argument(
         "--part",
         metavar="SPEC",
         help="Part(s) to run: e.g. '1', '2', '1-5', '7,8,9', or 'all'.",
@@ -4312,7 +4441,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--process-only",
         action="store_true",
         help=(
-            "100%% offline ingestion mode (e.g. on winnie): read raw files strictly from --cache, "
+            "100%% offline ingestion mode: read raw files strictly from --cache, "
             "build & BLAKE3-verify packs into --dest, and delete raw files from --cache once verified."
         ),
     )
@@ -4321,8 +4450,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="DIR",
         help=(
-            "Portable raw download cache directory shared between --download-only (laptop) and "
-            "--process-only (winnie). Defaults to <dest>/.cache in split modes, or <scratch>/_raw_cache."
+            "Portable raw download cache directory shared between --download-only and "
+            "--process-only. Defaults to <dest>/.cache in split modes, or <scratch>/_raw_cache."
         ),
     )
     p.add_argument(
@@ -4360,11 +4489,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--wiki-source",
-        default="maxi",
+        default=None,
         choices=["maxi", "xml"],
         help=(
-            "Part 7 Wikipedia source: 'maxi' (default, Kiwix wikipedia_en_all_maxi 119 GiB ZIM with "
-            "diagrams & essential images) or 'xml' (Wikimedia 24.2 GiB text-only XML dump)."
+            "Part 7 Wikipedia source: 'maxi' (default, Kiwix wikipedia_<lang>_all_maxi ZIM with "
+            "diagrams & essential images) or 'xml' (Wikimedia text-only XML dump; default for --preset 256gb)."
+        ),
+    )
+    p.add_argument(
+        "--compression-profile",
+        default=None,
+        choices=["fast", "compact", "archive"],
+        help=(
+            "Pergamon solid-block compression profile: 'fast' (default, 128 KiB Zstd L19), "
+            "'compact' (512 KiB Zstd L22 + smaller FTS5; default for --preset 256gb), or "
+            "'archive' (2 MiB LZMA2)."
         ),
     )
     p.add_argument(
@@ -4415,10 +4554,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--keeper-models",
-        default="standard",
-        choices=["none", "minimal", "standard", "all"],
+        default=None,
+        choices=["none", "minimal", "compact", "standard", "all"],
         help=(
             "GGUF AI models to fetch in Part 8: minimal (0.5B+BGE ~0.5 GiB), "
+            "compact (Qwen2.5-1.5B+BGE ~1.1 GiB; default for --preset 256gb), "
             "standard (0.5B+3B+7B+Gemma12B+embeddings ~14 GiB, default), all (+32B ~33 GiB), or none."
         ),
     )
@@ -4478,7 +4618,32 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: --download-only and --process-only are mutually exclusive.", file=sys.stderr)
         return 2
 
-    ctx = PipelineContext(args)
+    # Apply preset defaults only where the caller did not pass an explicit flag.
+    if args.preset == "256gb":
+        if not args.part:
+            args.part = "1-8"
+        if args.compression_profile is None:
+            args.compression_profile = "compact"
+        if args.keeper_models is None:
+            args.keeper_models = "compact"
+        if args.wiki_source is None:
+            args.wiki_source = "xml"
+    elif args.preset == "stronghold":
+        if not args.part:
+            args.part = "1-8"
+
+    if args.compression_profile is None:
+        args.compression_profile = "fast"
+    if args.keeper_models is None:
+        args.keeper_models = "standard"
+    if args.wiki_source is None:
+        args.wiki_source = "maxi"
+
+    try:
+        ctx = PipelineContext(args)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
     if args.status:
         print_status(ctx)
@@ -4508,11 +4673,18 @@ def main(argv: list[str] | None = None) -> int:
     mode_label = (
         "DOWNLOAD-ONLY (laptop)"
         if ctx.download_only
-        else ("PROCESS-ONLY OFFLINE (winnie)" if ctx.process_only else "DOWNLOAD + PROCESS")
+        else ("PROCESS-ONLY OFFLINE" if ctx.process_only else "DOWNLOAD + PROCESS")
     )
+    country_note = ""
+    if ctx.country and ctx.country in COUNTRY_BBOXES:
+        cname, cbbox = COUNTRY_BBOXES[ctx.country]
+        country_note = f" | Country: {ctx.country} ({cname}, bbox={cbbox})"
+    elif ctx.map_bbox:
+        country_note = f" | Map bbox: {ctx.map_bbox}"
     log(
         f"Starting Pergamon Stronghold pipeline [{mode_label}] on host '{platform.node()}' "
-        f"for part(s): {', '.join(map(str, selected_parts))}"
+        f"for part(s): {', '.join(map(str, selected_parts))} "
+        f"(lang={ctx.lang}, profile={ctx.compression_profile}, models={ctx.keeper_models}{country_note})"
     )
     if ctx.download_only:
         log(f"Raw transfer cache: {ctx.cache_dir}")
@@ -4531,7 +4703,7 @@ def main(argv: list[str] | None = None) -> int:
         cache_sz = dir_size_bytes(ctx.cache_dir)
         log(f"Raw transfer cache ready at {ctx.cache_dir} ({fmt_bytes(cache_sz)}).")
         log(
-            "Next step on winnie (offline): copy that folder over, then run:\n"
+            "Next step on your offline build host: copy that folder over, then run:\n"
             f"  ./scripts/download_corpus.sh --process-only --part {args.part} "
             f"--cache <copied-cache-dir> --dest ~/pergamon-library"
         )

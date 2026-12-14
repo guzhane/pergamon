@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # Pergamon Full-Stronghold Multi-Part Corpus Downloader & Builder
 #
-# Designed to run in sequential parts on a desktop machine (e.g. `winnie`) so
-# temporary raw dumps never pile up on disk: each pack is downloaded, processed,
-# built into `.perg`, BLAKE3-verified via `pergamon verify`, and its raw staging
-# files are deleted immediately before moving on to the next pack.
+# Designed to run in sequential parts on a desktop machine so temporary raw
+# dumps never pile up on disk: each pack is downloaded, processed, built into
+# `.perg`, BLAKE3-verified via `pergamon verify`, and its raw staging files are
+# deleted immediately before moving on to the next pack.
 #
-# Two-machine workflow (download on laptop outside -> ingest offline on winnie):
-#   Laptop: ./scripts/download_corpus.sh --download-only --part 1-4 --cache /mnt/usb/pergamon-raw
-#   Winnie: ./scripts/download_corpus.sh --process-only  --part 1-4 --cache ~/pergamon-raw --dest ~/pergamon-library
+# Turnkey 256 GB thumb-drive build (customized by country & language):
+#   ./scripts/download_corpus.sh --preset 256gb --country TR --lang en --dest /mnt/pergamon
+#
+# Two-machine workflow (download on laptop -> ingest offline on desktop/server):
+#   Laptop : ./scripts/download_corpus.sh --download-only --part 1-4 --cache /mnt/usb/pergamon-raw
+#   Desktop: ./scripts/download_corpus.sh --process-only  --part 1-4 --cache ~/pergamon-raw --dest ~/pergamon-library
 #
 # Quick single-machine usage:
 #   ./scripts/download_corpus.sh --list
