@@ -46,6 +46,10 @@ pub const DEFAULT_ZDB_CHUNK_SIZE: u32 = 65_536;
 /// Default Zstd compression level used by [`pack_zdb`].
 pub const DEFAULT_ZDB_LEVEL: i32 = 19;
 
+/// Default minimum disk-space savings percentage required for [`optimize_pack_in_place`] to wrap a
+/// `.perg` file in a ZDB container.
+pub const DEFAULT_AUTO_ZDB_MIN_SAVINGS_PCT: u8 = 10;
+
 const HEADER_MAGIC: [u8; 10] = *b"PERGZDB1\0\x01";
 const FOOTER_MAGIC: [u8; 8] = *b"ZDBEND01";
 const HEADER_LEN: usize = 64;
@@ -87,6 +91,20 @@ pub struct ZdbReport {
     pub chunk_count: u32,
     /// Hex-encoded BLAKE3 digest of the full uncompressed `.perg` file.
     pub blake3_hex: String,
+}
+
+/// Summary returned by [`optimize_pack_in_place`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OptimizeReport {
+    /// Original `.perg` file size in bytes before optimization.
+    pub raw_bytes: u64,
+    /// Final `.perg` file size in bytes on disk after optimization.
+    pub final_bytes: u64,
+    /// Whether the file on disk is ZDB-encoded (`true` if wrapped in place or already ZDB).
+    pub applied_zdb: bool,
+    /// Hex-encoded BLAKE3 digest of the uncompressed `.perg` bytes when newly wrapped, or `None`
+    /// if skipped or already ZDB.
+    pub blake3_hex: Option<String>,
 }
 
 /// Parsed and validated `.perg.zdb` container metadata (header + seek table).
@@ -303,20 +321,25 @@ fn encode_header(
     header
 }
 
-/// Builds a unique sibling temp path next to `target`.
+/// Builds a unique hidden sibling temp path next to `target` (e.g. `.<filename>.<tag>-<pid>-<seq>.tmp`).
 fn sibling_temp_path(target: &Path, tag: &str) -> PathBuf {
     let pid = std::process::id();
     let seq = ZDB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut name: OsString = target
-        .file_name()
-        .map(OsString::from)
-        .unwrap_or_else(|| OsString::from("pergamon"));
+    let mut name = OsString::from(".");
+    name.push(
+        target
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("pergamon")),
+    );
     name.push(format!(".{tag}-{pid}-{seq}.tmp"));
     match target.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
         _ => PathBuf::from(name),
     }
 }
+
+/// Maximum number of `AlreadyExists` retries when creating a sibling temporary file.
+const MAX_TEMP_CREATE_ATTEMPTS: usize = 64;
 
 /// RAII guard that removes a sibling temporary file unless [`Self::commit`] succeeds.
 struct TempFileGuard {
@@ -326,18 +349,33 @@ struct TempFileGuard {
 
 impl TempFileGuard {
     fn create_sibling(target: &Path, tag: &str) -> Result<(Self, File)> {
-        let path = sibling_temp_path(target, tag);
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        Ok((
-            Self {
-                path,
-                committed: false,
-            },
-            file,
-        ))
+        let mut last_err = None;
+        for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
+            let path = sibling_temp_path(target, tag);
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => {
+                    return Ok((
+                        Self {
+                            path,
+                            committed: false,
+                        },
+                        file,
+                    ));
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Err(last_err
+            .unwrap_or_else(|| {
+                io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    "exhausted sibling temp file attempts",
+                )
+            })
+            .into())
     }
 
     fn commit(mut self, target: &Path) -> Result<()> {
@@ -451,21 +489,19 @@ pub fn is_zdb_file(path: &Path) -> Result<bool> {
     Ok(magic == HEADER_MAGIC)
 }
 
-/// Compresses `input_perg` into a random-access `.perg.zdb` (`PERGZDB1`) container at `output_zdb`.
-///
-/// Streams the input in `chunk_size` slices, computes the full uncompressed BLAKE3 digest,
-/// writes to a sibling temporary file with RAII cleanup, calls `sync_all()`, and atomically
-/// renames into `output_zdb`.
-pub fn pack_zdb(
+/// Streams `input_perg` into an exclusively-created hidden sibling temp file next to
+/// `sibling_target`, syncing it before returning the RAII [`TempFileGuard`] and [`ZdbReport`].
+fn pack_zdb_to_sibling_temp(
     input_perg: &Path,
-    output_zdb: &Path,
+    sibling_target: &Path,
+    tag: &str,
     zstd_level: i32,
     chunk_size: u32,
-) -> Result<ZdbReport> {
+) -> Result<(TempFileGuard, ZdbReport)> {
     validate_chunk_size(chunk_size)?;
 
     let mut in_file = File::open(input_perg)?;
-    let (guard, mut out_file) = TempFileGuard::create_sibling(output_zdb, "zdb-pack")?;
+    let (guard, mut out_file) = TempFileGuard::create_sibling(sibling_target, tag)?;
 
     // Reserve 64-byte header slot.
     out_file.write_all(&[0u8; HEADER_LEN])?;
@@ -548,15 +584,87 @@ pub fn pack_zdb(
 
     drop(out_file);
     drop(in_file);
-    guard.commit(output_zdb)?;
 
-    Ok(ZdbReport {
-        raw_bytes: raw_size,
-        zdb_bytes,
-        chunk_size,
-        chunk_count,
-        blake3_hex,
-    })
+    Ok((
+        guard,
+        ZdbReport {
+            raw_bytes: raw_size,
+            zdb_bytes,
+            chunk_size,
+            chunk_count,
+            blake3_hex,
+        },
+    ))
+}
+
+/// Compresses `input_perg` into a random-access `.perg.zdb` (`PERGZDB1`) container at `output_zdb`.
+///
+/// Streams the input in `chunk_size` slices, computes the full uncompressed BLAKE3 digest,
+/// writes to a hidden sibling temporary file with RAII cleanup, calls `sync_all()`, and atomically
+/// renames into `output_zdb`.
+pub fn pack_zdb(
+    input_perg: &Path,
+    output_zdb: &Path,
+    zstd_level: i32,
+    chunk_size: u32,
+) -> Result<ZdbReport> {
+    let (guard, report) =
+        pack_zdb_to_sibling_temp(input_perg, output_zdb, "zdb-pack", zstd_level, chunk_size)?;
+    guard.commit(output_zdb)?;
+    Ok(report)
+}
+
+/// Automatically optimizes a `.perg` pack file in place by wrapping it in a ZDB container if and
+/// only if doing so saves at least `min_savings_pct` percent of disk space.
+///
+/// - If `perg_path` is already a ZDB container, returns immediately with `applied_zdb: true` and
+///   `blake3_hex: None` without rewriting the file.
+/// - Otherwise packs `perg_path` directly into an exclusively-created hidden sibling temp file,
+///   checks whether the compressed size meets the savings threshold using overflow-safe `u128`
+///   arithmetic, and atomically renames the temp file over `perg_path` if so.
+/// - If the savings threshold is not met (or on any error), the temporary file is removed and
+///   `perg_path` is left untouched as plain SQLite.
+pub fn optimize_pack_in_place(
+    perg_path: &Path,
+    zstd_level: i32,
+    chunk_size: u32,
+    min_savings_pct: u8,
+) -> Result<OptimizeReport> {
+    let raw_bytes = std::fs::metadata(perg_path)?.len();
+    if is_zdb_file(perg_path)? {
+        return Ok(OptimizeReport {
+            raw_bytes,
+            final_bytes: raw_bytes,
+            applied_zdb: true,
+            blake3_hex: None,
+        });
+    }
+
+    let (guard, report) =
+        pack_zdb_to_sibling_temp(perg_path, perg_path, "zdb-opt", zstd_level, chunk_size)?;
+
+    let saved_enough = report.zdb_bytes < report.raw_bytes
+        && u128::from(report.zdb_bytes) * 100
+            <= u128::from(report.raw_bytes)
+                * u128::from(100u8.saturating_sub(min_savings_pct.min(100)));
+
+    if saved_enough {
+        guard.commit(perg_path)?;
+        Ok(OptimizeReport {
+            raw_bytes: report.raw_bytes,
+            final_bytes: report.zdb_bytes,
+            applied_zdb: true,
+            blake3_hex: Some(report.blake3_hex),
+        })
+    } else {
+        drop(guard);
+        Ok(OptimizeReport {
+            raw_bytes: report.raw_bytes,
+            final_bytes: report.raw_bytes,
+            applied_zdb: false,
+            blake3_hex: None,
+        })
+    }
 }
 
 /// Decompresses and verifies a `.perg.zdb` container back into a standard `.perg` SQLite file.
@@ -2032,5 +2140,242 @@ mod tests {
         let rc = handle.read_at(raw_bytes.len() as u64 + 16, &mut past_buf);
         assert_eq!(rc, ffi::SQLITE_IOERR_SHORT_READ);
         assert!(past_buf.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn optimize_pack_in_place_wraps_compressible_sqlite_and_keeps_perg_name() {
+        let dir = TestDir::new("opt-wrap");
+        let perg_path = dir.join("sample.perg");
+
+        create_sample_sqlite_db(&perg_path, 350);
+        let original_bytes = fs::read(&perg_path).expect("read original");
+        let expected_blake3 = blake3::hash(&original_bytes).to_hex().to_string();
+        assert!(!is_zdb_file(&perg_path).expect("not zdb before"));
+
+        let report = optimize_pack_in_place(
+            &perg_path,
+            6,
+            DEFAULT_ZDB_CHUNK_SIZE,
+            DEFAULT_AUTO_ZDB_MIN_SAVINGS_PCT,
+        )
+        .expect("optimize_pack_in_place");
+
+        assert!(report.applied_zdb);
+        assert_eq!(report.raw_bytes, original_bytes.len() as u64);
+        assert!(report.final_bytes < report.raw_bytes);
+        assert_eq!(
+            report.final_bytes,
+            fs::metadata(&perg_path).expect("meta").len()
+        );
+        assert_eq!(report.blake3_hex.as_deref(), Some(expected_blake3.as_str()));
+        assert!(is_zdb_file(&perg_path).expect("is zdb after"));
+
+        let verified = verify_zdb_container(&perg_path).expect("verify_zdb_container");
+        assert_eq!(verified.raw_bytes, report.raw_bytes);
+        assert_eq!(verified.zdb_bytes, report.final_bytes);
+        assert_eq!(verified.blake3_hex, expected_blake3);
+
+        let conn = open_zdb_readonly(&perg_path, 512).expect("open_zdb_readonly");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM articles", [], |row| row.get(0))
+            .expect("count articles");
+        assert_eq!(count, 350);
+
+        let entries: Vec<_> = fs::read_dir(&dir.path)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(entries, vec![OsString::from("sample.perg")]);
+    }
+
+    #[test]
+    fn optimize_pack_in_place_skips_incompressible_file_without_modifying_or_leaking() {
+        let dir = TestDir::new("opt-skip");
+        let perg_path = dir.join("incompressible.perg");
+
+        // Generate 192 KiB of deterministic high-entropy pseudo-random bytes via splitmix64.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut payload = Vec::with_capacity(192 * 1024);
+        for _ in 0..(192 * 1024 / 8) {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            payload.extend_from_slice(&z.to_le_bytes());
+        }
+        fs::write(&perg_path, &payload).expect("write incompressible");
+
+        let report = optimize_pack_in_place(
+            &perg_path,
+            3,
+            DEFAULT_ZDB_CHUNK_SIZE,
+            DEFAULT_AUTO_ZDB_MIN_SAVINGS_PCT,
+        )
+        .expect("optimize_pack_in_place");
+
+        assert!(!report.applied_zdb);
+        assert_eq!(report.raw_bytes, payload.len() as u64);
+        assert_eq!(report.final_bytes, payload.len() as u64);
+        assert_eq!(report.blake3_hex, None);
+        assert!(!is_zdb_file(&perg_path).expect("still not zdb"));
+        assert_eq!(fs::read(&perg_path).expect("read after"), payload);
+
+        let entries: Vec<_> = fs::read_dir(&dir.path)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(entries, vec![OsString::from("incompressible.perg")]);
+    }
+
+    #[test]
+    fn optimize_pack_in_place_is_noop_for_already_zdb_file() {
+        let dir = TestDir::new("opt-noop");
+        let perg_path = dir.join("already.perg");
+
+        create_sample_sqlite_db(&perg_path, 200);
+        let first = optimize_pack_in_place(
+            &perg_path,
+            6,
+            DEFAULT_ZDB_CHUNK_SIZE,
+            DEFAULT_AUTO_ZDB_MIN_SAVINGS_PCT,
+        )
+        .expect("first optimize");
+        assert!(first.applied_zdb);
+        assert!(first.blake3_hex.is_some());
+
+        let zdb_bytes = fs::read(&perg_path).expect("read zdb bytes");
+        assert!(is_zdb_file(&perg_path).expect("is zdb"));
+
+        let second = optimize_pack_in_place(
+            &perg_path,
+            6,
+            DEFAULT_ZDB_CHUNK_SIZE,
+            DEFAULT_AUTO_ZDB_MIN_SAVINGS_PCT,
+        )
+        .expect("second optimize");
+        assert_eq!(
+            second,
+            OptimizeReport {
+                raw_bytes: zdb_bytes.len() as u64,
+                final_bytes: zdb_bytes.len() as u64,
+                applied_zdb: true,
+                blake3_hex: None,
+            }
+        );
+        assert_eq!(fs::read(&perg_path).expect("read after noop"), zdb_bytes);
+
+        let entries: Vec<_> = fs::read_dir(&dir.path)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(entries, vec![OsString::from("already.perg")]);
+    }
+
+    #[test]
+    fn optimize_pack_in_place_boundary_and_temp_collision_edge_cases() {
+        // (a) Missing perg_path returns Err without creating any files.
+        let missing_dir = TestDir::new("opt-missing");
+        let missing_path = missing_dir.join("does-not-exist.perg");
+        let err = optimize_pack_in_place(
+            &missing_path,
+            3,
+            DEFAULT_ZDB_CHUNK_SIZE,
+            DEFAULT_AUTO_ZDB_MIN_SAVINGS_PCT,
+        );
+        assert!(err.is_err(), "missing perg_path must return Err");
+        assert_eq!(
+            fs::read_dir(&missing_dir.path).expect("read dir").count(),
+            0,
+            "missing perg_path must not create any files"
+        );
+
+        // (b) 0-byte file with min_savings_pct = 0 returns applied_zdb: false without wrapping or leaking.
+        let empty_dir = TestDir::new("opt-empty");
+        let empty_path = empty_dir.join("empty.perg");
+        fs::write(&empty_path, b"").expect("write empty");
+        let empty_report =
+            optimize_pack_in_place(&empty_path, 3, DEFAULT_ZDB_CHUNK_SIZE, 0).expect("opt empty");
+        assert_eq!(
+            empty_report,
+            OptimizeReport {
+                raw_bytes: 0,
+                final_bytes: 0,
+                applied_zdb: false,
+                blake3_hex: None,
+            }
+        );
+        assert!(!is_zdb_file(&empty_path).expect("empty not zdb"));
+        assert!(fs::read(&empty_path).expect("read empty").is_empty());
+        let empty_entries: Vec<_> = fs::read_dir(&empty_dir.path)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(empty_entries, vec![OsString::from("empty.perg")]);
+
+        // (c) min_savings_pct = 100 and 250 on a compressible SQLite DB saturate cleanly to applied_zdb: false.
+        let sat_dir = TestDir::new("opt-sat");
+        let sat_path = sat_dir.join("sat.perg");
+        create_sample_sqlite_db(&sat_path, 200);
+        let original_bytes = fs::read(&sat_path).expect("read original");
+        for pct in [100u8, 250u8] {
+            let rep = optimize_pack_in_place(&sat_path, 6, DEFAULT_ZDB_CHUNK_SIZE, pct)
+                .expect("opt high pct");
+            assert_eq!(
+                rep,
+                OptimizeReport {
+                    raw_bytes: original_bytes.len() as u64,
+                    final_bytes: original_bytes.len() as u64,
+                    applied_zdb: false,
+                    blake3_hex: None,
+                }
+            );
+            assert!(!is_zdb_file(&sat_path).expect("still plain sqlite"));
+            assert_eq!(
+                fs::read(&sat_path).expect("bytes unchanged"),
+                original_bytes
+            );
+        }
+        let sat_entries: Vec<_> = fs::read_dir(&sat_dir.path)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(sat_entries, vec![OsString::from("sat.perg")]);
+
+        // (d) Pre-existing colliding sibling .tmp files are skipped cleanly via AlreadyExists retry
+        // without being clobbered or deleted.
+        let collide_dir = TestDir::new("opt-collide");
+        let collide_path = collide_dir.join("collide.perg");
+        create_sample_sqlite_db(&collide_path, 150);
+
+        let pid = std::process::id();
+        let base_seq = ZDB_TMP_SEQ.load(Ordering::Relaxed);
+        let sentinel = b"do-not-clobber";
+        let mut sentinel_paths = Vec::new();
+        for seq in base_seq..base_seq + 32 {
+            let p = collide_dir.join(format!(".collide.perg.zdb-opt-{pid}-{seq}.tmp"));
+            fs::write(&p, sentinel).expect("write sentinel");
+            sentinel_paths.push(p);
+        }
+
+        let collide_report = optimize_pack_in_place(
+            &collide_path,
+            6,
+            DEFAULT_ZDB_CHUNK_SIZE,
+            DEFAULT_AUTO_ZDB_MIN_SAVINGS_PCT,
+        )
+        .expect("optimize with colliding sibling temps");
+        assert!(collide_report.applied_zdb);
+        assert!(is_zdb_file(&collide_path).expect("is zdb after collide"));
+        verify_zdb_container(&collide_path).expect("verify zdb after collide");
+
+        for p in &sentinel_paths {
+            assert_eq!(
+                fs::read(p).expect("sentinel must still exist"),
+                sentinel,
+                "colliding sibling temp file must not be clobbered or deleted: {}",
+                p.display()
+            );
+        }
     }
 }
