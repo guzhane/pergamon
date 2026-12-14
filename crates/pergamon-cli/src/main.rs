@@ -1,7 +1,9 @@
 //! Pergamon CLI entrypoint.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
@@ -20,10 +22,17 @@ use pergamon_core::library::LibraryDb;
 use pergamon_core::library::sync::{ExportOptions, default_source_node, peek_delta_blake3_hex};
 use pergamon_core::pack::cold::{ColdCodec, pack_cold, unpack_cold};
 use pergamon_core::pack::reader::PackReader;
+use pergamon_core::pack::repack::{RepackOptions, repack_pack};
 use pergamon_core::pack::schema as pack_schema;
-use pergamon_core::pack::types::{ContentFormat, DocumentRecord, MediaTier, PackMetaInput};
+use pergamon_core::pack::types::{
+    BlockCodec, CompressionProfile, ContentFormat, DocumentRecord, FtsDetail, MediaTier,
+    PackMetaInput, pack_stem_path,
+};
 use pergamon_core::pack::verify::verify_pack;
 use pergamon_core::pack::writer::SolidBlockConfig;
+use pergamon_core::pack::zdb::{
+    DEFAULT_ZDB_CHUNK_SIZE, DEFAULT_ZDB_LEVEL, is_zdb_file, pack_zdb, unpack_zdb,
+};
 use pergamon_core::publish::{
     DEFAULT_PIECE_LENGTH, PublishOptions, generate_signing_keypair, publish_directory,
     signing_key_from_hex,
@@ -81,6 +90,12 @@ enum Commands {
     PackCold(PackColdArgs),
     /// Decompress and verify a .perg.cold transfer container back into a .perg pack.
     UnpackCold(UnpackColdArgs),
+    /// Re-compress an existing .perg or .perg.zdb pack with a new profile, FTS5 detail, or container format.
+    Repack(RepackArgs),
+    /// Wrap a .perg pack into a random-access Zstd-paged .perg.zdb container.
+    PackZdb(PackZdbArgs),
+    /// Losslessly unpack and verify a .perg.zdb container back into a standard .perg pack.
+    UnpackZdb(UnpackZdbArgs),
 }
 
 #[derive(Args, Debug, Clone)]
@@ -140,6 +155,92 @@ struct PackColdArgs {
 struct UnpackColdArgs {
     /// Input .perg.cold transfer file path.
     #[arg(long, value_name = "IN.perg.cold")]
+    input: PathBuf,
+
+    /// Output .perg pack file path.
+    #[arg(long, value_name = "OUT.perg")]
+    output: PathBuf,
+}
+
+#[derive(Args, Debug, Clone)]
+#[group(required = true, multiple = false)]
+struct RepackTargetArgs {
+    /// Output .perg or .perg.zdb pack file path.
+    #[arg(long, value_name = "PATH")]
+    output: Option<PathBuf>,
+
+    /// Overwrite the input pack file in place via atomic rename.
+    #[arg(long)]
+    in_place: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+struct RepackArgs {
+    /// Input .perg or .perg.zdb pack file path.
+    #[arg(long, value_name = "PATH")]
+    input: PathBuf,
+
+    #[command(flatten)]
+    target: RepackTargetArgs,
+
+    /// Target compression profile preset (fast, compact, archive).
+    #[arg(
+        long,
+        default_value_t = CompressionProfile::Fast,
+        value_name = "PROFILE"
+    )]
+    profile: CompressionProfile,
+
+    /// Override FTS5 detail storage mode (full, column, none).
+    #[arg(long, value_name = "DETAIL")]
+    fts_detail: Option<FtsDetail>,
+
+    /// Wrap the repacked output in a random-access .perg.zdb container.
+    #[arg(long)]
+    zdb: bool,
+
+    /// Zstd compression level for .perg.zdb chunks (1..=22).
+    #[arg(
+        long,
+        default_value_t = DEFAULT_ZDB_LEVEL,
+        value_parser = clap::value_parser!(i32).range(1..=22),
+        value_name = "LEVEL"
+    )]
+    zdb_level: i32,
+
+    /// Uncompressed chunk size in bytes for .perg.zdb containers (power of two in 4096..=1048576).
+    #[arg(long, default_value_t = DEFAULT_ZDB_CHUNK_SIZE, value_name = "BYTES")]
+    zdb_chunk_size: u32,
+}
+
+#[derive(Args, Debug, Clone)]
+struct PackZdbArgs {
+    /// Input .perg pack file path.
+    #[arg(long, value_name = "PACK.perg")]
+    input: PathBuf,
+
+    /// Output .perg.zdb random-access compressed container path.
+    #[arg(long, value_name = "OUT.perg.zdb")]
+    output: PathBuf,
+
+    /// Zstd compression level (1..=22).
+    #[arg(
+        long,
+        default_value_t = DEFAULT_ZDB_LEVEL,
+        value_parser = clap::value_parser!(i32).range(1..=22),
+        value_name = "LEVEL"
+    )]
+    level: i32,
+
+    /// Uncompressed chunk size in bytes (power of two in 4096..=1048576).
+    #[arg(long, default_value_t = DEFAULT_ZDB_CHUNK_SIZE, value_name = "BYTES")]
+    chunk_size: u32,
+}
+
+#[derive(Args, Debug, Clone)]
+struct UnpackZdbArgs {
+    /// Input .perg.zdb container file path.
+    #[arg(long, value_name = "IN.perg.zdb")]
     input: PathBuf,
 
     /// Output .perg pack file path.
@@ -284,9 +385,25 @@ struct BuildCommonArgs {
     #[arg(long, default_value_t = MediaTier::Diagrams, value_name = "TIER")]
     media_tier: MediaTier,
 
-    /// Zstd compression level.
-    #[arg(long, default_value_t = 19, value_name = "LEVEL")]
-    level: i32,
+    /// Compression profile preset (fast, compact, archive).
+    #[arg(
+        long,
+        default_value_t = CompressionProfile::Fast,
+        value_name = "PROFILE"
+    )]
+    compression_profile: CompressionProfile,
+
+    /// Override FTS5 detail storage mode (full, column, none).
+    #[arg(long, value_name = "DETAIL")]
+    fts_detail: Option<FtsDetail>,
+
+    /// Wrap the built .perg pack into a random-access .perg.zdb container.
+    #[arg(long)]
+    zdb: bool,
+
+    /// Override solid-block compression level (Zstd 1..=22 or LZMA2 0..=9).
+    #[arg(long, value_name = "LEVEL")]
+    level: Option<i32>,
 
     /// Disable Zstd dictionary training.
     #[arg(long)]
@@ -421,6 +538,18 @@ fn verify_path(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn is_pack_file_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.starts_with('.') {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    (lower.ends_with(".perg") && lower.len() > ".perg".len())
+        || (lower.ends_with(".perg.zdb") && lower.len() > ".perg.zdb".len())
+}
+
 /// Resolves the list of pack files to verify, sorted by path for deterministic output.
 fn collect_targets(path: &Path) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
     if !path.exists() {
@@ -433,7 +562,7 @@ fn collect_targets(path: &Path) -> Result<Vec<PathBuf>, Box<dyn std::error::Erro
     let mut targets = Vec::new();
     for entry in std::fs::read_dir(path)? {
         let entry_path = entry?.path();
-        if entry_path.is_file() && entry_path.extension().is_some_and(|ext| ext == "perg") {
+        if entry_path.is_file() && is_pack_file_path(&entry_path) {
             targets.push(entry_path);
         }
     }
@@ -505,9 +634,143 @@ fn utc_now_iso8601() -> String {
     format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
+static BUILD_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+impl BuildCommonArgs {
+    fn resolve_solid_block_config(&self) -> Result<SolidBlockConfig, String> {
+        let mut config = SolidBlockConfig::from_profile(self.compression_profile);
+        if let Some(level) = self.level {
+            match config.codec {
+                BlockCodec::Zstd if !(1..=22).contains(&level) => {
+                    return Err(format!(
+                        "invalid --level {level} for {} profile (zstd codec requires 1..=22)",
+                        self.compression_profile
+                    ));
+                }
+                BlockCodec::Lzma2 if !(0..=9).contains(&level) => {
+                    return Err(format!(
+                        "invalid --level {level} for {} profile (lzma2 codec requires 0..=9)",
+                        self.compression_profile
+                    ));
+                }
+                _ => {}
+            }
+            config.compression_level = level;
+        }
+        if self.no_dict {
+            config.train_dict = false;
+        }
+        if let Some(detail) = self.fts_detail {
+            config.fts_detail = detail;
+        }
+        Ok(config)
+    }
+}
+
+fn path_ends_with_zdb(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zdb"))
+}
+
+fn append_zdb_extension(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".zdb");
+    PathBuf::from(os)
+}
+
+fn strip_zdb_extension(path: &Path) -> PathBuf {
+    if path_ends_with_zdb(path) {
+        path.with_extension("")
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn sibling_temp_perg_path(target: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let seq = BUILD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut name = OsString::from(".");
+    name.push(
+        target
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("pergamon")),
+    );
+    name.push(format!(".build-{pid}-{seq}.tmp"));
+    match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+struct TempPergGuard(PathBuf);
+
+impl TempPergGuard {
+    fn new_sibling(target: &Path) -> Self {
+        Self(sibling_temp_perg_path(target))
+    }
+
+    fn from_path(path: PathBuf) -> Self {
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempPergGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        for ext in ["-journal", "-wal", "-shm"] {
+            let mut os = self.0.as_os_str().to_os_string();
+            os.push(ext);
+            let _ = std::fs::remove_file(PathBuf::from(os));
+        }
+    }
+}
+
+fn wrap_built_pack_zdb(
+    built_perg: &Path,
+    final_zdb: &Path,
+    stats: &BuildStats,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let zdb_report = pack_zdb(
+        built_perg,
+        final_zdb,
+        DEFAULT_ZDB_LEVEL,
+        DEFAULT_ZDB_CHUNK_SIZE,
+    )?;
+    if let Err(err) = std::fs::remove_file(built_perg)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(err.into());
+    }
+    let root: String = stats.meta.root_hash.chars().take(16).collect();
+    let zdb_ratio = if zdb_report.zdb_bytes == 0 {
+        0.0
+    } else {
+        zdb_report.raw_bytes as f64 / zdb_report.zdb_bytes as f64
+    };
+    println!(
+        "Built {} (pack_id={}, docs={}, blobs={} stored / {} dropped, skipped={})",
+        final_zdb.display(),
+        stats.meta.pack_id,
+        stats.meta.document_count,
+        stats.blobs_stored,
+        stats.blobs_dropped,
+        stats.skipped_files,
+    );
+    println!(
+        "Size: {} B -> {} B (.perg) -> {} B (.zdb, {:.2}x container, root={root}...)",
+        stats.meta.raw_bytes, zdb_report.raw_bytes, zdb_report.zdb_bytes, zdb_ratio,
+    );
+    Ok(())
+}
+
 fn build_pack(source: BuildSource) -> Result<(), Box<dyn std::error::Error>> {
     if let BuildSource::Zim(zim_args) = source {
         let args = zim_args.common;
+        let solid_block = args.resolve_solid_block_config()?;
         let meta = PackMetaInput {
             pack_id: args.pack_id,
             title: args.title,
@@ -519,11 +782,7 @@ fn build_pack(source: BuildSource) -> Result<(), Box<dyn std::error::Error>> {
             created_at: utc_now_iso8601(),
         };
         let options = BuildOptions {
-            solid_block: SolidBlockConfig {
-                compression_level: args.level,
-                train_dict: !args.no_dict,
-                ..SolidBlockConfig::default()
-            },
+            solid_block,
             media_tier: args.media_tier,
             default_taxonomy: args.taxonomy,
             max_documents: args.max_documents,
@@ -532,25 +791,66 @@ fn build_pack(source: BuildSource) -> Result<(), Box<dyn std::error::Error>> {
             shard_docs: zim_args.shard_docs,
             resume: zim_args.resume,
         };
-        let report = build_zim_packs_sharded(&args.input, &args.output, meta, options, zim_opts)?;
+        let temp_guard =
+            if args.zdb && path_ends_with_zdb(&args.output) && zim_opts.shard_docs.is_none() {
+                Some(TempPergGuard::new_sibling(&args.output))
+            } else {
+                None
+            };
+        let build_output = if let Some(guard) = &temp_guard {
+            guard.path().to_path_buf()
+        } else if args.zdb && path_ends_with_zdb(&args.output) {
+            let staging = strip_zdb_extension(&args.output);
+            if staging != args.output && staging.exists() {
+                return Err(format!(
+                    "refusing to overwrite existing intermediate pack '{}'; remove it or choose a different --output",
+                    staging.display()
+                )
+                .into());
+            }
+            staging
+        } else {
+            args.output.clone()
+        };
+        let report = build_zim_packs_sharded(&args.input, &build_output, meta, options, zim_opts)?;
+        let shard_guards: Vec<TempPergGuard> = if args.zdb {
+            report
+                .packs
+                .iter()
+                .map(|(path, _)| TempPergGuard::from_path(path.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         for (path, stats) in &report.packs {
-            let root: String = stats.meta.root_hash.chars().take(16).collect();
-            println!(
-                "Built {} (pack_id={}, docs={}, blobs={} stored / {} dropped, skipped={})",
-                path.display(),
-                stats.meta.pack_id,
-                stats.meta.document_count,
-                stats.blobs_stored,
-                stats.blobs_dropped,
-                stats.skipped_files,
-            );
-            println!(
-                "Size: {} B -> {} B ({:.2}x, root={root}...)",
-                stats.meta.raw_bytes,
-                stats.meta.compressed_bytes,
-                stats.compression_ratio(),
-            );
+            if args.zdb {
+                let final_zdb = if path == &build_output && path_ends_with_zdb(&args.output) {
+                    args.output.clone()
+                } else {
+                    append_zdb_extension(path)
+                };
+                wrap_built_pack_zdb(path, &final_zdb, stats)?;
+            } else {
+                let root: String = stats.meta.root_hash.chars().take(16).collect();
+                println!(
+                    "Built {} (pack_id={}, docs={}, blobs={} stored / {} dropped, skipped={})",
+                    path.display(),
+                    stats.meta.pack_id,
+                    stats.meta.document_count,
+                    stats.blobs_stored,
+                    stats.blobs_dropped,
+                    stats.skipped_files,
+                );
+                println!(
+                    "Size: {} B -> {} B ({:.2}x, root={root}...)",
+                    stats.meta.raw_bytes,
+                    stats.meta.compressed_bytes,
+                    stats.compression_ratio(),
+                );
+            }
         }
+        drop(shard_guards);
+        drop(temp_guard);
         if report.shards_skipped > 0 {
             println!(
                 "Skipped {} already-verified shard(s).",
@@ -581,6 +881,7 @@ fn build_pack(source: BuildSource) -> Result<(), Box<dyn std::error::Error>> {
         BuildSource::Zim(_) => unreachable!("handled above"),
     };
 
+    let solid_block = args.resolve_solid_block_config()?;
     let meta = PackMetaInput {
         pack_id: args.pack_id,
         title: args.title,
@@ -592,44 +893,73 @@ fn build_pack(source: BuildSource) -> Result<(), Box<dyn std::error::Error>> {
         created_at: utc_now_iso8601(),
     };
     let options = BuildOptions {
-        solid_block: SolidBlockConfig {
-            compression_level: args.level,
-            train_dict: !args.no_dict,
-            ..SolidBlockConfig::default()
-        },
+        solid_block,
         media_tier: args.media_tier,
         default_taxonomy: args.taxonomy,
         max_documents: args.max_documents,
     };
 
-    let stats: BuildStats = match kind {
-        SourceKind::Folder => build_folder_pack(&args.input, &args.output, meta, options)?,
-        SourceKind::Gutenberg => build_gutenberg_pack(&args.input, &args.output, meta, options)?,
-        SourceKind::Wikipedia => build_wikipedia_pack(&args.input, &args.output, meta, options)?,
-        SourceKind::Manuals => build_manuals_pack(&args.input, &args.output, meta, options)?,
-        SourceKind::Stackexchange => {
-            build_stackexchange_pack(&args.input, &args.output, meta, options)?
+    let temp_guard = if args.zdb && path_ends_with_zdb(&args.output) {
+        if matches!(kind, SourceKind::Video | SourceKind::Maps) {
+            let mut os = pack_stem_path(&args.output).into_os_string();
+            os.push(".perg");
+            let staging_perg = PathBuf::from(os);
+            if staging_perg != args.output && staging_perg.exists() {
+                return Err(format!(
+                    "refusing to overwrite existing intermediate pack '{}'; remove it or choose a different --output",
+                    staging_perg.display()
+                )
+                .into());
+            }
+            Some(TempPergGuard::from_path(staging_perg))
+        } else {
+            Some(TempPergGuard::new_sibling(&args.output))
         }
-        SourceKind::Video => build_video_pack(&args.input, &args.output, meta, options)?,
-        SourceKind::Maps => build_maps_pack(&args.input, &args.output, meta, options)?,
+    } else {
+        None
+    };
+    let build_output = temp_guard
+        .as_ref()
+        .map_or(args.output.as_path(), TempPergGuard::path);
+
+    let stats: BuildStats = match kind {
+        SourceKind::Folder => build_folder_pack(&args.input, build_output, meta, options)?,
+        SourceKind::Gutenberg => build_gutenberg_pack(&args.input, build_output, meta, options)?,
+        SourceKind::Wikipedia => build_wikipedia_pack(&args.input, build_output, meta, options)?,
+        SourceKind::Manuals => build_manuals_pack(&args.input, build_output, meta, options)?,
+        SourceKind::Stackexchange => {
+            build_stackexchange_pack(&args.input, build_output, meta, options)?
+        }
+        SourceKind::Video => build_video_pack(&args.input, build_output, meta, options)?,
+        SourceKind::Maps => build_maps_pack(&args.input, build_output, meta, options)?,
     };
 
-    let root: String = stats.meta.root_hash.chars().take(16).collect();
-    println!(
-        "Built {} (pack_id={}, docs={}, blobs={} stored / {} dropped, skipped={})",
-        args.output.display(),
-        stats.meta.pack_id,
-        stats.meta.document_count,
-        stats.blobs_stored,
-        stats.blobs_dropped,
-        stats.skipped_files,
-    );
-    println!(
-        "Size: {} B -> {} B ({:.2}x, root={root}...)",
-        stats.meta.raw_bytes,
-        stats.meta.compressed_bytes,
-        stats.compression_ratio(),
-    );
+    if args.zdb {
+        let final_zdb = if path_ends_with_zdb(&args.output) {
+            args.output.clone()
+        } else {
+            append_zdb_extension(&args.output)
+        };
+        wrap_built_pack_zdb(build_output, &final_zdb, &stats)?;
+        drop(temp_guard);
+    } else {
+        let root: String = stats.meta.root_hash.chars().take(16).collect();
+        println!(
+            "Built {} (pack_id={}, docs={}, blobs={} stored / {} dropped, skipped={})",
+            args.output.display(),
+            stats.meta.pack_id,
+            stats.meta.document_count,
+            stats.blobs_stored,
+            stats.blobs_dropped,
+            stats.skipped_files,
+        );
+        println!(
+            "Size: {} B -> {} B ({:.2}x, root={root}...)",
+            stats.meta.raw_bytes,
+            stats.meta.compressed_bytes,
+            stats.compression_ratio(),
+        );
+    }
 
     Ok(())
 }
@@ -760,6 +1090,123 @@ fn run_unpack_cold(args: UnpackColdArgs) -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
+fn run_repack(args: RepackArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let (output, remove_input_after) = if args.target.in_place {
+        let target = if args.zdb && !path_ends_with_zdb(&args.input) {
+            append_zdb_extension(&args.input)
+        } else if !args.zdb && path_ends_with_zdb(&args.input) {
+            strip_zdb_extension(&args.input)
+        } else {
+            args.input.clone()
+        };
+        let renamed = target != args.input;
+        if renamed && target.exists() {
+            return Err(format!(
+                "refusing to overwrite existing target '{}' during --in-place repack",
+                target.display()
+            )
+            .into());
+        }
+        (target, renamed)
+    } else if let Some(out) = args.target.output {
+        (out, false)
+    } else {
+        return Err("either --output or --in-place is required".into());
+    };
+
+    let mut config = SolidBlockConfig::from_profile(args.profile);
+    if let Some(detail) = args.fts_detail {
+        config.fts_detail = detail;
+    }
+
+    let options = RepackOptions {
+        config,
+        zdb: args.zdb,
+        zdb_chunk_size: args.zdb_chunk_size,
+        zdb_level: args.zdb_level,
+    };
+
+    let report = repack_pack(&args.input, &output, &options)?;
+    if remove_input_after
+        && let Err(err) = std::fs::remove_file(&args.input)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(err.into());
+    }
+    let ratio = if report.output_bytes == 0 {
+        0.0
+    } else {
+        report.input_bytes as f64 / report.output_bytes as f64
+    };
+    let delta_pct = if report.input_bytes == 0 {
+        0.0
+    } else {
+        (report.output_bytes as f64 - report.input_bytes as f64) / report.input_bytes as f64 * 100.0
+    };
+    let root: String = report.root_hash.chars().take(16).collect();
+    println!(
+        "Repacked {} -> {} ({} B -> {} B, {:.2}x, {:+.1}%)",
+        args.input.display(),
+        output.display(),
+        report.input_bytes,
+        report.output_bytes,
+        ratio,
+        delta_pct,
+    );
+    println!(
+        "Details: codec={}, fts_detail={}, zdb={}, docs={}, blobs={}, root={root}...",
+        report.codec,
+        report.fts_detail,
+        report.zdb,
+        report.documents_repacked,
+        report.blobs_repacked,
+    );
+    Ok(())
+}
+
+fn run_pack_zdb(args: PackZdbArgs) -> Result<(), Box<dyn std::error::Error>> {
+    if is_zdb_file(&args.input)? {
+        return Err(format!(
+            "input '{}' is already a .perg.zdb container; refusing to double-wrap",
+            args.input.display()
+        )
+        .into());
+    }
+    let report = pack_zdb(&args.input, &args.output, args.level, args.chunk_size)?;
+    let ratio = if report.zdb_bytes == 0 {
+        0.0
+    } else {
+        report.raw_bytes as f64 / report.zdb_bytes as f64
+    };
+    println!(
+        "Packed {} -> {} ({} B -> {} B, {:.2}x, chunks={} x {} B)",
+        args.input.display(),
+        args.output.display(),
+        report.raw_bytes,
+        report.zdb_bytes,
+        ratio,
+        report.chunk_count,
+        report.chunk_size,
+    );
+    println!("BLAKE3: {}", report.blake3_hex);
+    Ok(())
+}
+
+fn run_unpack_zdb(args: UnpackZdbArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let report = unpack_zdb(&args.input, &args.output)?;
+    println!(
+        "Unpacked {} -> {} ({} B verified from {} B zdb, chunks={} x {} B)",
+        args.input.display(),
+        args.output.display(),
+        report.raw_bytes,
+        report.zdb_bytes,
+        report.chunk_count,
+        report.chunk_size,
+    );
+    println!("BLAKE3: {}", report.blake3_hex);
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BuildVecReport {
     pack_id: String,
@@ -771,11 +1218,10 @@ struct BuildVecReport {
 }
 
 fn default_vec_output_path(pack_path: &Path) -> PathBuf {
-    if pack_path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("perg"))
-    {
-        pack_path.with_extension("perg-vec")
+    if is_pack_file_path(pack_path) {
+        let mut os = pack_stem_path(pack_path).into_os_string();
+        os.push(".perg-vec");
+        PathBuf::from(os)
     } else {
         let mut os = pack_path.as_os_str().to_os_string();
         os.push(".perg-vec");
@@ -1214,6 +1660,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::Publish(args) => run_publish(args)?,
         Commands::PackCold(args) => run_pack_cold(args)?,
         Commands::UnpackCold(args) => run_unpack_cold(args)?,
+        Commands::Repack(args) => run_repack(args)?,
+        Commands::PackZdb(args) => run_pack_zdb(args)?,
+        Commands::UnpackZdb(args) => run_unpack_zdb(args)?,
     }
 
     Ok(())
@@ -1324,8 +1773,16 @@ mod tests {
                 assert_eq!(args.license, "CC-BY-SA-4.0");
                 assert_eq!(args.language, "en");
                 assert_eq!(args.media_tier, MediaTier::Diagrams);
-                assert_eq!(args.level, 19);
+                assert_eq!(args.compression_profile, CompressionProfile::Fast);
+                assert_eq!(args.fts_detail, None);
+                assert!(!args.zdb);
+                assert_eq!(args.level, None);
                 assert!(!args.no_dict);
+                assert_eq!(
+                    args.resolve_solid_block_config()
+                        .expect("valid default config"),
+                    SolidBlockConfig::from_profile(CompressionProfile::Fast)
+                );
                 assert!(args.taxonomy.is_empty());
                 assert_eq!(args.max_documents, None);
             }
@@ -1375,12 +1832,305 @@ mod tests {
                 assert_eq!(args.license, "CC0-1.0");
                 assert_eq!(args.language, "fr");
                 assert_eq!(args.media_tier, MediaTier::Full);
-                assert_eq!(args.level, 9);
+                assert_eq!(args.level, Some(9));
                 assert!(args.no_dict);
                 assert_eq!(args.taxonomy, vec!["medical", "water"]);
                 assert_eq!(args.max_documents, Some(42));
             }
             other => panic!("expected Build::Folder, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_build_compression_profile_fts_detail_zdb_and_overrides() {
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "build",
+            "folder",
+            "--input",
+            "/tmp/src",
+            "--output",
+            "/tmp/out.perg",
+            "--pack-id",
+            "archive-guide",
+            "--title",
+            "Archive Guide",
+            "--compression-profile",
+            "archive",
+            "--fts-detail",
+            "none",
+            "--zdb",
+        ])
+        .expect("parse build with archive profile and zdb");
+
+        match cli.command {
+            Commands::Build {
+                source: BuildSource::Folder(args),
+            } => {
+                assert_eq!(args.compression_profile, CompressionProfile::Archive);
+                assert_eq!(args.fts_detail, Some(FtsDetail::None));
+                assert!(args.zdb);
+                assert_eq!(args.level, None);
+                let resolved = args
+                    .resolve_solid_block_config()
+                    .expect("valid archive config");
+                let mut expected = SolidBlockConfig::from_profile(CompressionProfile::Archive);
+                expected.fts_detail = FtsDetail::None;
+                assert_eq!(resolved, expected);
+            }
+            other => panic!("expected Build::Folder, got {other:?}"),
+        }
+
+        // Explicit --level and --no-dict override the chosen profile cleanly.
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "build",
+            "folder",
+            "--input",
+            "/tmp/src",
+            "--output",
+            "/tmp/out.perg",
+            "--pack-id",
+            "compact-guide",
+            "--title",
+            "Compact Guide",
+            "--compression-profile",
+            "compact",
+            "--level",
+            "15",
+            "--no-dict",
+        ])
+        .expect("parse build with compact profile overrides");
+
+        match cli.command {
+            Commands::Build {
+                source: BuildSource::Folder(args),
+            } => {
+                let resolved = args
+                    .resolve_solid_block_config()
+                    .expect("valid compact override");
+                assert_eq!(resolved.compression_level, 15);
+                assert!(!resolved.train_dict);
+                assert_eq!(resolved.target_block_bytes, 524_288);
+                assert_eq!(resolved.fts_detail, FtsDetail::Column);
+            }
+            other => panic!("expected Build::Folder, got {other:?}"),
+        }
+
+        // Out-of-range --level is rejected per codec (Zstd 1..=22, LZMA2 0..=9).
+        for (profile, bad_level) in [
+            ("fast", "0"),
+            ("compact", "23"),
+            ("archive", "10"),
+            ("archive", "-1"),
+        ] {
+            let level_flag = format!("--level={bad_level}");
+            let cli = Cli::try_parse_from([
+                "pergamon",
+                "build",
+                "folder",
+                "--input",
+                "/tmp/src",
+                "--output",
+                "/tmp/out.perg",
+                "--pack-id",
+                "bad-level",
+                "--title",
+                "Bad Level",
+                "--compression-profile",
+                profile,
+                &level_flag,
+            ])
+            .expect("clap parses numeric level");
+            match cli.command {
+                Commands::Build {
+                    source: BuildSource::Folder(args),
+                } => {
+                    assert!(
+                        args.resolve_solid_block_config().is_err(),
+                        "expected profile={profile} level={bad_level} to fail validation"
+                    );
+                }
+                other => panic!("expected Build::Folder, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn pack_file_path_rejects_dotfiles_empty_stems_and_hidden_temp_paths() {
+        assert!(is_pack_file_path(Path::new("/packs/medical.perg")));
+        assert!(is_pack_file_path(Path::new("/packs/medical.perg.zdb")));
+        assert!(is_pack_file_path(Path::new("/packs/MEDICAL.PERG.ZDB")));
+
+        assert!(!is_pack_file_path(Path::new("/packs/.perg")));
+        assert!(!is_pack_file_path(Path::new("/packs/.perg.zdb")));
+        assert!(!is_pack_file_path(Path::new("/packs/.hidden.perg")));
+        assert!(!is_pack_file_path(Path::new("/packs/.hidden.perg.zdb")));
+        assert!(!is_pack_file_path(Path::new("/packs/notes.txt")));
+
+        let tmp = sibling_temp_perg_path(Path::new("/packs/guide.perg.zdb"));
+        let fname = tmp
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("utf8 temp filename");
+        assert!(fname.starts_with('.'));
+        assert!(fname.ends_with(".tmp"));
+        assert!(!is_pack_file_path(&tmp));
+    }
+
+    #[test]
+    fn parses_repack_output_in_place_and_rejects_conflicts() {
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "repack",
+            "--input",
+            "/mnt/packs/wiki.perg",
+            "--output",
+            "/mnt/packs/wiki.perg.zdb",
+            "--profile",
+            "compact",
+            "--fts-detail",
+            "none",
+            "--zdb",
+            "--zdb-level",
+            "15",
+            "--zdb-chunk-size",
+            "32768",
+        ])
+        .expect("parse repack with --output and --zdb");
+
+        match cli.command {
+            Commands::Repack(args) => {
+                assert_eq!(args.input, PathBuf::from("/mnt/packs/wiki.perg"));
+                assert_eq!(
+                    args.target.output,
+                    Some(PathBuf::from("/mnt/packs/wiki.perg.zdb"))
+                );
+                assert!(!args.target.in_place);
+                assert_eq!(args.profile, CompressionProfile::Compact);
+                assert_eq!(args.fts_detail, Some(FtsDetail::None));
+                assert!(args.zdb);
+                assert_eq!(args.zdb_level, 15);
+                assert_eq!(args.zdb_chunk_size, 32_768);
+            }
+            other => panic!("expected Repack, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "repack",
+            "--input",
+            "/mnt/packs/wiki.perg",
+            "--in-place",
+        ])
+        .expect("parse repack with --in-place defaults");
+
+        match cli.command {
+            Commands::Repack(args) => {
+                assert_eq!(args.input, PathBuf::from("/mnt/packs/wiki.perg"));
+                assert_eq!(args.target.output, None);
+                assert!(args.target.in_place);
+                assert_eq!(args.profile, CompressionProfile::Fast);
+                assert_eq!(args.fts_detail, None);
+                assert!(!args.zdb);
+                assert_eq!(args.zdb_level, DEFAULT_ZDB_LEVEL);
+                assert_eq!(args.zdb_chunk_size, DEFAULT_ZDB_CHUNK_SIZE);
+            }
+            other => panic!("expected Repack, got {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["pergamon", "repack", "--input", "/mnt/packs/wiki.perg"]).is_err(),
+            "repack without --output or --in-place must be rejected"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "pergamon",
+                "repack",
+                "--input",
+                "/mnt/packs/wiki.perg",
+                "--output",
+                "/mnt/packs/out.perg",
+                "--in-place",
+            ])
+            .is_err(),
+            "repack with both --output and --in-place must be rejected"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "pergamon",
+                "repack",
+                "--input",
+                "/mnt/packs/wiki.perg",
+                "--in-place",
+                "--zdb-level",
+                "25",
+            ])
+            .is_err(),
+            "repack with out-of-range --zdb-level must be rejected"
+        );
+    }
+
+    #[test]
+    fn parses_pack_zdb_and_unpack_zdb() {
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "pack-zdb",
+            "--input",
+            "/mnt/packs/medical.perg",
+            "--output",
+            "/mnt/packs/medical.perg.zdb",
+        ])
+        .expect("parse pack-zdb defaults");
+
+        match cli.command {
+            Commands::PackZdb(args) => {
+                assert_eq!(args.input, PathBuf::from("/mnt/packs/medical.perg"));
+                assert_eq!(args.output, PathBuf::from("/mnt/packs/medical.perg.zdb"));
+                assert_eq!(args.level, DEFAULT_ZDB_LEVEL);
+                assert_eq!(args.chunk_size, DEFAULT_ZDB_CHUNK_SIZE);
+            }
+            other => panic!("expected PackZdb, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "pack-zdb",
+            "--input",
+            "/mnt/packs/medical.perg",
+            "--output",
+            "/mnt/packs/medical.perg.zdb",
+            "--level",
+            "11",
+            "--chunk-size",
+            "131072",
+        ])
+        .expect("parse pack-zdb with explicit flags");
+
+        match cli.command {
+            Commands::PackZdb(args) => {
+                assert_eq!(args.level, 11);
+                assert_eq!(args.chunk_size, 131_072);
+            }
+            other => panic!("expected PackZdb, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "unpack-zdb",
+            "--input",
+            "/mnt/packs/medical.perg.zdb",
+            "--output",
+            "/mnt/packs/medical.perg",
+        ])
+        .expect("parse unpack-zdb");
+
+        match cli.command {
+            Commands::UnpackZdb(args) => {
+                assert_eq!(args.input, PathBuf::from("/mnt/packs/medical.perg.zdb"));
+                assert_eq!(args.output, PathBuf::from("/mnt/packs/medical.perg"));
+            }
+            other => panic!("expected UnpackZdb, got {other:?}"),
         }
     }
 
@@ -1997,6 +2747,353 @@ mod tests {
             assert_eq!(mime, "image/svg+xml");
             assert!(!svg_bytes.is_empty());
         }
+
+        #[test]
+        fn build_archive_zdb_repack_and_pack_unpack_zdb_end_to_end() {
+            use pergamon_core::pack::reader::PackReader;
+            use pergamon_core::pack::zdb::is_zdb_file;
+
+            let scratch = Scratch::new("compression_zdb_e2e");
+            let input_dir = scratch.0.join("src");
+            fs::create_dir_all(&input_dir).expect("create input dir");
+            fs::write(
+                input_dir.join("water-purification.md"),
+                "# Water Purification\n\nBoiling water for one minute kills pathogens reliably.\n",
+            )
+            .expect("write markdown");
+            fs::write(
+                input_dir.join("shelter-building.md"),
+                "# Shelter Building\n\nDry insulation beneath the sleeping surface prevents hypothermia.\n",
+            )
+            .expect("write second markdown");
+
+            // 1. Build with --compression-profile archive --zdb when --output does not end with .zdb.
+            let base_out = scratch.0.join("guide.perg");
+            let expected_zdb = scratch.0.join("guide.perg.zdb");
+            let build_cli = Cli::try_parse_from([
+                "pergamon",
+                "build",
+                "folder",
+                "--input",
+                input_dir.to_str().expect("utf8 input"),
+                "--output",
+                base_out.to_str().expect("utf8 output"),
+                "--pack-id",
+                "archive-zdb-guide",
+                "--title",
+                "Archive ZDB Guide",
+                "--compression-profile",
+                "archive",
+                "--zdb",
+            ])
+            .expect("parse build archive zdb");
+            run(build_cli).expect("run build archive zdb");
+
+            assert!(
+                !base_out.exists(),
+                "intermediate .perg should be removed after --zdb wrap"
+            );
+            assert!(expected_zdb.is_file(), "expected <output>.zdb to exist");
+            assert!(is_zdb_file(&expected_zdb).expect("check zdb magic"));
+            let report = verify_pack(&expected_zdb).expect("verify built archive .perg.zdb");
+            assert!(report.is_ok(), "verify errors: {:?}", report.errors);
+
+            let reader = PackReader::open(&expected_zdb, 1024, 4).expect("open built .perg.zdb");
+            assert_eq!(reader.meta().pack_id, "archive-zdb-guide");
+            assert_eq!(reader.meta().document_count, 2);
+            let doc = reader
+                .get_document_by_slug("water-purification")
+                .expect("fetch doc from .perg.zdb");
+            let body = String::from_utf8(reader.read_document_body(&doc).expect("read body"))
+                .expect("utf8 body");
+            assert!(body.contains("Boiling water for one minute kills pathogens reliably."));
+            drop(reader);
+
+            // 2. Build with --compression-profile archive --zdb when --output already ends with .zdb.
+            let direct_zdb = scratch.0.join("direct.perg.zdb");
+            let build_direct_cli = Cli::try_parse_from([
+                "pergamon",
+                "build",
+                "folder",
+                "--input",
+                input_dir.to_str().expect("utf8 input"),
+                "--output",
+                direct_zdb.to_str().expect("utf8 output"),
+                "--pack-id",
+                "direct-zdb-guide",
+                "--title",
+                "Direct ZDB Guide",
+                "--compression-profile",
+                "archive",
+                "--zdb",
+            ])
+            .expect("parse direct .zdb build");
+            run(build_direct_cli).expect("run direct .zdb build");
+            assert!(direct_zdb.is_file());
+            assert!(verify_pack(&direct_zdb).expect("verify direct zdb").is_ok());
+
+            // Directory verify discovers .perg.zdb files cleanly.
+            verify_path(&scratch.0).expect("verify directory containing .perg.zdb packs");
+
+            // 3. unpack-zdb -> standard .perg, verify, then pack-zdb back -> .perg.zdb and verify.
+            let unpacked_perg = scratch.0.join("unpacked.perg");
+            run_unpack_zdb(UnpackZdbArgs {
+                input: expected_zdb.clone(),
+                output: unpacked_perg.clone(),
+            })
+            .expect("run unpack-zdb");
+            assert!(!is_zdb_file(&unpacked_perg).expect("check unpacked is not zdb"));
+            assert!(
+                verify_pack(&unpacked_perg)
+                    .expect("verify unpacked .perg")
+                    .is_ok()
+            );
+
+            let repacked_zdb_direct = scratch.0.join("repacked-direct.perg.zdb");
+            run_pack_zdb(PackZdbArgs {
+                input: unpacked_perg.clone(),
+                output: repacked_zdb_direct.clone(),
+                level: 3,
+                chunk_size: DEFAULT_ZDB_CHUNK_SIZE,
+            })
+            .expect("run pack-zdb");
+            assert!(is_zdb_file(&repacked_zdb_direct).expect("check pack-zdb output"));
+            assert!(
+                verify_pack(&repacked_zdb_direct)
+                    .expect("verify pack-zdb output")
+                    .is_ok()
+            );
+
+            // 3b. pack-zdb refuses to double-wrap an already-.perg.zdb input.
+            let double_wrap_out = scratch.0.join("double.perg.zdb");
+            let double_err = run_pack_zdb(PackZdbArgs {
+                input: repacked_zdb_direct.clone(),
+                output: double_wrap_out.clone(),
+                level: 3,
+                chunk_size: DEFAULT_ZDB_CHUNK_SIZE,
+            })
+            .expect_err("pack-zdb must refuse to double-wrap a .perg.zdb input");
+            assert!(
+                double_err.to_string().contains("already a .perg.zdb"),
+                "unexpected error: {double_err}"
+            );
+            assert!(!double_wrap_out.exists());
+
+            // 4. repack --output with compact profile and --zdb.
+            let repacked_compact_zdb = scratch.0.join("compact.perg.zdb");
+            run_repack(RepackArgs {
+                input: unpacked_perg.clone(),
+                target: RepackTargetArgs {
+                    output: Some(repacked_compact_zdb.clone()),
+                    in_place: false,
+                },
+                profile: CompressionProfile::Compact,
+                fts_detail: Some(FtsDetail::None),
+                zdb: true,
+                zdb_level: 3,
+                zdb_chunk_size: DEFAULT_ZDB_CHUNK_SIZE,
+            })
+            .expect("run repack --output --zdb");
+            assert!(is_zdb_file(&repacked_compact_zdb).expect("check repacked zdb"));
+            assert!(
+                verify_pack(&repacked_compact_zdb)
+                    .expect("verify repacked compact .perg.zdb")
+                    .is_ok()
+            );
+
+            // 5. repack --in-place on unpacked_perg (to archive profile, stays .perg).
+            run_repack(RepackArgs {
+                input: unpacked_perg.clone(),
+                target: RepackTargetArgs {
+                    output: None,
+                    in_place: true,
+                },
+                profile: CompressionProfile::Archive,
+                fts_detail: None,
+                zdb: false,
+                zdb_level: DEFAULT_ZDB_LEVEL,
+                zdb_chunk_size: DEFAULT_ZDB_CHUNK_SIZE,
+            })
+            .expect("run repack --in-place");
+            assert!(!is_zdb_file(&unpacked_perg).expect("in-place non-zdb should remain .perg"));
+            assert!(
+                verify_pack(&unpacked_perg)
+                    .expect("verify in-place repacked .perg")
+                    .is_ok()
+            );
+
+            // 6. repack --in-place converting .perg -> .perg.zdb normalizes extension & removes old .perg.
+            let normalized_zdb = scratch.0.join("unpacked.perg.zdb");
+            run_repack(RepackArgs {
+                input: unpacked_perg.clone(),
+                target: RepackTargetArgs {
+                    output: None,
+                    in_place: true,
+                },
+                profile: CompressionProfile::Fast,
+                fts_detail: Some(FtsDetail::Column),
+                zdb: true,
+                zdb_level: 3,
+                zdb_chunk_size: DEFAULT_ZDB_CHUNK_SIZE,
+            })
+            .expect("run repack --in-place --zdb");
+            assert!(
+                !unpacked_perg.exists(),
+                "old .perg should be removed after --in-place --zdb normalization"
+            );
+            assert!(normalized_zdb.is_file());
+            assert!(is_zdb_file(&normalized_zdb).expect("normalized --zdb should be zdb"));
+            assert!(
+                verify_pack(&normalized_zdb)
+                    .expect("verify normalized --in-place --zdb pack")
+                    .is_ok()
+            );
+
+            // 7. repack --in-place refuses to overwrite an existing normalized target.
+            fs::write(&unpacked_perg, b"sentinel").expect("create conflicting .perg");
+            let conflict_err = run_repack(RepackArgs {
+                input: normalized_zdb.clone(),
+                target: RepackTargetArgs {
+                    output: None,
+                    in_place: true,
+                },
+                profile: CompressionProfile::Fast,
+                fts_detail: None,
+                zdb: false,
+                zdb_level: DEFAULT_ZDB_LEVEL,
+                zdb_chunk_size: DEFAULT_ZDB_CHUNK_SIZE,
+            })
+            .expect_err("repack --in-place must refuse to overwrite existing normalized target");
+            assert!(conflict_err.to_string().contains("refusing to overwrite"));
+            fs::remove_file(&unpacked_perg).expect("remove sentinel");
+
+            // 8. repack --in-place converting .perg.zdb -> .perg strips .zdb & removes old .perg.zdb.
+            run_repack(RepackArgs {
+                input: normalized_zdb.clone(),
+                target: RepackTargetArgs {
+                    output: None,
+                    in_place: true,
+                },
+                profile: CompressionProfile::Fast,
+                fts_detail: None,
+                zdb: false,
+                zdb_level: DEFAULT_ZDB_LEVEL,
+                zdb_chunk_size: DEFAULT_ZDB_CHUNK_SIZE,
+            })
+            .expect("run repack --in-place .perg.zdb -> .perg");
+            assert!(!normalized_zdb.exists());
+            assert!(unpacked_perg.is_file());
+            assert!(!is_zdb_file(&unpacked_perg).expect("check unpacked .perg"));
+            assert!(
+                verify_pack(&unpacked_perg)
+                    .expect("verify normalized .perg")
+                    .is_ok()
+            );
+        }
+
+        #[test]
+        fn build_video_and_maps_zdb_preserve_companion_stems_and_verify() {
+            use pergamon_build::maps::build_minimal_pmtiles_v3_header;
+            use pergamon_core::pack::zdb::is_zdb_file;
+
+            let scratch = Scratch::new("video_maps_zdb_e2e");
+
+            // 1. Video pack built directly to <name>.perg.zdb --zdb.
+            let video_src = scratch.0.join("video-src");
+            fs::create_dir_all(&video_src).expect("create video src dir");
+            fs::write(video_src.join("knot-tying.mp4"), b"fake-mp4-video-payload")
+                .expect("write video");
+            fs::write(
+                video_src.join("knot-tying.vtt"),
+                "WEBVTT\n\n00:00:00.000 --> 00:00:04.000\nTie a bowline knot securely.\n",
+            )
+            .expect("write vtt");
+
+            let video_zdb = scratch.0.join("field-videos.perg.zdb");
+            let video_cli = Cli::try_parse_from([
+                "pergamon",
+                "build",
+                "video",
+                "--input",
+                video_src.to_str().expect("utf8 video src"),
+                "--output",
+                video_zdb.to_str().expect("utf8 video out"),
+                "--pack-id",
+                "field-videos",
+                "--title",
+                "Field Videos",
+                "--no-dict",
+                "--zdb",
+            ])
+            .expect("parse build video --zdb");
+            run(video_cli).expect("run build video --zdb");
+
+            assert!(video_zdb.is_file());
+            assert!(is_zdb_file(&video_zdb).expect("video output is zdb"));
+            assert!(
+                !scratch.0.join("field-videos.perg").exists(),
+                "staging .perg must be cleaned up"
+            );
+            assert!(
+                scratch.0.join("field-videos.media").is_dir(),
+                "companion .media directory must use final pack stem"
+            );
+            let video_report = verify_pack(&video_zdb).expect("verify video .perg.zdb");
+            assert!(
+                video_report.is_ok(),
+                "video verify errors: {:?}",
+                video_report.errors
+            );
+            assert_eq!(video_report.media_files_checked, 1);
+
+            // 2. Maps pack built directly to <name>.perg.zdb --zdb.
+            let maps_src = scratch.0.join("maps-src");
+            fs::create_dir_all(&maps_src).expect("create maps src dir");
+            let pmtiles =
+                build_minimal_pmtiles_v3_header(0, 10, -10.0, -10.0, 10.0, 10.0, 5, 0.0, 0.0);
+            fs::write(maps_src.join("region.pmtiles"), pmtiles).expect("write pmtiles");
+            fs::write(
+                maps_src.join("places.csv"),
+                "name,lat,lon,country,elevation_m,summary\nRefuge Pass,46.8182,8.2275,CH,1850,High mountain shelter.\n",
+            )
+            .expect("write places csv");
+
+            let maps_zdb = scratch.0.join("alpine-maps.perg.zdb");
+            let maps_cli = Cli::try_parse_from([
+                "pergamon",
+                "build",
+                "maps",
+                "--input",
+                maps_src.to_str().expect("utf8 maps src"),
+                "--output",
+                maps_zdb.to_str().expect("utf8 maps out"),
+                "--pack-id",
+                "alpine-maps",
+                "--title",
+                "Alpine Maps",
+                "--no-dict",
+                "--zdb",
+            ])
+            .expect("parse build maps --zdb");
+            run(maps_cli).expect("run build maps --zdb");
+
+            assert!(maps_zdb.is_file());
+            assert!(is_zdb_file(&maps_zdb).expect("maps output is zdb"));
+            assert!(
+                !scratch.0.join("alpine-maps.perg").exists(),
+                "staging .perg must be cleaned up"
+            );
+            assert!(
+                scratch.0.join("alpine-maps.perg-map").is_file(),
+                "companion .perg-map must use final pack stem"
+            );
+            let maps_report = verify_pack(&maps_zdb).expect("verify maps .perg.zdb");
+            assert!(
+                maps_report.is_ok(),
+                "maps verify errors: {:?}",
+                maps_report.errors
+            );
+        }
     }
 
     #[test]
@@ -2109,6 +3206,14 @@ mod tests {
         );
         assert_eq!(
             default_vec_output_path(Path::new("/tmp/my.dir/foo.PERG")),
+            PathBuf::from("/tmp/my.dir/foo.perg-vec")
+        );
+        assert_eq!(
+            default_vec_output_path(Path::new("/mnt/packs/medical.perg.zdb")),
+            PathBuf::from("/mnt/packs/medical.perg-vec")
+        );
+        assert_eq!(
+            default_vec_output_path(Path::new("/tmp/my.dir/foo.PERG.ZDB")),
             PathBuf::from("/tmp/my.dir/foo.perg-vec")
         );
     }
