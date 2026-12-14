@@ -286,7 +286,7 @@ mod tests {
                 template.contains("class=\"ws-shell") && template.contains("class=\"ws-sidebar\""),
                 "{name} must use the shared .ws-shell / .ws-sidebar layout"
             );
-            // Sidebar titles are labels, not links: navigation lives in the breadcrumb.
+            // Sidebar titles are labels, not links: the top nav already navigates.
             assert!(
                 !template.contains("<a class=\"sb-title\""),
                 "{name} sidebar title must not be a link"
@@ -309,6 +309,31 @@ mod tests {
             assert!(
                 template.contains("{% include \"_wiki_sidebar.html\" %}"),
                 "{name} must include the shared Field Notes sidebar"
+            );
+        }
+        // Top-level pages open with their title; a "Library / X" breadcrumb would only
+        // repeat it. Breadcrumbs are reserved for nested pages.
+        for (name, template) in [
+            ("admin.html", include_str!("../templates/admin.html")),
+            (
+                "bookmarks.html",
+                include_str!("../templates/bookmarks.html"),
+            ),
+            ("keeper.html", include_str!("../templates/keeper.html")),
+            ("maps.html", include_str!("../templates/maps.html")),
+            ("notes.html", include_str!("../templates/notes.html")),
+            ("profiles.html", include_str!("../templates/profiles.html")),
+            ("search.html", include_str!("../templates/search.html")),
+            ("topic.html", include_str!("../templates/topic.html")),
+            ("upload.html", include_str!("../templates/upload.html")),
+            (
+                "wiki_index.html",
+                include_str!("../templates/wiki_index.html"),
+            ),
+        ] {
+            assert!(
+                !template.contains("class=\"breadcrumb\""),
+                "{name} is a top-level page and must not have a breadcrumb"
             );
         }
         let video = include_str!("../templates/video.html");
