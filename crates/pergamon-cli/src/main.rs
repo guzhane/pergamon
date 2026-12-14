@@ -31,7 +31,8 @@ use pergamon_core::pack::types::{
 use pergamon_core::pack::verify::verify_pack;
 use pergamon_core::pack::writer::SolidBlockConfig;
 use pergamon_core::pack::zdb::{
-    DEFAULT_ZDB_CHUNK_SIZE, DEFAULT_ZDB_LEVEL, is_zdb_file, pack_zdb, unpack_zdb,
+    DEFAULT_AUTO_ZDB_MIN_SAVINGS_PCT, DEFAULT_ZDB_CHUNK_SIZE, DEFAULT_ZDB_LEVEL, is_zdb_file,
+    optimize_pack_in_place, pack_zdb, unpack_zdb,
 };
 use pergamon_core::publish::{
     DEFAULT_PIECE_LENGTH, PublishOptions, generate_signing_keypair, publish_directory,
@@ -96,6 +97,8 @@ enum Commands {
     PackZdb(PackZdbArgs),
     /// Losslessly unpack and verify a .perg.zdb container back into a standard .perg pack.
     UnpackZdb(UnpackZdbArgs),
+    /// Export any .perg pack (auto-optimized or plain SQLite) to a standard SQLite database file.
+    ExportSqlite(ExportSqliteArgs),
 }
 
 #[derive(Args, Debug, Clone)]
@@ -195,9 +198,13 @@ struct RepackArgs {
     #[arg(long, value_name = "DETAIL")]
     fts_detail: Option<FtsDetail>,
 
-    /// Wrap the repacked output in a random-access .perg.zdb container.
-    #[arg(long)]
+    /// Force wrapping the repacked output in a random-access ZDB container.
+    #[arg(long, conflicts_with = "no_zdb")]
     zdb: bool,
+
+    /// Disable automatic ZDB optimization (always emit a plain SQLite .perg pack).
+    #[arg(long, conflicts_with = "zdb")]
+    no_zdb: bool,
 
     /// Zstd compression level for .perg.zdb chunks (1..=22).
     #[arg(
@@ -245,6 +252,17 @@ struct UnpackZdbArgs {
 
     /// Output .perg pack file path.
     #[arg(long, value_name = "OUT.perg")]
+    output: PathBuf,
+}
+
+#[derive(Args, Debug, Clone)]
+struct ExportSqliteArgs {
+    /// Input .perg (or .perg.zdb) pack file path.
+    #[arg(long, value_name = "PACK.perg")]
+    input: PathBuf,
+
+    /// Output standard SQLite database file path.
+    #[arg(long, value_name = "OUT.sqlite")]
     output: PathBuf,
 }
 
@@ -397,9 +415,13 @@ struct BuildCommonArgs {
     #[arg(long, value_name = "DETAIL")]
     fts_detail: Option<FtsDetail>,
 
-    /// Wrap the built .perg pack into a random-access .perg.zdb container.
-    #[arg(long)]
+    /// Force wrapping the built .perg pack into a random-access .perg.zdb container.
+    #[arg(long, conflicts_with = "no_zdb")]
     zdb: bool,
+
+    /// Disable automatic ZDB optimization (always emit a plain SQLite .perg pack).
+    #[arg(long, conflicts_with = "zdb")]
+    no_zdb: bool,
 
     /// Override solid-block compression level (Zstd 1..=22 or LZMA2 0..=9).
     #[arg(long, value_name = "LEVEL")]
@@ -686,7 +708,7 @@ fn strip_zdb_extension(path: &Path) -> PathBuf {
     }
 }
 
-fn sibling_temp_perg_path(target: &Path) -> PathBuf {
+fn sibling_temp_path(target: &Path, tag: &str) -> PathBuf {
     let pid = std::process::id();
     let seq = BUILD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut name = OsString::from(".");
@@ -695,11 +717,15 @@ fn sibling_temp_perg_path(target: &Path) -> PathBuf {
             .file_name()
             .unwrap_or_else(|| std::ffi::OsStr::new("pergamon")),
     );
-    name.push(format!(".build-{pid}-{seq}.tmp"));
+    name.push(format!(".{tag}-{pid}-{seq}.tmp"));
     match target.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
         _ => PathBuf::from(name),
     }
+}
+
+fn sibling_temp_perg_path(target: &Path) -> PathBuf {
+    sibling_temp_path(target, "build")
 }
 
 struct TempPergGuard(PathBuf);
@@ -767,9 +793,77 @@ fn wrap_built_pack_zdb(
     Ok(())
 }
 
+fn finalize_built_perg(
+    path: &Path,
+    stats: &BuildStats,
+    auto_optimize: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let opt_report = if auto_optimize {
+        Some(optimize_pack_in_place(
+            path,
+            DEFAULT_ZDB_LEVEL,
+            DEFAULT_ZDB_CHUNK_SIZE,
+            DEFAULT_AUTO_ZDB_MIN_SAVINGS_PCT,
+        )?)
+    } else {
+        None
+    };
+
+    let root: String = stats.meta.root_hash.chars().take(16).collect();
+    println!(
+        "Built {} (pack_id={}, docs={}, blobs={} stored / {} dropped, skipped={})",
+        path.display(),
+        stats.meta.pack_id,
+        stats.meta.document_count,
+        stats.blobs_stored,
+        stats.blobs_dropped,
+        stats.skipped_files,
+    );
+    println!(
+        "Size: {} B -> {} B ({:.2}x, root={root}...)",
+        stats.meta.raw_bytes,
+        stats.meta.compressed_bytes,
+        stats.compression_ratio(),
+    );
+
+    if let Some(opt) = opt_report
+        && opt.applied_zdb
+    {
+        let ratio = if opt.final_bytes == 0 {
+            0.0
+        } else {
+            opt.raw_bytes as f64 / opt.final_bytes as f64
+        };
+        let saved_pct = if opt.raw_bytes == 0 {
+            0.0
+        } else {
+            (opt.raw_bytes.saturating_sub(opt.final_bytes)) as f64 / opt.raw_bytes as f64 * 100.0
+        };
+        println!(
+            "Auto-optimized {}: {} B -> {} B ({:.2}x, -{:.1}%)",
+            path.display(),
+            opt.raw_bytes,
+            opt.final_bytes,
+            ratio,
+            saved_pct,
+        );
+    }
+
+    Ok(())
+}
+
 fn build_pack(source: BuildSource) -> Result<(), Box<dyn std::error::Error>> {
     if let BuildSource::Zim(zim_args) = source {
         let args = zim_args.common;
+        if args.no_zdb && path_ends_with_zdb(&args.output) {
+            return Err(format!(
+                "--no-zdb cannot be used with .zdb output path '{}'",
+                args.output.display()
+            )
+            .into());
+        }
+        let force_zdb = args.zdb || path_ends_with_zdb(&args.output);
+        let auto_optimize = !force_zdb && !args.no_zdb;
         let solid_block = args.resolve_solid_block_config()?;
         let meta = PackMetaInput {
             pack_id: args.pack_id,
@@ -792,14 +886,14 @@ fn build_pack(source: BuildSource) -> Result<(), Box<dyn std::error::Error>> {
             resume: zim_args.resume,
         };
         let temp_guard =
-            if args.zdb && path_ends_with_zdb(&args.output) && zim_opts.shard_docs.is_none() {
+            if force_zdb && path_ends_with_zdb(&args.output) && zim_opts.shard_docs.is_none() {
                 Some(TempPergGuard::new_sibling(&args.output))
             } else {
                 None
             };
         let build_output = if let Some(guard) = &temp_guard {
             guard.path().to_path_buf()
-        } else if args.zdb && path_ends_with_zdb(&args.output) {
+        } else if force_zdb && path_ends_with_zdb(&args.output) {
             let staging = strip_zdb_extension(&args.output);
             if staging != args.output && staging.exists() {
                 return Err(format!(
@@ -813,7 +907,7 @@ fn build_pack(source: BuildSource) -> Result<(), Box<dyn std::error::Error>> {
             args.output.clone()
         };
         let report = build_zim_packs_sharded(&args.input, &build_output, meta, options, zim_opts)?;
-        let shard_guards: Vec<TempPergGuard> = if args.zdb {
+        let shard_guards: Vec<TempPergGuard> = if force_zdb {
             report
                 .packs
                 .iter()
@@ -823,7 +917,7 @@ fn build_pack(source: BuildSource) -> Result<(), Box<dyn std::error::Error>> {
             Vec::new()
         };
         for (path, stats) in &report.packs {
-            if args.zdb {
+            if force_zdb {
                 let final_zdb = if path == &build_output && path_ends_with_zdb(&args.output) {
                     args.output.clone()
                 } else {
@@ -831,22 +925,7 @@ fn build_pack(source: BuildSource) -> Result<(), Box<dyn std::error::Error>> {
                 };
                 wrap_built_pack_zdb(path, &final_zdb, stats)?;
             } else {
-                let root: String = stats.meta.root_hash.chars().take(16).collect();
-                println!(
-                    "Built {} (pack_id={}, docs={}, blobs={} stored / {} dropped, skipped={})",
-                    path.display(),
-                    stats.meta.pack_id,
-                    stats.meta.document_count,
-                    stats.blobs_stored,
-                    stats.blobs_dropped,
-                    stats.skipped_files,
-                );
-                println!(
-                    "Size: {} B -> {} B ({:.2}x, root={root}...)",
-                    stats.meta.raw_bytes,
-                    stats.meta.compressed_bytes,
-                    stats.compression_ratio(),
-                );
+                finalize_built_perg(path, stats, auto_optimize)?;
             }
         }
         drop(shard_guards);
@@ -881,6 +960,16 @@ fn build_pack(source: BuildSource) -> Result<(), Box<dyn std::error::Error>> {
         BuildSource::Zim(_) => unreachable!("handled above"),
     };
 
+    if args.no_zdb && path_ends_with_zdb(&args.output) {
+        return Err(format!(
+            "--no-zdb cannot be used with .zdb output path '{}'",
+            args.output.display()
+        )
+        .into());
+    }
+    let force_zdb = args.zdb || path_ends_with_zdb(&args.output);
+    let auto_optimize = !force_zdb && !args.no_zdb;
+
     let solid_block = args.resolve_solid_block_config()?;
     let meta = PackMetaInput {
         pack_id: args.pack_id,
@@ -899,7 +988,7 @@ fn build_pack(source: BuildSource) -> Result<(), Box<dyn std::error::Error>> {
         max_documents: args.max_documents,
     };
 
-    let temp_guard = if args.zdb && path_ends_with_zdb(&args.output) {
+    let temp_guard = if force_zdb && path_ends_with_zdb(&args.output) {
         if matches!(kind, SourceKind::Video | SourceKind::Maps) {
             let mut os = pack_stem_path(&args.output).into_os_string();
             os.push(".perg");
@@ -934,7 +1023,7 @@ fn build_pack(source: BuildSource) -> Result<(), Box<dyn std::error::Error>> {
         SourceKind::Maps => build_maps_pack(&args.input, build_output, meta, options)?,
     };
 
-    if args.zdb {
+    if force_zdb {
         let final_zdb = if path_ends_with_zdb(&args.output) {
             args.output.clone()
         } else {
@@ -943,22 +1032,7 @@ fn build_pack(source: BuildSource) -> Result<(), Box<dyn std::error::Error>> {
         wrap_built_pack_zdb(build_output, &final_zdb, &stats)?;
         drop(temp_guard);
     } else {
-        let root: String = stats.meta.root_hash.chars().take(16).collect();
-        println!(
-            "Built {} (pack_id={}, docs={}, blobs={} stored / {} dropped, skipped={})",
-            args.output.display(),
-            stats.meta.pack_id,
-            stats.meta.document_count,
-            stats.blobs_stored,
-            stats.blobs_dropped,
-            stats.skipped_files,
-        );
-        println!(
-            "Size: {} B -> {} B ({:.2}x, root={root}...)",
-            stats.meta.raw_bytes,
-            stats.meta.compressed_bytes,
-            stats.compression_ratio(),
-        );
+        finalize_built_perg(&args.output, &stats, auto_optimize)?;
     }
 
     Ok(())
@@ -1092,9 +1166,7 @@ fn run_unpack_cold(args: UnpackColdArgs) -> Result<(), Box<dyn std::error::Error
 
 fn run_repack(args: RepackArgs) -> Result<(), Box<dyn std::error::Error>> {
     let (output, remove_input_after) = if args.target.in_place {
-        let target = if args.zdb && !path_ends_with_zdb(&args.input) {
-            append_zdb_extension(&args.input)
-        } else if !args.zdb && path_ends_with_zdb(&args.input) {
+        let target = if args.no_zdb && path_ends_with_zdb(&args.input) {
             strip_zdb_extension(&args.input)
         } else {
             args.input.clone()
@@ -1109,10 +1181,31 @@ fn run_repack(args: RepackArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
         (target, renamed)
     } else if let Some(out) = args.target.output {
+        if args.no_zdb && path_ends_with_zdb(&out) {
+            return Err(format!(
+                "--no-zdb cannot be used with .zdb output path '{}'",
+                out.display()
+            )
+            .into());
+        }
         (out, false)
     } else {
         return Err("either --output or --in-place is required".into());
     };
+
+    let force_zdb = args.zdb || (!args.no_zdb && path_ends_with_zdb(&output));
+    let auto_optimize = !force_zdb && !args.no_zdb;
+
+    if (force_zdb || auto_optimize)
+        && (!(4096..=1_048_576).contains(&args.zdb_chunk_size)
+            || !args.zdb_chunk_size.is_power_of_two())
+    {
+        return Err(format!(
+            "invalid --zdb-chunk-size {}: must be a power of two in 4096..=1048576",
+            args.zdb_chunk_size
+        )
+        .into());
+    }
 
     let mut config = SolidBlockConfig::from_profile(args.profile);
     if let Some(detail) = args.fts_detail {
@@ -1121,12 +1214,22 @@ fn run_repack(args: RepackArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let options = RepackOptions {
         config,
-        zdb: args.zdb,
+        zdb: force_zdb,
         zdb_chunk_size: args.zdb_chunk_size,
         zdb_level: args.zdb_level,
     };
 
-    let report = repack_pack(&args.input, &output, &options)?;
+    let mut report = repack_pack(&args.input, &output, &options)?;
+    if auto_optimize {
+        let opt = optimize_pack_in_place(
+            &output,
+            args.zdb_level,
+            args.zdb_chunk_size,
+            DEFAULT_AUTO_ZDB_MIN_SAVINGS_PCT,
+        )?;
+        report.output_bytes = opt.final_bytes;
+        report.zdb = opt.applied_zdb;
+    }
     if remove_input_after
         && let Err(err) = std::fs::remove_file(&args.input)
         && err.kind() != std::io::ErrorKind::NotFound
@@ -1204,6 +1307,107 @@ fn run_unpack_zdb(args: UnpackZdbArgs) -> Result<(), Box<dyn std::error::Error>>
         report.chunk_size,
     );
     println!("BLAKE3: {}", report.blake3_hex);
+    Ok(())
+}
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn atomic_copy_file(src: &Path, dst: &Path) -> Result<u64, Box<dyn std::error::Error>> {
+    let mut src_file = std::fs::File::open(src)?;
+    let mut last_err = None;
+    let mut created = None;
+    for _ in 0..64 {
+        let tmp_path = sibling_temp_path(dst, "export");
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => {
+                created = Some((tmp_path, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let (tmp_path, mut tmp_file) = created.ok_or_else(|| {
+        last_err.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "exhausted sibling temp file attempts",
+            )
+        })
+    })?;
+
+    struct AtomicCopyGuard {
+        path: PathBuf,
+        committed: bool,
+    }
+
+    impl Drop for AtomicCopyGuard {
+        fn drop(&mut self) {
+            if !self.committed {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    let mut guard = AtomicCopyGuard {
+        path: tmp_path,
+        committed: false,
+    };
+
+    let bytes = std::io::copy(&mut src_file, &mut tmp_file)?;
+    tmp_file.sync_all()?;
+    drop(tmp_file);
+    drop(src_file);
+
+    std::fs::rename(&guard.path, dst)?;
+    guard.committed = true;
+    Ok(bytes)
+}
+
+fn run_export_sqlite(args: ExportSqliteArgs) -> Result<(), Box<dyn std::error::Error>> {
+    if args.output.is_dir() {
+        return Err(format!(
+            "--output '{}' is a directory, expected a file path",
+            args.output.display()
+        )
+        .into());
+    }
+    if paths_refer_to_same_file(&args.input, &args.output) {
+        return Err(format!(
+            "--input and --output refer to the same file '{}'; choose a distinct --output path",
+            args.output.display()
+        )
+        .into());
+    }
+
+    // Validate that the input is a valid .perg archive (whether ZDB-wrapped or plain SQLite).
+    drop(pack_schema::open_readonly(&args.input, 512)?);
+
+    let exported_bytes = if is_zdb_file(&args.input)? {
+        let report = unpack_zdb(&args.input, &args.output)?;
+        report.raw_bytes
+    } else {
+        atomic_copy_file(&args.input, &args.output)?
+    };
+
+    println!(
+        "Exported standard SQLite database: {} ({exported_bytes} B)",
+        args.output.display(),
+    );
     Ok(())
 }
 
@@ -1663,6 +1867,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::Repack(args) => run_repack(args)?,
         Commands::PackZdb(args) => run_pack_zdb(args)?,
         Commands::UnpackZdb(args) => run_unpack_zdb(args)?,
+        Commands::ExportSqlite(args) => run_export_sqlite(args)?,
     }
 
     Ok(())
@@ -1776,6 +1981,7 @@ mod tests {
                 assert_eq!(args.compression_profile, CompressionProfile::Fast);
                 assert_eq!(args.fts_detail, None);
                 assert!(!args.zdb);
+                assert!(!args.no_zdb);
                 assert_eq!(args.level, None);
                 assert!(!args.no_dict);
                 assert_eq!(
@@ -1870,6 +2076,7 @@ mod tests {
                 assert_eq!(args.compression_profile, CompressionProfile::Archive);
                 assert_eq!(args.fts_detail, Some(FtsDetail::None));
                 assert!(args.zdb);
+                assert!(!args.no_zdb);
                 assert_eq!(args.level, None);
                 let resolved = args
                     .resolve_solid_block_config()
@@ -1954,6 +2161,52 @@ mod tests {
                 other => panic!("expected Build::Folder, got {other:?}"),
             }
         }
+
+        // --no-zdb parses cleanly and conflicts with --zdb.
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "build",
+            "folder",
+            "--input",
+            "/tmp/src",
+            "--output",
+            "/tmp/out.perg",
+            "--pack-id",
+            "plain-guide",
+            "--title",
+            "Plain Guide",
+            "--no-zdb",
+        ])
+        .expect("parse build with --no-zdb");
+        match cli.command {
+            Commands::Build {
+                source: BuildSource::Folder(args),
+            } => {
+                assert!(!args.zdb);
+                assert!(args.no_zdb);
+            }
+            other => panic!("expected Build::Folder, got {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "pergamon",
+                "build",
+                "folder",
+                "--input",
+                "/tmp/src",
+                "--output",
+                "/tmp/out.perg",
+                "--pack-id",
+                "conflict-guide",
+                "--title",
+                "Conflict Guide",
+                "--zdb",
+                "--no-zdb",
+            ])
+            .is_err(),
+            "build with both --zdb and --no-zdb must be rejected"
+        );
     }
 
     #[test]
@@ -2010,6 +2263,7 @@ mod tests {
                 assert_eq!(args.profile, CompressionProfile::Compact);
                 assert_eq!(args.fts_detail, Some(FtsDetail::None));
                 assert!(args.zdb);
+                assert!(!args.no_zdb);
                 assert_eq!(args.zdb_level, 15);
                 assert_eq!(args.zdb_chunk_size, 32_768);
             }
@@ -2033,6 +2287,7 @@ mod tests {
                 assert_eq!(args.profile, CompressionProfile::Fast);
                 assert_eq!(args.fts_detail, None);
                 assert!(!args.zdb);
+                assert!(!args.no_zdb);
                 assert_eq!(args.zdb_level, DEFAULT_ZDB_LEVEL);
                 assert_eq!(args.zdb_chunk_size, DEFAULT_ZDB_CHUNK_SIZE);
             }
@@ -2069,6 +2324,58 @@ mod tests {
             .is_err(),
             "repack with out-of-range --zdb-level must be rejected"
         );
+
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "repack",
+            "--input",
+            "/mnt/packs/wiki.perg",
+            "--in-place",
+            "--no-zdb",
+        ])
+        .expect("parse repack with --no-zdb");
+        match cli.command {
+            Commands::Repack(args) => {
+                assert!(!args.zdb);
+                assert!(args.no_zdb);
+            }
+            other => panic!("expected Repack, got {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "pergamon",
+                "repack",
+                "--input",
+                "/mnt/packs/wiki.perg",
+                "--in-place",
+                "--zdb",
+                "--no-zdb",
+            ])
+            .is_err(),
+            "repack with both --zdb and --no-zdb must be rejected"
+        );
+    }
+
+    #[test]
+    fn parses_export_sqlite() {
+        let cli = Cli::try_parse_from([
+            "pergamon",
+            "export-sqlite",
+            "--input",
+            "/mnt/packs/medical.perg",
+            "--output",
+            "/tmp/medical.sqlite",
+        ])
+        .expect("parse export-sqlite");
+
+        match cli.command {
+            Commands::ExportSqlite(args) => {
+                assert_eq!(args.input, PathBuf::from("/mnt/packs/medical.perg"));
+                assert_eq!(args.output, PathBuf::from("/tmp/medical.sqlite"));
+            }
+            other => panic!("expected ExportSqlite, got {other:?}"),
+        }
     }
 
     #[test]
@@ -2890,6 +3197,7 @@ mod tests {
                 profile: CompressionProfile::Compact,
                 fts_detail: Some(FtsDetail::None),
                 zdb: true,
+                no_zdb: false,
                 zdb_level: 3,
                 zdb_chunk_size: DEFAULT_ZDB_CHUNK_SIZE,
             })
@@ -2901,7 +3209,7 @@ mod tests {
                     .is_ok()
             );
 
-            // 5. repack --in-place on unpacked_perg (to archive profile, stays .perg).
+            // 5. repack --in-place --no-zdb on unpacked_perg (to archive profile, stays plain SQLite .perg).
             run_repack(RepackArgs {
                 input: unpacked_perg.clone(),
                 target: RepackTargetArgs {
@@ -2911,19 +3219,22 @@ mod tests {
                 profile: CompressionProfile::Archive,
                 fts_detail: None,
                 zdb: false,
+                no_zdb: true,
                 zdb_level: DEFAULT_ZDB_LEVEL,
                 zdb_chunk_size: DEFAULT_ZDB_CHUNK_SIZE,
             })
-            .expect("run repack --in-place");
-            assert!(!is_zdb_file(&unpacked_perg).expect("in-place non-zdb should remain .perg"));
+            .expect("run repack --in-place --no-zdb");
+            assert!(
+                !is_zdb_file(&unpacked_perg).expect("in-place --no-zdb should remain plain SQLite")
+            );
             assert!(
                 verify_pack(&unpacked_perg)
                     .expect("verify in-place repacked .perg")
                     .is_ok()
             );
 
-            // 6. repack --in-place converting .perg -> .perg.zdb normalizes extension & removes old .perg.
-            let normalized_zdb = scratch.0.join("unpacked.perg.zdb");
+            // 6. repack --in-place --zdb on a .perg file keeps the exact .perg filename (no rename to .perg.zdb).
+            let unexpected_zdb = scratch.0.join("unpacked.perg.zdb");
             run_repack(RepackArgs {
                 input: unpacked_perg.clone(),
                 target: RepackTargetArgs {
@@ -2933,26 +3244,33 @@ mod tests {
                 profile: CompressionProfile::Fast,
                 fts_detail: Some(FtsDetail::Column),
                 zdb: true,
+                no_zdb: false,
                 zdb_level: 3,
                 zdb_chunk_size: DEFAULT_ZDB_CHUNK_SIZE,
             })
             .expect("run repack --in-place --zdb");
             assert!(
-                !unpacked_perg.exists(),
-                "old .perg should be removed after --in-place --zdb normalization"
+                unpacked_perg.is_file(),
+                ".perg filename must be preserved on --in-place --zdb"
             );
-            assert!(normalized_zdb.is_file());
-            assert!(is_zdb_file(&normalized_zdb).expect("normalized --zdb should be zdb"));
             assert!(
-                verify_pack(&normalized_zdb)
-                    .expect("verify normalized --in-place --zdb pack")
+                !unexpected_zdb.exists(),
+                "--in-place --zdb on .perg must not rename to .perg.zdb"
+            );
+            assert!(is_zdb_file(&unpacked_perg).expect("in-place --zdb should be zdb"));
+            assert!(
+                verify_pack(&unpacked_perg)
+                    .expect("verify --in-place --zdb .perg pack")
                     .is_ok()
             );
 
-            // 7. repack --in-place refuses to overwrite an existing normalized target.
-            fs::write(&unpacked_perg, b"sentinel").expect("create conflicting .perg");
+            // 7. repack --in-place --no-zdb on legacy .perg.zdb refuses to overwrite an existing stripped .perg target.
+            let legacy_zdb = scratch.0.join("legacy.perg.zdb");
+            let legacy_perg = scratch.0.join("legacy.perg");
+            fs::copy(&repacked_compact_zdb, &legacy_zdb).expect("copy legacy .perg.zdb");
+            fs::write(&legacy_perg, b"sentinel").expect("create conflicting .perg");
             let conflict_err = run_repack(RepackArgs {
-                input: normalized_zdb.clone(),
+                input: legacy_zdb.clone(),
                 target: RepackTargetArgs {
                     output: None,
                     in_place: true,
@@ -2960,16 +3278,19 @@ mod tests {
                 profile: CompressionProfile::Fast,
                 fts_detail: None,
                 zdb: false,
+                no_zdb: true,
                 zdb_level: DEFAULT_ZDB_LEVEL,
                 zdb_chunk_size: DEFAULT_ZDB_CHUNK_SIZE,
             })
-            .expect_err("repack --in-place must refuse to overwrite existing normalized target");
+            .expect_err(
+                "repack --in-place --no-zdb must refuse to overwrite existing stripped target",
+            );
             assert!(conflict_err.to_string().contains("refusing to overwrite"));
-            fs::remove_file(&unpacked_perg).expect("remove sentinel");
+            fs::remove_file(&legacy_perg).expect("remove sentinel");
 
-            // 8. repack --in-place converting .perg.zdb -> .perg strips .zdb & removes old .perg.zdb.
+            // 8. repack --in-place --no-zdb converting legacy .perg.zdb -> .perg strips .zdb & removes old .perg.zdb.
             run_repack(RepackArgs {
-                input: normalized_zdb.clone(),
+                input: legacy_zdb.clone(),
                 target: RepackTargetArgs {
                     output: None,
                     in_place: true,
@@ -2977,16 +3298,17 @@ mod tests {
                 profile: CompressionProfile::Fast,
                 fts_detail: None,
                 zdb: false,
+                no_zdb: true,
                 zdb_level: DEFAULT_ZDB_LEVEL,
                 zdb_chunk_size: DEFAULT_ZDB_CHUNK_SIZE,
             })
-            .expect("run repack --in-place .perg.zdb -> .perg");
-            assert!(!normalized_zdb.exists());
-            assert!(unpacked_perg.is_file());
-            assert!(!is_zdb_file(&unpacked_perg).expect("check unpacked .perg"));
+            .expect("run repack --in-place --no-zdb .perg.zdb -> .perg");
+            assert!(!legacy_zdb.exists());
+            assert!(legacy_perg.is_file());
+            assert!(!is_zdb_file(&legacy_perg).expect("check stripped .perg is plain SQLite"));
             assert!(
-                verify_pack(&unpacked_perg)
-                    .expect("verify normalized .perg")
+                verify_pack(&legacy_perg)
+                    .expect("verify stripped .perg")
                     .is_ok()
             );
         }
@@ -3092,6 +3414,356 @@ mod tests {
                 maps_report.is_ok(),
                 "maps verify errors: {:?}",
                 maps_report.errors
+            );
+        }
+
+        #[test]
+        fn default_build_auto_optimizes_in_place_and_no_zdb_stays_plain_sqlite() {
+            let scratch = Scratch::new("auto_opt_build");
+            let input_dir = scratch.0.join("src");
+            fs::create_dir_all(&input_dir).expect("create input dir");
+
+            for idx in 0..8 {
+                fs::write(
+                    input_dir.join(format!("chapter-{idx:02}.md")),
+                    format!(
+                        "# Field Chapter {idx}\n\n\
+                         Boiling water for one full minute eliminates waterborne pathogens, \
+                         bacteria, and protozoa reliably across altitudes. Keep clean containers \
+                         sealed and labeled for emergency water storage and triage use.\n"
+                    ),
+                )
+                .expect("write chapter markdown");
+            }
+
+            // 1. Default build (no --zdb, no --no-zdb): auto-optimizes in place keeping .perg filename.
+            let auto_perg = scratch.0.join("auto-guide.perg");
+            let build_auto = Cli::try_parse_from([
+                "pergamon",
+                "build",
+                "folder",
+                "--input",
+                input_dir.to_str().expect("utf8 input"),
+                "--output",
+                auto_perg.to_str().expect("utf8 auto output"),
+                "--pack-id",
+                "auto-guide",
+                "--title",
+                "Auto Optimized Guide",
+                "--no-dict",
+            ])
+            .expect("parse default build");
+            run(build_auto).expect("run default build");
+
+            assert!(auto_perg.is_file(), "auto-optimized .perg should exist");
+            assert!(
+                !scratch.0.join("auto-guide.perg.zdb").exists(),
+                "default build must keep .perg filename without creating .perg.zdb"
+            );
+            assert!(
+                is_zdb_file(&auto_perg).expect("check auto-optimized .perg magic"),
+                "compressible .perg should be auto-wrapped in ZDB in place"
+            );
+            let report = verify_pack(&auto_perg).expect("verify auto-optimized .perg");
+            assert!(report.is_ok(), "verify errors: {:?}", report.errors);
+
+            let reader = PackReader::open(&auto_perg, 1024, 4).expect("open auto-optimized .perg");
+            assert_eq!(reader.meta().pack_id, "auto-guide");
+            assert_eq!(reader.meta().document_count, 8);
+            let hits = reader.search_fts("protozoa", 10).expect("search fts");
+            assert_eq!(hits.len(), 8);
+            drop(reader);
+
+            // 2. Build with --no-zdb emits a plain SQLite .perg file.
+            let plain_perg = scratch.0.join("plain-guide.perg");
+            let build_plain = Cli::try_parse_from([
+                "pergamon",
+                "build",
+                "folder",
+                "--input",
+                input_dir.to_str().expect("utf8 input"),
+                "--output",
+                plain_perg.to_str().expect("utf8 plain output"),
+                "--pack-id",
+                "plain-guide",
+                "--title",
+                "Plain SQLite Guide",
+                "--no-dict",
+                "--no-zdb",
+            ])
+            .expect("parse build --no-zdb");
+            run(build_plain).expect("run build --no-zdb");
+
+            assert!(plain_perg.is_file(), "plain .perg should exist");
+            assert!(
+                !is_zdb_file(&plain_perg).expect("check plain .perg magic"),
+                "--no-zdb must produce a plain SQLite .perg"
+            );
+            let header = fs::read(&plain_perg).expect("read plain .perg");
+            assert!(header.starts_with(b"SQLite format 3\0"));
+            assert!(
+                verify_pack(&plain_perg)
+                    .expect("verify plain .perg")
+                    .is_ok()
+            );
+            assert!(
+                fs::metadata(&auto_perg).expect("auto size").len()
+                    < fs::metadata(&plain_perg).expect("plain size").len(),
+                "auto-optimized .perg should be smaller than plain SQLite .perg"
+            );
+
+            // 3. --no-zdb with a .zdb output path is rejected.
+            let bad_zdb = scratch.0.join("bad.perg.zdb");
+            let build_bad = Cli::try_parse_from([
+                "pergamon",
+                "build",
+                "folder",
+                "--input",
+                input_dir.to_str().expect("utf8 input"),
+                "--output",
+                bad_zdb.to_str().expect("utf8 bad output"),
+                "--pack-id",
+                "bad-guide",
+                "--title",
+                "Bad Guide",
+                "--no-zdb",
+            ])
+            .expect("parse build --no-zdb with .zdb output");
+            assert!(run(build_bad).is_err());
+            assert!(!bad_zdb.exists());
+        }
+
+        #[test]
+        fn repack_in_place_keeps_perg_filename_and_auto_optimizes() {
+            let scratch = Scratch::new("repack_auto_opt");
+            let input_dir = scratch.0.join("src");
+            fs::create_dir_all(&input_dir).expect("create input dir");
+
+            for idx in 0..6 {
+                fs::write(
+                    input_dir.join(format!("manual-{idx:02}.md")),
+                    format!(
+                        "# Field Manual {idx}\n\n\
+                         Solar photovoltaic arrays charge off-grid lithium iron phosphate battery \
+                         banks during daylight hours. Inspect fuse ratings, wire gauge, and \
+                         grounding rods regularly for reliable power distribution.\n"
+                    ),
+                )
+                .expect("write manual markdown");
+            }
+
+            let pack_path = scratch.0.join("pack.perg");
+            let build_cli = Cli::try_parse_from([
+                "pergamon",
+                "build",
+                "folder",
+                "--input",
+                input_dir.to_str().expect("utf8 input"),
+                "--output",
+                pack_path.to_str().expect("utf8 output"),
+                "--pack-id",
+                "repack-auto-pack",
+                "--title",
+                "Repack Auto Pack",
+                "--no-dict",
+                "--no-zdb",
+            ])
+            .expect("parse build --no-zdb");
+            run(build_cli).expect("build plain SQLite pack");
+            assert!(!is_zdb_file(&pack_path).expect("initial pack is plain SQLite"));
+
+            // Repack in place with compact profile and no --zdb/--no-zdb flag: keeps .perg and auto-optimizes.
+            let repack_cli = Cli::try_parse_from([
+                "pergamon",
+                "repack",
+                "--input",
+                pack_path.to_str().expect("utf8 pack"),
+                "--in-place",
+                "--profile",
+                "compact",
+            ])
+            .expect("parse repack --in-place --profile compact");
+            run(repack_cli).expect("run repack --in-place --profile compact");
+
+            assert!(pack_path.is_file(), "repack --in-place must keep pack.perg");
+            assert!(
+                !scratch.0.join("pack.perg.zdb").exists(),
+                "repack --in-place must not rename pack.perg to pack.perg.zdb"
+            );
+            assert!(
+                is_zdb_file(&pack_path).expect("check auto-optimized repacked .perg"),
+                "default repack --in-place should auto-optimize compressible .perg in place"
+            );
+            let report = verify_pack(&pack_path).expect("verify repacked .perg");
+            assert!(report.is_ok(), "verify errors: {:?}", report.errors);
+
+            let reader = PackReader::open(&pack_path, 1024, 4).expect("open repacked .perg");
+            assert_eq!(reader.meta().pack_id, "repack-auto-pack");
+            assert_eq!(reader.meta().document_count, 6);
+            let hits = reader.search_fts("photovoltaic", 10).expect("search fts");
+            assert_eq!(hits.len(), 6);
+        }
+
+        #[test]
+        fn export_sqlite_works_on_zdb_and_plain_perg_and_rejects_invalid_inputs() {
+            let scratch = Scratch::new("export_sqlite_e2e");
+            let input_dir = scratch.0.join("src");
+            fs::create_dir_all(&input_dir).expect("create input dir");
+
+            for idx in 0..4 {
+                fs::write(
+                    input_dir.join(format!("note-{idx:02}.md")),
+                    format!(
+                        "# Medical Note {idx}\n\n\
+                         Sterilize instruments thoroughly before wound irrigation and apply clean \
+                         pressure dressings to control arterial or venous bleeding.\n"
+                    ),
+                )
+                .expect("write medical note");
+            }
+
+            // Build one auto-optimized (ZDB-wrapped) .perg and one plain SQLite --no-zdb .perg.
+            let zdb_perg = scratch.0.join("auto.perg");
+            let build_zdb = Cli::try_parse_from([
+                "pergamon",
+                "build",
+                "folder",
+                "--input",
+                input_dir.to_str().expect("utf8 input"),
+                "--output",
+                zdb_perg.to_str().expect("utf8 zdb perg"),
+                "--pack-id",
+                "export-zdb",
+                "--title",
+                "Export ZDB Pack",
+                "--no-dict",
+            ])
+            .expect("parse auto build");
+            run(build_zdb).expect("run auto build");
+            assert!(is_zdb_file(&zdb_perg).expect("auto.perg must be ZDB-wrapped"));
+
+            let plain_perg = scratch.0.join("plain.perg");
+            let build_plain = Cli::try_parse_from([
+                "pergamon",
+                "build",
+                "folder",
+                "--input",
+                input_dir.to_str().expect("utf8 input"),
+                "--output",
+                plain_perg.to_str().expect("utf8 plain perg"),
+                "--pack-id",
+                "export-plain",
+                "--title",
+                "Export Plain Pack",
+                "--no-dict",
+                "--no-zdb",
+            ])
+            .expect("parse plain build");
+            run(build_plain).expect("run plain build");
+            assert!(!is_zdb_file(&plain_perg).expect("plain.perg must be plain SQLite"));
+
+            // 1. export-sqlite on ZDB-wrapped .perg.
+            let out_from_zdb = scratch.0.join("from-zdb.sqlite");
+            let export_zdb_cli = Cli::try_parse_from([
+                "pergamon",
+                "export-sqlite",
+                "--input",
+                zdb_perg.to_str().expect("utf8 zdb perg"),
+                "--output",
+                out_from_zdb.to_str().expect("utf8 out from zdb"),
+            ])
+            .expect("parse export-sqlite for zdb");
+            run(export_zdb_cli).expect("run export-sqlite for zdb");
+
+            assert!(out_from_zdb.is_file());
+            assert!(!is_zdb_file(&out_from_zdb).expect("exported file must not be ZDB"));
+            assert!(
+                fs::read(&out_from_zdb)
+                    .expect("read exported sqlite")
+                    .starts_with(b"SQLite format 3\0")
+            );
+            let conn =
+                pack_schema::open_readonly(&out_from_zdb, 512).expect("open exported sqlite db");
+            let doc_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM documents", [], |r| r.get(0))
+                .expect("query documents count");
+            let pack_id: String = conn
+                .query_row(
+                    "SELECT value FROM pack_meta WHERE key = 'pack_id'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("query pack_id");
+            assert_eq!(doc_count, 4);
+            assert_eq!(pack_id, "export-zdb");
+            drop(conn);
+            assert!(
+                verify_pack(&out_from_zdb)
+                    .expect("verify exported sqlite")
+                    .is_ok()
+            );
+
+            // 2. export-sqlite on plain SQLite (--no-zdb) .perg.
+            let out_from_plain = scratch.0.join("from-plain.sqlite");
+            let export_plain_cli = Cli::try_parse_from([
+                "pergamon",
+                "export-sqlite",
+                "--input",
+                plain_perg.to_str().expect("utf8 plain perg"),
+                "--output",
+                out_from_plain.to_str().expect("utf8 out from plain"),
+            ])
+            .expect("parse export-sqlite for plain");
+            run(export_plain_cli).expect("run export-sqlite for plain");
+
+            assert!(out_from_plain.is_file());
+            assert!(!is_zdb_file(&out_from_plain).expect("exported plain must not be ZDB"));
+            assert_eq!(
+                fs::read(&plain_perg).expect("read plain perg"),
+                fs::read(&out_from_plain).expect("read exported plain sqlite"),
+                "plain .perg export should copy exact SQLite bytes"
+            );
+            let conn_plain =
+                pack_schema::open_readonly(&out_from_plain, 512).expect("open exported plain db");
+            let plain_count: i64 = conn_plain
+                .query_row("SELECT COUNT(*) FROM documents", [], |r| r.get(0))
+                .expect("query plain documents count");
+            assert_eq!(plain_count, 4);
+            drop(conn_plain);
+
+            // 3. Rejects input == output without corrupting the input file.
+            let same_err = run_export_sqlite(ExportSqliteArgs {
+                input: plain_perg.clone(),
+                output: plain_perg.clone(),
+            })
+            .expect_err("export-sqlite must reject input == output");
+            assert!(same_err.to_string().contains("same file"));
+            assert!(
+                verify_pack(&plain_perg)
+                    .expect("input must stay intact")
+                    .is_ok()
+            );
+
+            // 4. Rejects invalid / non-.perg input without creating output.
+            let garbage = scratch.0.join("garbage.perg");
+            let garbage_out = scratch.0.join("garbage.sqlite");
+            fs::write(&garbage, b"not a sqlite or perg file").expect("write garbage");
+            assert!(
+                run_export_sqlite(ExportSqliteArgs {
+                    input: garbage,
+                    output: garbage_out.clone(),
+                })
+                .is_err()
+            );
+            assert!(!garbage_out.exists());
+
+            // 5. Rejects directory as --output.
+            assert!(
+                run_export_sqlite(ExportSqliteArgs {
+                    input: plain_perg,
+                    output: scratch.0.clone(),
+                })
+                .is_err()
             );
         }
     }
