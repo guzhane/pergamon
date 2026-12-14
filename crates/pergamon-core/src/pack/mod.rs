@@ -2,6 +2,7 @@
 
 pub mod cold;
 pub mod reader;
+pub mod repack;
 pub mod schema;
 pub mod types;
 pub mod verify;
