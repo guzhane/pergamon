@@ -6,7 +6,7 @@ Thanks for helping keep humanity's knowledge alive. This guide covers how to set
 
 - **Rust**: a recent stable toolchain with **Rust Edition 2024** support (Rust 1.85 or newer).
 - Install via [rustup](https://rustup.rs/), then confirm with `rustc --version` and `cargo --version`.
-- Optional, for cross-compilation to Raspberry Pi targets (ARMv7 / AArch64), install the matching `rustup target` and linker. See the CI roadmap in `PGM-004`.
+- Optional, for cross-compilation to Raspberry Pi targets (ARMv7 / AArch64), install the matching `rustup target` and `cargo-zigbuild` (see [.github/workflows/release.yml](./.github/workflows/release.yml)).
 
 ## Workspace layout
 
@@ -23,7 +23,7 @@ Keep dependencies in the crate that needs them, and put workspace-wide dependenc
 
 ## Before you open a pull request
 
-Run all of the following from the repository root. These are the checks a reviewer will expect to pass; CI will enforce the same set once the pipeline in `PGM-004` lands.
+Run all of the following from the repository root. These are the same checks enforced by [.github/workflows/ci.yml](./.github/workflows/ci.yml):
 
 ```bash
 # 1. Format the code

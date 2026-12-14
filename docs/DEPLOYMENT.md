@@ -1,6 +1,6 @@
 # Deploying Pergamon on Raspberry Pi & Linux
 
-This guide covers installing Pergamon as a hardened, low-footprint systemd service backed by an external USB drive, advertising it on the LAN via Avahi/mDNS (`pergamon.local`), co-existing cleanly with `ember native` and other Pi services, running integrity checks and sneakernet sync, and optionally adding a local `llama-server` Keeper sidecar.
+This guide covers installing Pergamon as a hardened, low-footprint systemd service backed by an external USB drive, advertising it on the LAN via Avahi/mDNS (`pergamon.local`), co-existing cleanly with other Pi services, running integrity checks and sneakernet sync, and optionally adding a local `llama-server` Keeper sidecar.
 
 ---
 
@@ -160,7 +160,7 @@ sudo systemctl reload avahi-daemon
   ```bash
   sudo hostnamectl set-hostname pergamon
   ```
-- **Shared host (co-existing with another hostname)**: keep your existing hostname (e.g., `ember-pi.local`) and access Pergamon via `http://<hostname>.local:8080`, or publish an extra `pergamon.local` alias via `/etc/avahi/hosts` (mapping the Pi's static LAN IP to `pergamon.local`).
+- **Shared host (co-existing with another hostname)**: keep your existing hostname (e.g., `pi-server.local`) and access Pergamon via `http://<hostname>.local:8080`, or publish an extra `pergamon.local` alias via `/etc/avahi/hosts` (mapping the Pi's static LAN IP to `pergamon.local`).
 
 Verify mDNS discovery from any machine on the LAN:
 
@@ -172,9 +172,9 @@ You should see `Pergamon Offline Library` advertised on port `8080` with TXT rec
 
 ---
 
-## 5. Co-existing Cleanly with `ember native` (and Other Pi Services)
+## 5. Co-existing Cleanly with Other Pi Services
 
-Pergamon is designed to share a Raspberry Pi with `ember native` or other always-on LAN services without starving them of CPU, I/O, or RAM:
+Pergamon is designed to share a Raspberry Pi with other always-on LAN services without starving them of CPU, I/O, or RAM:
 
 - **Memory ceiling**: `MemoryHigh=96M` throttles gently and `MemoryMax=128M` enforces a hard cgroup cap on Pi Zero / Pi 3 (scale `MemoryMax` to `256M` on Pi 4 or `512M` on Pi 5/desktop).
 - **CPU & I/O courtesy**: `Nice=10`, `IOSchedulingClass=best-effort`, and `IOSchedulingPriority=6` yield to higher-priority interactive workloads.
@@ -182,7 +182,7 @@ Pergamon is designed to share a Raspberry Pi with `ember native` or other always
 
 ### Port Assignment
 
-By default Pergamon listens on `0.0.0.0:8080`. If `ember native` or another service already binds `8080`, pick a free port in `/etc/pergamon/pergamon.toml`:
+By default Pergamon listens on `0.0.0.0:8080`. If another service already binds `8080`, pick a free port in `/etc/pergamon/pergamon.toml`:
 
 ```toml
 [server]
@@ -198,7 +198,7 @@ sudo systemctl restart pergamon avahi-daemon
 
 ### Reverse Proxy: Caddy
 
-To serve Pergamon on port 80/443 alongside `ember native` on the same Pi, set `bind = "127.0.0.1"` in `pergamon.toml` and add a block to `/etc/caddy/Caddyfile`:
+To serve Pergamon on port 80/443 alongside other services on the same Pi, set `bind = "127.0.0.1"` in `pergamon.toml` and add a block to `/etc/caddy/Caddyfile`:
 
 ```caddyfile
 http://pergamon.local {

@@ -1,0 +1,15 @@
+# Changelog
+
+All notable changes to Pergamon will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- **Unified `.perg` archival format & compression engine**: SQLite v1 schema (`application_id = "PERG"`), topic-sorted solid Zstd/LZMA2 blocks, domain Zstd dictionary training, contentless FTS5 search, BLAKE3 content-addressed blobs and chunk integrity (`pergamon verify`), tiered compression profiles (`fast`, `compact`, `archive`), automatic random-access 64 KiB Zstd-paged SQLite VFS container (`PERGZDB1`), in-place repacker (`pergamon repack`), and 50-year recovery export (`pergamon export-sqlite`).
+- **Pack builders (`pergamon build`)**: `folder` (Markdown/HTML/PDF), `gutenberg` (EPUB/HTML), `wikipedia` (native OpenZIM & MediaWiki XML dumps), `manuals` (OCR + FlateDecode PDFs + diagrams), `stackexchange` (streaming XML dumps), `video` (curated MP4 + searchable VTT transcripts), and `maps` (PMTiles v3 + offline gazetteer), plus `scripts/download_corpus.sh` for building a full Stronghold corpus.
+- **Low-RAM web server (`pergamon serve`)**: Axum HTTP server with hardware profiles (`pi-zero`, `pi3`, `pi4`, `pi5`, `desktop`), bounded LRU pack pool and shared block cache, federated FTS5 search, 10 Civilization Pillars taxonomy browser, Emergency Quick-Access strip, Light/Dark/E-Ink themes, printable single-file field sheets, HTTP Range video streaming with synced VTT transcripts, and a zero-dependency 2D Canvas offline PMTiles v3 map viewer.
+- **Living library & sneakernet sync**: Optional local profiles with Argon2id PINs, bookmarks, reading lists, reading progress, text highlights and margin notes, revisioned local Markdown wiki indexed into unified search, streaming Pi-side uploads, and framed conflict-safe `.perg-delta` USB sync (`pergamon sync export|import`).
+- **Optional Library Keeper AI**: Tiered (`tier0`–`tier4`) OpenAI-compatible local sidecar client (`llama-server` / `ollama`), grounded RAG with mandatory inline citations and safety banners, SSE streaming with no-JS E-Ink fallback, offline GGUF model registry, and optional quantized `.perg-vec` semantic sidecars (`pergamon build-vec`).
+- **Deployment & distribution**: Hardened systemd + Avahi/mDNS (`pergamon.local`) units, turnkey Raspberry Pi Kiosk + off-grid `PERGAMON-LIBRARY` Ark Hotspot recipes (`deploy/appliance/`), Ed25519-signed catalog publisher (`pergamon publish`), resumable HTTP/BitTorrent downloader (`pergamon-get`), static "Build Your Ark" web configurator (`web/build-your-ark/`), offline benchmark harness (`scripts/benchmark_corpus.sh`), and CI/release workflows for `x86_64`, `aarch64`, and `armv7` static musl binaries.

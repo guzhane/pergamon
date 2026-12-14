@@ -28,10 +28,10 @@ Named after the ancient Library of Pergamon, this project is an open-source web 
 - **Core Server Resource Budget**:
   - **Memory**: **15–40 MB RSS** idle, **< 64–128 MB RSS** under concurrent local LAN browsing.
   - **CPU**: Near-zero idle CPU; no heavy background indexing required on the Pi for pre-built packs.
-- **Co-existence**: Designed to run smoothly alongside existing Pi services (e.g., `ember native`) via configurable bind address/port (`pergamon.toml`), minimal systemd unit (`MemoryMax=128M`, `Nice=10`), and a single static Rust binary.
+- **Co-existence**: Designed to run smoothly alongside other existing Pi services via configurable bind address/port (`pergamon.toml`), minimal systemd unit (`MemoryMax=128M`, `Nice=10`), and a single static Rust binary.
 
 ### Deployment Modes (Same Binary, Three Ways to Run)
-1. **LAN / Co-existence Mode (Default)**: Runs as a quiet background service alongside existing Pi apps (e.g., `ember native`), advertised on the local network via mDNS (`http://pergamon.local:8080`).
+1. **LAN / Co-existence Mode (Default)**: Runs as a quiet background service alongside other existing Pi apps, advertised on the local network via mDNS (`http://pergamon.local:8080`).
 2. **Dedicated Appliance / Kiosk Mode**: For a Pi strictly dedicated to Pergamon—boots straight into a full-screen Pergamon app interface on any attached HDMI/touchscreen display **while simultaneously serving the LAN** (`http://pergamon.local`) so phones and laptops on the same network can browse it too.
 3. **Off-Grid "Ark Hotspot" Fallback (Optional)**: In the dedicated Pi image, if no known Ethernet/Wi-Fi network is found within 30 seconds of boot, the Pi automatically broadcasts an open local Wi-Fi AP (`PERGAMON-LIBRARY`) with a captive portal so nearby phones open the library immediately with zero router or DNS.
 
@@ -100,8 +100,10 @@ Standard per-article compression wastes huge space because short articles (1–4
 - **Topic-Sorted Solid Blocks (`solid_blocks` table)**: Documents are sorted by **taxonomy + slug** (so all articles on *botany* or *transistors* sit adjacent) and packed into **64 KB – 256 KB solid Zstd frames** (compression level 19–22 at build time).
   - *Why this is magic*: Cross-article repetition compresses nearly as tightly as compressing the entire encyclopedia as one giant stream, yet reading a single article on a Pi 3 only decompresses **one 128 KB block (~1–2 ms, ~256 KB RAM)**!
 
-#### Stage 4: Compact Search Indexing
+#### Stage 4: Compact Search Indexing & Auto-Optimal Storage
 - FTS5 indexes use **contentless mode (`content=''`)** with `porter unicode61` stemming so text is never duplicated between the compressed solid blocks and the search index.
+- **Tiered Compression Profiles**: `pergamon build` and `pergamon repack` support `fast` (default: 128 KiB Zstd L19 solid blocks + `detail=full` FTS5), `compact` (512 KiB Zstd L22 + `detail=column` FTS5), and `archive` (2 MiB LZMA2/XZ L6 + `detail=column` FTS5).
+- **Auto-Optimal Random-Access Page Compression (`PERGZDB1`)**: By default, `pergamon build` and `pergamon repack` evaluate 64 KiB Zstd-paged container wrapping (`PERGZDB1`, served transparently through a read-only SQLite VFS with a `<= 1 MiB` per-handle LRU cache and BLAKE3 integrity checks). If page compression saves `>= 10%` on disk, the `.perg` file is wrapped in place while keeping its `.perg` filename; otherwise it stays a plain SQLite file. Any `.perg` pack can always be exported back to a plain SQLite file with `pergamon export-sqlite --input pack.perg --output pack.sqlite` for standalone `sqlite3` recovery.
 
 ---
 
@@ -381,33 +383,31 @@ Official `.perg` packs are built once centrally (deterministically and reproduci
 ## 14. Phased Implementation Roadmap
 
 ### Phase 1 — Core Archival Engine & Compression Pipeline (MVP)
-- [ ] Rust workspace (`pergamon-core`, `pergamon-server`, `pergamon-build`, `pergamon-cli`).
-- [ ] `.perg` v1 SQLite schema + topic-sorted **solid-block Zstd** + dictionary trainer + BLAKE3 verifier (`pergamon verify`).
-- [ ] First pack builders: `gutenberg`, `wikipedia` (with HTML distillation & media-tier policy), and `folder` (Markdown/HTML/PDF + OCR pipeline for survival/medical manuals).
-- [ ] Federated FTS5 unified search + Civilization Taxonomy browser.
-- [ ] Warm archival UI (Light / Dark / E-Ink), Book/Article reader, printable field sheets.
-- [ ] ARMv7/AArch64 static binary benchmarked on <64MB RAM.
+- [x] Rust workspace (`pergamon-core`, `pergamon-server`, `pergamon-build`, `pergamon-cli`).
+- [x] `.perg` v1 SQLite schema + topic-sorted **solid-block Zstd** + dictionary trainer + BLAKE3 verifier (`pergamon verify`).
+- [x] First pack builders: `gutenberg`, `wikipedia` (with HTML distillation & media-tier policy), and `folder` (Markdown/HTML/PDF + OCR pipeline for survival/medical manuals).
+- [x] Federated FTS5 unified search + Civilization Taxonomy browser.
+- [x] Warm archival UI (Light / Dark / E-Ink), Book/Article reader, printable field sheets.
+- [x] ARMv7/AArch64 static binary benchmarked on <64MB RAM.
 
 ### Phase 2 — Study Tools, Local Wiki & Onboarding Configurator
-- [ ] `library.db`: optional local profiles, bookmarks, reading progress, highlights, margin notes.
-- [ ] Post-collapse local wiki authoring (Markdown + revision history + FTS5) & Pi-side single-file uploads.
-- [ ] Static **"Build Your Ark" Web Configurator** + `pergamon-get` resumable HTTP/BitTorrent manifest downloader.
+- [x] `library.db`: optional local profiles, bookmarks, reading progress, highlights, margin notes.
+- [x] Post-collapse local wiki authoring (Markdown + revision history + FTS5) & Pi-side single-file uploads.
+- [x] Static **"Build Your Ark" Web Configurator** + `pergamon-get` resumable HTTP/BitTorrent manifest downloader.
 
 ### Phase 3 — Rich Media, Maps, Full Corpus Builders & Sneakernet Sync
-- [ ] Additional builders: `stackexchange`, `cd3wd`, `survivor-library` (OCR + diagram extractor), `video` (AV1/H.264 + VTT transcript indexing), `maps` (PMTiles + gazetteer).
-- [ ] Offline vector map viewer & Range-streaming video player with clickable transcripts.
-- [ ] Sneakernet `.perg-delta` USB export/import with conflict-safe merging.
+- [x] Additional builders: `stackexchange`, `cd3wd`, `survivor-library` (OCR + diagram extractor), `video` (AV1/H.264 + VTT transcript indexing), `maps` (PMTiles + gazetteer).
+- [x] Offline vector map viewer & Range-streaming video player with clickable transcripts.
+- [x] Sneakernet `.perg-delta` USB export/import with conflict-safe merging.
 
 ### Phase 4 — Tiered "Library Keeper" AI Companion
-- [ ] OpenAI-compatible sidecar client (`llama-server` / `ollama`) with tier-aware context & prompt profiles (Tier 1 Micro 135M–0.5B -> Tier 4 Archivist + Specialist models).
-- [ ] Grounded RAG + tool-calling loop with mandatory inline citations & safety banners.
-- [ ] Optional `.perg-vec` compact quantized embedding sidecars for Tier 3+ hybrid search.
-- [ ] Keeper UI (SSE streaming + no-JS e-ink fallback + "Save to Notes / Local Wiki").
+- [x] OpenAI-compatible sidecar client (`llama-server` / `ollama`) with tier-aware context & prompt profiles (Tier 1 Micro 135M–0.5B -> Tier 4 Archivist + Specialist models).
+- [x] Grounded RAG + tool-calling loop with mandatory inline citations & safety banners.
+- [x] Optional `.perg-vec` compact quantized embedding sidecars for Tier 3+ hybrid search.
+- [x] Keeper UI (SSE streaming + no-JS e-ink fallback + "Save to Notes / Local Wiki").
 
 ---
 
-## 15. License & Final Pre-Coding Notes
+## 15. License
 
-- **License**: **AGPL-3.0** — guarantees Pergamon and any modified Pergamon web server deployments stay open source and freely available to humanity.
-- **Co-existence with `ember native`**: Confirm port/proxy preferences on your Pi when we generate the systemd template.
-- **First Compression & Pi Benchmark Pack**: Build a starter test pack (e.g., 100 Gutenberg classics + Simple English Wikipedia + *Where There Is No Doctor* + a slice of CD3WD) to measure exact compression ratios, solid-block read latency, and Pi 3 RAM usage right away.
+- **License**: **AGPL-3.0** — guarantees Pergamon and any modified Pergamon web server deployments stay open source and freely available to humanity. See [LICENSE](./LICENSE).

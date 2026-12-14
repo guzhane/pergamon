@@ -442,7 +442,7 @@ write_systemd_units() {
   cat > /etc/systemd/system/pergamon.service <<EOF
 [Unit]
 Description=Pergamon Offline Survival & Reference Library Server
-Documentation=https://github.com/pergamon-project/pergamon
+Documentation=https://github.com/guzhane/pergamon
 After=local-fs.target network.target ${mount_unit}
 RequiresMountsFor=${MOUNT_POINT}
 ConditionPathIsMountPoint=${MOUNT_POINT}

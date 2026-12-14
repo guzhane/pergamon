@@ -12,6 +12,10 @@ version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 rust-version = "1.85"
+repository = "https://github.com/guzhane/pergamon"
+readme = "README.md"
+keywords = ["offline", "library", "archive", "raspberry-pi", "sqlite"]
+categories = ["command-line-utilities", "web-programming::http-server", "compression"]
 
 [workspace.dependencies]
 rusqlite = { version = "0.35", features = ["bundled", "modern_sqlite"] }

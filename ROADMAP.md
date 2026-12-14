@@ -295,7 +295,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 
 ### `[x]` PGM-601 — LAN Co-existence Systemd Unit & mDNS (`pergamon.local`)
 - **Priority**: `P0` · **Size**: `S` · **Depends on**: `PGM-003`, `PGM-301`
-- **Scope**: Ship production systemd unit (`MemoryMax=128M`, `Nice=10`), Avahi/mDNS service definition (`pergamon.local`), and configurable reverse-proxy/port documentation for co-existing cleanly alongside `ember native` or other Pi services.
+- **Scope**: Ship production systemd unit (`MemoryMax=128M`, `Nice=10`), Avahi/mDNS service definition (`pergamon.local`), and configurable reverse-proxy/port documentation for co-existing cleanly alongside other Pi services.
 - **Acceptance Criteria**:
   - `pergamon.service` starts reliably on boot, auto-waits for external USB mount, and advertises `http://pergamon.local:<port>`.
 
@@ -364,4 +364,48 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 ### `[x]` PGM-708 — `pergamon build-vec` CLI Builder, Redacted `config show`, `pergamon-get` Ed25519 Flags & End-to-End Tests
 - **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-701`, `PGM-705`, `PGM-707`
 - **Scope**: Redact `admin_token` in `pergamon config show`, add `pergamon build-vec` CLI subcommand to generate verified `.perg-vec` sidecars against local `/v1/embeddings` servers, and wire `--public-key` and `--target-mount` flags into `pergamon-get` with end-to-end integration tests.
+
+---
+
+## Section 8 — Tiered Compression Profiles & Auto-Optimal `.perg` (`PERGZDB1`)
+
+### `[x]` PGM-801 — Tiered Compression Profiles, LZMA2 Blocks, FTS5 Detail & `VACUUM`
+- **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-701`
+- **Scope**: Add `fast` (128 KiB Zstd L19, `detail=full`), `compact` (512 KiB Zstd L22, `detail=column`), and `archive` (2 MiB LZMA2/XZ L6, `detail=column`) compression profiles with `page_size=16K` and `VACUUM` finalization.
+
+### `[x]` PGM-802 — Read-Only Zstd-Paged SQLite VFS Container (`PERGZDB1`)
+- **Priority**: `P1` · **Size**: `L` · **Depends on**: `PGM-801`
+- **Scope**: Implement 64 KiB Zstd-paged container format with a read-only SQLite VFS, bounded `<= 1 MiB` per-handle chunk LRU cache, and BLAKE3 integrity verification.
+
+### `[x]` PGM-803 — Transparent `PERGZDB1` Support in `open_readonly`, `verify_pack` & `vec_sidecar`
+- **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-802`
+- **Scope**: Detect plain SQLite vs `PERGZDB1` transparently by magic bytes across pack readers, verifiers, and `.perg-vec` sidecars.
+
+### `[x]` PGM-804 — Bounded-RAM In-Place Repacker
+- **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-801`, `PGM-803`
+- **Scope**: Re-compress existing `.perg` packs across compression profiles and FTS5 detail levels without rebuilding from raw upstream dumps.
+
+### `[x]` PGM-805 — Server Discovery & Serving of Zstd-Paged Packs
+- **Priority**: `P1` · **Size**: `S` · **Depends on**: `PGM-803`
+- **Scope**: Discover and serve both plain and Zstd-paged `.perg` (and legacy `.perg.zdb`) packs seamlessly in `PackRegistry`.
+
+### `[x]` PGM-806 — `BuildOptions` Compression Helpers & Benchmark Docs
+- **Priority**: `P1` · **Size**: `S` · **Depends on**: `PGM-801`
+- **Scope**: Wire compression profile and FTS5 detail helpers into `pergamon-build` and document profile trade-offs in `docs/BENCHMARKS.md`.
+
+### `[x]` PGM-807 — CLI Compression Flags, `repack`, `pack-zdb` & `unpack-zdb`
+- **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-804`, `PGM-806`
+- **Scope**: Expose `--compression-profile`, `--fts-detail`, `--zdb`, `--no-zdb`, and repacking subcommands in `pergamon-cli`.
+
+### `[x]` PGM-808 — `optimize_pack_in_place` Auto-ZDB Helper
+- **Priority**: `P1` · **Size**: `S` · **Depends on**: `PGM-802`
+- **Scope**: Automatically wrap `.perg` packs in place when Zstd page compression saves `>= 10%` on disk, while keeping plain SQLite otherwise.
+
+### `[x]` PGM-809 — Auto-Optimal `.perg` Default & `pergamon export-sqlite`
+- **Priority**: `P1` · **Size**: `S` · **Depends on**: `PGM-807`, `PGM-808`
+- **Scope**: Make auto-optimal `.perg` the default for `pergamon build` and `pergamon repack`, and add `pergamon export-sqlite` for 50-year standalone `sqlite3` recovery.
+
+### `[x]` PGM-810 — Bundle Recovery Tools & Update Pipeline/Benchmark Docs
+- **Priority**: `P1` · **Size**: `S` · **Depends on**: `PGM-809`
+- **Scope**: Bundle `sqlite3`, `zstd`, and `xz-utils` in `deploy/appliance/cloud-init.yaml` and update `scripts/corpus_pipeline.py` and `docs/BENCHMARKS.md` for unified auto-optimal `.perg`.
 

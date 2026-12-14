@@ -2810,7 +2810,7 @@
       "elif [ ! -x /usr/local/bin/pergamon ] || [ ! -x /usr/local/bin/pergamon-get ]; then " +
       "TMPD=$(mktemp -d); " +
       'ARCHIVE="pergamon-${PERGAMON_VERSION}-${TARGET}.tar.gz"; ' +
-      'URL="https://github.com/pergamon-project/pergamon/releases/download/${PERGAMON_VERSION}/${ARCHIVE}"; ' +
+      'URL="https://github.com/guzhane/pergamon/releases/download/${PERGAMON_VERSION}/${ARCHIVE}"; ' +
       'if curl -fsSL "${URL}" -o "${TMPD}/${ARCHIVE}" && tar -xzf "${TMPD}/${ARCHIVE}" -C "${TMPD}"; then ' +
       'install -m 0755 "${TMPD}/pergamon-${PERGAMON_VERSION}-${TARGET}/pergamon" /usr/local/bin/pergamon; ' +
       'install -m 0755 "${TMPD}/pergamon-${PERGAMON_VERSION}-${TARGET}/pergamon-get" /usr/local/bin/pergamon-get; ' +

@@ -13,7 +13,7 @@ ExecStart=/usr/local/bin/pergamon serve --config /etc/pergamon/pergamon.toml
 Restart=on-failure
 RestartSec=5
 
-# Resource & LAN co-existence limits (friendly alongside ember native and other Pi services)
+# Resource & LAN co-existence limits (friendly alongside other Pi services)
 # Default targets pi-zero / pi3 (128M). Scale up on larger boards:
 #   - pi4:         MemoryHigh=192M, MemoryMax=256M
 #   - pi5/desktop: MemoryHigh=384M, MemoryMax=512M

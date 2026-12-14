@@ -27,7 +27,7 @@ The harness is **100% offline and deterministic**: it generates a synthetic loca
 
 Recorded from executing `bash scripts/benchmark_corpus.sh` on a reference Linux host:
 
-- **Host**: `Linux x86_64` (`7.3.6-17-omarchy`) — *reference non-Pi host*
+- **Host**: `Linux x86_64` — *reference non-Pi workstation*
 - **Binary**: `cargo build --release --bin pergamon`
 - **Server Profile**: `--profile pi3` (`worker_threads=2`, `sqlite_cache_kb=2048`, `block_lru_mb=4`, `max_open_packs=10`, `keeper_tier=tier0`)
 - **Pack Verification**: `pergamon verify` — **3/3 packs OK** (`gutenberg-starter`: 46 blocks, `wikipedia-simple-starter`: 17 blocks, `manuals-starter`: 4 blocks + 50 SVG blobs)

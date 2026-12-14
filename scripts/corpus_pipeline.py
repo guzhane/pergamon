@@ -51,7 +51,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Iterator
 
-USER_AGENT = "PergamonStrongholdBuilder/1.0 (+https://github.com/pergamon-project/pergamon)"
+USER_AGENT = "PergamonStrongholdBuilder/1.0 (+https://github.com/guzhane/pergamon)"
 
 
 # ---------------------------------------------------------------------------
