@@ -1,0 +1,23 @@
+<aside class="ws-sidebar" aria-label="Field Notes">
+  <div class="sb-head">
+    <a class="sb-title" href="/wiki">Field Notes</a>
+  </div>
+  <a class="btn btn-primary btn-sm sb-action" href="/wiki/new">+ New Field Note</a>
+  <div class="sb-section sb-desktop-only">
+    <div class="sb-label">Recently Updated</div>
+    {% if sidebar_notes.is_empty() %}
+    <p class="sb-empty">No field notes yet.</p>
+    {% else %}
+    <ul class="sb-links">
+      {% for n in sidebar_notes %}
+      <li>
+        <a class="sb-link{% if n.is_current %} is-current{% endif %}" href="/wiki/{{ n.slug }}"{% if n.is_current %} aria-current="page"{% endif %}>
+          <span>{{ n.title }}</span>
+          <span class="sb-link-sub">{{ n.updated_label }}</span>
+        </a>
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </div>
+</aside>

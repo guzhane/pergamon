@@ -274,10 +274,36 @@ mod tests {
             ("read.html", include_str!("../templates/read.html")),
             ("maps.html", include_str!("../templates/maps.html")),
             ("keeper.html", include_str!("../templates/keeper.html")),
+            (
+                "wiki (shared sidebar)",
+                concat!(
+                    include_str!("../templates/wiki_index.html"),
+                    include_str!("../templates/_wiki_sidebar.html")
+                ),
+            ),
         ] {
             assert!(
                 template.contains("class=\"ws-shell") && template.contains("class=\"ws-sidebar\""),
                 "{name} must use the shared .ws-shell / .ws-sidebar layout"
+            );
+        }
+        for (name, template) in [
+            (
+                "wiki_view.html",
+                include_str!("../templates/wiki_view.html"),
+            ),
+            (
+                "wiki_edit.html",
+                include_str!("../templates/wiki_edit.html"),
+            ),
+            (
+                "wiki_history.html",
+                include_str!("../templates/wiki_history.html"),
+            ),
+        ] {
+            assert!(
+                template.contains("{% include \"_wiki_sidebar.html\" %}"),
+                "{name} must include the shared Field Notes sidebar"
             );
         }
         let video = include_str!("../templates/video.html");

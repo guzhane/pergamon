@@ -787,6 +787,11 @@ a.pill:hover {
    ========================================================================== */
 .sb-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .sb-title { font-size: 1rem; font-weight: 700; letter-spacing: -0.015em; }
+a.sb-title { color: var(--ink); text-decoration: none; }
+a.sb-title:hover { color: var(--accent); }
+/* Full-width primary action at the top of a sidebar (New Chat, New Field Note). */
+.sb-action { width: 100%; }
+.sb-empty { font-size: 0.8125rem; color: var(--ink-muted); }
 
 .sb-section { padding-top: 12px; border-top: 1px solid var(--border); }
 .sb-section:first-of-type { padding-top: 0; border-top: none; }
@@ -1345,6 +1350,9 @@ body.theme-eink .wiki-diff-removed {
     border-bottom: 1px solid var(--border);
     padding: 16px;
   }
+
+  /* Long sidebar lists would push the page content below the fold once the sidebar stacks. */
+  .sb-desktop-only { display: none; }
 
   .wrap { padding: 24px 16px 56px; }
   .ws-main { padding: 20px 16px 56px; }

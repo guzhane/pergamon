@@ -24,6 +24,8 @@ use crate::routes::{AppState, theme_from_headers};
 use crate::theme::Theme;
 
 const WIKI_INDEX_LIMIT: usize = 200;
+/// Maximum number of recently updated notes listed in the Field Notes sidebar.
+const WIKI_SIDEBAR_LIMIT: usize = 40;
 const MAX_HISTORY_REVISIONS: usize = 50;
 const DIFF_CONTEXT_LINES: usize = 3;
 
@@ -50,6 +52,7 @@ struct WikiIndexTemplate {
     theme: Theme,
     active_profile: Option<String>,
     keeper_available: bool,
+    sidebar_notes: Vec<SidebarNote>,
     articles: Vec<WikiArticle>,
 }
 
@@ -59,6 +62,7 @@ struct WikiViewTemplate {
     theme: Theme,
     active_profile: Option<String>,
     keeper_available: bool,
+    sidebar_notes: Vec<SidebarNote>,
     article: WikiArticle,
     revision: WikiRevision,
     rev_short_id: String,
@@ -72,6 +76,7 @@ struct WikiEditTemplate {
     theme: Theme,
     active_profile: Option<String>,
     keeper_available: bool,
+    sidebar_notes: Vec<SidebarNote>,
     is_edit: bool,
     slug: String,
     title: String,
@@ -90,12 +95,58 @@ struct WikiHistoryTemplate {
     theme: Theme,
     active_profile: Option<String>,
     keeper_available: bool,
+    sidebar_notes: Vec<SidebarNote>,
     article: WikiArticle,
     total_revisions: usize,
     truncated_history: bool,
     compare_label: String,
     compare_diff: Vec<DiffLineView>,
     revisions: Vec<RevisionTimelineItem>,
+}
+
+/// One entry in the shared Field Notes sidebar (`_wiki_sidebar.html`).
+struct SidebarNote {
+    slug: String,
+    title: String,
+    updated_label: String,
+    is_current: bool,
+}
+
+/// Loads the most recently updated notes for the sidebar, marking `current_slug` as active.
+///
+/// The sidebar is navigation chrome: a failure here must never block the page itself, so
+/// errors are logged and rendered as an empty list.
+async fn load_sidebar_notes(state: &Arc<AppState>, current_slug: &str) -> Vec<SidebarNote> {
+    let state_bg = Arc::clone(state);
+    let articles = tokio::task::spawn_blocking(move || {
+        state_bg.library.list_wiki_articles(WIKI_SIDEBAR_LIMIT)
+    })
+    .await;
+    match articles {
+        Ok(Ok(articles)) => sidebar_notes_from(&articles, current_slug),
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "failed to list wiki articles for sidebar");
+            Vec::new()
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "blocking wiki sidebar task failed");
+            Vec::new()
+        }
+    }
+}
+
+fn sidebar_notes_from(articles: &[WikiArticle], current_slug: &str) -> Vec<SidebarNote> {
+    articles
+        .iter()
+        .take(WIKI_SIDEBAR_LIMIT)
+        .map(|a| SidebarNote {
+            slug: a.slug.clone(),
+            title: a.title.clone(),
+            // `updated_at` is an ISO-8601 UTC timestamp; the sidebar only shows the date.
+            updated_label: a.updated_at.chars().take(10).collect(),
+            is_current: !current_slug.is_empty() && a.slug == current_slug,
+        })
+        .collect()
 }
 
 struct DiffLineView {
@@ -178,6 +229,7 @@ async fn wiki_index_handler(State(state): State<Arc<AppState>>, headers: HeaderM
             theme,
             active_profile,
             keeper_available,
+            sidebar_notes: sidebar_notes_from(&articles, ""),
             articles,
         },
     )
@@ -201,6 +253,7 @@ async fn wiki_new_form_handler(State(state): State<Arc<AppState>>, headers: Head
             theme,
             active_profile,
             keeper_available,
+            sidebar_notes: load_sidebar_notes(&state, "").await,
             is_edit: false,
             slug: String::new(),
             title: String::new(),
@@ -270,6 +323,7 @@ async fn wiki_create_handler(
                     theme,
                     active_profile,
                     keeper_available,
+                    sidebar_notes: load_sidebar_notes(&state, "").await,
                     is_edit: false,
                     slug: form.slug,
                     title: form.title,
@@ -331,6 +385,7 @@ async fn wiki_view_handler(
             theme,
             active_profile,
             keeper_available,
+            sidebar_notes: load_sidebar_notes(&state, &doc.article.slug).await,
             article: doc.article,
             revision: doc.revision,
             rev_short_id,
@@ -377,6 +432,7 @@ async fn wiki_edit_form_handler(
             theme,
             active_profile,
             keeper_available,
+            sidebar_notes: load_sidebar_notes(&state, &doc.article.slug).await,
             is_edit: true,
             slug: doc.article.slug,
             title: doc.article.title,
@@ -445,6 +501,7 @@ async fn wiki_edit_submit_handler(
                     theme,
                     active_profile,
                     keeper_available,
+                    sidebar_notes: load_sidebar_notes(&state, &slug).await,
                     is_edit: true,
                     slug,
                     title: form.title,
@@ -541,6 +598,7 @@ async fn wiki_history_handler(
             theme,
             active_profile,
             keeper_available,
+            sidebar_notes: load_sidebar_notes(&state, &doc.article.slug).await,
             article: doc.article,
             total_revisions,
             truncated_history,
@@ -814,6 +872,41 @@ fn internal_error() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_notes_mark_only_the_current_slug_and_shorten_dates() {
+        let article = |slug: &str, title: &str| WikiArticle {
+            article_id: format!("id-{slug}"),
+            slug: slug.to_string(),
+            title: title.to_string(),
+            summary: String::new(),
+            taxonomy: Vec::new(),
+            current_rev_id: None,
+            has_conflict: false,
+            created_at: "2026-01-02T03:04:05Z".to_string(),
+            updated_at: "2026-05-06T07:08:09Z".to_string(),
+        };
+        let articles = vec![article("cistern", "Cistern"), article("forge", "Forge")];
+
+        let notes = sidebar_notes_from(&articles, "forge");
+        assert_eq!(notes.len(), 2);
+        assert!(!notes[0].is_current);
+        assert!(notes[1].is_current);
+        assert_eq!(notes[1].title, "Forge");
+        assert_eq!(notes[0].updated_label, "2026-05-06");
+
+        // Index and "new note" pages pass an empty slug: nothing is highlighted.
+        assert!(
+            sidebar_notes_from(&articles, "")
+                .iter()
+                .all(|n| !n.is_current)
+        );
+
+        let many: Vec<WikiArticle> = (0..WIKI_SIDEBAR_LIMIT + 5)
+            .map(|i| article(&format!("n{i}"), "Note"))
+            .collect();
+        assert_eq!(sidebar_notes_from(&many, "").len(), WIKI_SIDEBAR_LIMIT);
+    }
     use pergamon_core::config::Config;
     use pergamon_core::library::LibraryDb;
     use std::path::PathBuf;

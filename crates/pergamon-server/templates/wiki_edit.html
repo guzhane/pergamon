@@ -6,7 +6,10 @@
 {% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 
 {% block content %}
-<div class="wrap wrap-text">
+<div class="ws-shell">
+  {% include "_wiki_sidebar.html" %}
+
+  <div class="ws-main">
   <nav class="breadcrumb" aria-label="Breadcrumb">
     <a href="/">Library</a>
     <span>/</span>
@@ -90,5 +93,6 @@
       </div>
     </form>
   </section>
+  </div>
 </div>
 {% endblock %}

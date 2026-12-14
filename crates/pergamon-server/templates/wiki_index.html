@@ -6,7 +6,10 @@
 {% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 
 {% block content %}
-<div class="wrap wrap-text">
+<div class="ws-shell">
+  {% include "_wiki_sidebar.html" %}
+
+  <div class="ws-main">
   <nav class="breadcrumb" aria-label="Breadcrumb">
     <a href="/">Library</a>
     <span>/</span>
@@ -17,9 +20,6 @@
     <div>
       <h1 class="page-title">Field Notes &amp; Local Wiki</h1>
       <p class="page-sub">Locally authored, revisioned community knowledge stored in this node&rsquo;s library database and indexed for offline search.</p>
-    </div>
-    <div class="page-actions">
-      <a class="btn btn-primary" href="/wiki/new">+ New Field Note</a>
     </div>
   </div>
 
@@ -59,5 +59,6 @@
     {% endfor %}
   </div>
   {% endif %}
+  </div>
 </div>
 {% endblock %}

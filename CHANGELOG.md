@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Changed
-- **Unified page layout & navigation (PGM-310)**: The top bar and every page now share one outer width (`--page-max`), the global search box is centred, and the primary nav is trimmed to Library / Field Notes / Maps (+ Keeper) with Upload and System moved into the menu. Every non-home page uses the same breadcrumb + header + actions pattern (the scattered "Back to Library" buttons are gone), and single-column list and form pages cap their line length. The Library Keeper chat page now uses the same sidebar and page shell as Maps, Search, and the reader instead of its own boxed two-card layout.
+- **Unified page layout & navigation (PGM-310)**: The top bar and every page now share one outer width (`--page-max`), the global search box is centred, and the primary nav is trimmed to Library / Field Notes / Maps (+ Keeper) with Upload and System moved into the menu. Every non-home page uses the same breadcrumb + header + actions pattern (the scattered "Back to Library" buttons are gone), and single-column list and form pages cap their line length. The Library Keeper chat page and all Field Notes pages now use the same sidebar and page shell as Maps, Search, and the reader; Field Notes gains a sidebar listing recently updated notes.
 
 ### Fixed
 - **Top bar on phones**: Below 720px the nav links no longer overflow and squeeze the search box to nothing; they collapse into a labelled "Menu" button that works without JavaScript.
