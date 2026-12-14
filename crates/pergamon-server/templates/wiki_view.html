@@ -6,7 +6,7 @@
 {% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 
 {% block content %}
-<div class="wrap">
+<div class="wrap wrap-narrow">
   <nav class="breadcrumb" aria-label="Breadcrumb">
     <a href="/">Library</a>
     <span>/</span>
@@ -25,7 +25,6 @@
     <div class="reader-top">
       <span class="mono" style="font-size: 0.75rem; color: var(--ink-muted);">/wiki/{{ article.slug }} &middot; rev {{ rev_short_id }}</span>
       <div class="reader-top-actions">
-        <a class="btn btn-sm" href="/wiki">&larr; All Notes</a>
         <a class="btn btn-sm" href="/wiki/{{ article.slug }}/history">History ({{ revision_count }})</a>
         <a class="btn btn-sm btn-primary" href="/wiki/{{ article.slug }}/edit">Edit</a>
       </div>

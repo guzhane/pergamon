@@ -5,13 +5,18 @@
 {% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 
 {% block content %}
-<div class="wrap">
+<div class="wrap wrap-text">
+  <nav class="breadcrumb" aria-label="Breadcrumb">
+    <a href="/">Library</a>
+    <span>/</span>
+    <span>My Notes</span>
+  </nav>
+
   <div class="page-head">
     <div>
       <h1 class="page-title">Highlights &amp; Margin Notes</h1>
       <p class="page-sub">Search, review, and manage your saved passages and field notes across the library.</p>
     </div>
-    <a class="btn btn-sm" href="/">&larr; Back to Library</a>
   </div>
 
   {% if !is_signed_in %}

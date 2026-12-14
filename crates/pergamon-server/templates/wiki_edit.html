@@ -6,7 +6,7 @@
 {% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 
 {% block content %}
-<div class="wrap">
+<div class="wrap wrap-text">
   <nav class="breadcrumb" aria-label="Breadcrumb">
     <a href="/">Library</a>
     <span>/</span>
@@ -27,11 +27,9 @@
       <h1 class="page-title">{% if is_edit %}Edit Field Note{% else %}New Field Note{% endif %}</h1>
       <p class="page-sub">{% if is_edit %}Saving appends a new immutable revision while preserving all prior history.{% else %}Write in Markdown. Tables, strikethrough, and task lists are supported; raw HTML is escaped for safety.{% endif %}</p>
     </div>
-    {% if is_edit %}
-    <a class="btn btn-sm" href="/wiki/{{ slug }}">&larr; Cancel</a>
-    {% else %}
-    <a class="btn btn-sm" href="/wiki">&larr; Back to Field Notes</a>
-    {% endif %}
+    <div class="page-actions">
+      <a class="btn btn-sm" href="{% if is_edit %}/wiki/{{ slug }}{% else %}/wiki{% endif %}">Cancel</a>
+    </div>
   </div>
 
   {% if let Some(err) = error %}

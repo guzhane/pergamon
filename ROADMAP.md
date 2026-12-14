@@ -211,6 +211,35 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 - **Acceptance Criteria**:
   - Accurately reports mounted packs, disk usage, and RSS memory on Linux/Pi.
 
+### `[x]` PGM-310 — Unified Page Layout, Short Primary Nav & Shared Page Header
+- **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-304`
+- **Scope**: Give every page one outer width and one header pattern (SPEC §11 "Layout & Navigation Conventions"): shared `--page-max` / `--measure` / `--text-max` width tokens for the top bar and all page shells, a centred top-bar search, a primary nav limited to Library / Field Notes / Maps (+ Keeper), utility links (Upload, Bookmarks, Notes, Profiles, System) in the menu, a zero-JS collapsed menu below 720px, breadcrumb + `page-head` + `page-actions` on every non-home page, and a versioned stylesheet URL.
+- **Acceptance Criteria**:
+  - The logo, top-bar edges, and page content share the same left/right edges on every page; no template hardcodes a shell width.
+  - The top-bar search box sits on the page centre line at desktop widths and fills the bar on phones.
+  - At 390px wide nothing in the top bar overflows; every primary destination is reachable from the labelled "Menu" button with JS disabled.
+  - Single-column list and form pages keep body text to roughly 120 characters per line or fewer.
+  - Renders cleanly in Archival Light, Night, and E-Ink themes; print output is unchanged.
+
+### `[ ]` PGM-311 — Shared Stylesheet for Keeper, Maps & Video Pages
+- **Priority**: `P2` · **Size**: `M` · **Depends on**: `PGM-310`
+- **Scope**: Move the page-local `<style>` blocks in `keeper.html`, `maps.html`, and `video.html` into `archival.css` using the shared primitives, replace repeated inline `style=` attributes (Admin, wiki history, Notes) with classes, and render the Keeper nav link once from `base.html` instead of two copy-pasted blocks per template.
+- **Acceptance Criteria**:
+  - No page template contains a `<style>` block; Keeper, Maps, and Video look unchanged in all three themes.
+
+### `[ ]` PGM-312 — Small-Screen & Safety Polish for Search, Reader & Destructive Actions
+- **Priority**: `P2` · **Size**: `M` · **Depends on**: `PGM-310`
+- **Scope**: Collapse the search filter panel and the reader's table of contents on phones so results/content are on the first screen, add a zero-JS confirmation step before deleting an upload or a note, stop the Maps page writing its gazetteer query into the global library search box, give signed-out Bookmarks/Notes one shared prompt card, and replace the menu's gear icon with one that reads as "menu" on desktop.
+- **Acceptance Criteria**:
+  - On a 390px screen the first search result and the article title are visible without scrolling.
+  - Deleting an upload or note takes two deliberate actions and works with JS disabled.
+
+### `[ ]` PGM-313 — Clean List Excerpts
+- **Priority**: `P2` · **Size**: `S` · **Depends on**: `PGM-302`
+- **Scope**: Topic and search result excerpts currently repeat the document title and run headings together ("Water Filtration Basics Overview Clean water…"); generate excerpts from body text only, skipping the title and heading lines.
+- **Acceptance Criteria**:
+  - No excerpt on `/topic/<slug>` or `/search` begins with the document's own title.
+
 ---
 
 ## Section 4 — Local State, Study Tools, Post-Collapse Authoring & Sneakernet Sync

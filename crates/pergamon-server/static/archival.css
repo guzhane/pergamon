@@ -53,6 +53,11 @@ body.theme-light {
   --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
   --font-serif: Georgia, "Liberation Serif", "DejaVu Serif", serif;
   --prose-size: 1.0625rem;
+  /* Layout widths: every page shell and the top bar share --page-max so their
+     edges line up; long-form reading sheets use the narrower --measure. */
+  --page-max: 1200px;
+  --measure: 780px;
+  --text-max: 860px;
 }
 
 body.theme-dark {
@@ -183,11 +188,13 @@ code, .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums;
 }
 
 .topbar-inner {
-  max-width: 1320px;
+  max-width: var(--page-max);
   margin: 0 auto;
   padding: 0 24px;
   height: 60px;
-  display: flex;
+  display: grid;
+  /* Equal side columns keep the search box on the page's centre line. */
+  grid-template-columns: minmax(max-content, 1fr) minmax(0, 420px) minmax(max-content, 1fr);
   align-items: center;
   gap: 18px;
 }
@@ -199,6 +206,8 @@ code, .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums;
   text-decoration: none;
   color: var(--ink);
   flex-shrink: 0;
+  grid-column: 1;
+  justify-self: start;
 }
 .brand:hover { color: var(--ink); }
 
@@ -220,9 +229,9 @@ code, .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums;
 
 /* Compact search in header: hidden on Home, shown on all subpages */
 .top-search {
-  flex: 1;
+  grid-column: 2;
+  width: 100%;
   min-width: 0;
-  max-width: 420px;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -254,7 +263,8 @@ body.is-home .top-search {
 .top-search input:focus { outline: none; }
 
 .topbar-right {
-  margin-left: auto;
+  grid-column: 3;
+  justify-self: end;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -399,6 +409,11 @@ body.is-home .top-search {
   text-decoration: none;
 }
 .dropdown-item:hover { background: var(--surface-subtle); color: var(--ink); }
+.dropdown-item[aria-current="page"] { background: var(--surface-subtle); font-weight: 600; }
+
+/* Primary links repeated inside the menu; only shown once the top nav collapses. */
+.menu-nav-mobile { display: none; }
+.menu-label { display: none; font-size: 0.8125rem; font-weight: 600; }
 .dropdown-meta {
   font-family: var(--font-mono);
   font-size: 0.75rem;
@@ -416,16 +431,21 @@ main { flex: 1; display: flex; flex-direction: column; }
 
 .wrap {
   width: 100%;
-  max-width: 1080px;
+  max-width: var(--page-max);
   margin: 0 auto;
   padding: 40px 24px 80px;
 }
+/* Single reading column (field notes, uploads): breadcrumb lines up with the sheet. */
+.wrap-narrow { max-width: calc(var(--measure) + 48px); }
+/* Single-column working pages (lists, forms): the shell stays at --page-max so the
+   left edge lines up with the logo, while the content column is capped for line length. */
+.wrap-text > * { max-width: var(--text-max); }
 
 .ws-shell {
   display: grid;
   grid-template-columns: 280px minmax(0, 1fr);
   min-height: calc(100vh - 61px);
-  max-width: 1320px;
+  max-width: var(--page-max);
   margin: 0 auto;
   width: 100%;
 }
@@ -491,6 +511,7 @@ a.pill:hover {
   background: var(--accent-soft);
 }
 .pill-ok { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); }
+.pill-danger { background: var(--emergency-soft); border-color: var(--emergency-border); color: var(--emergency); }
 
 .section-label {
   font-size: 0.75rem;
@@ -509,8 +530,16 @@ a.pill:hover {
   flex-wrap: wrap;
   margin-bottom: 22px;
 }
+.page-head > :first-child { flex: 1 1 320px; min-width: 0; }
+.page-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
 .page-title { font-size: 1.875rem; font-weight: 700; line-height: 1.18; letter-spacing: -0.025em; }
-.page-sub { font-size: 0.9375rem; color: var(--ink-secondary); margin-top: 4px; }
+.page-sub { font-size: 0.9375rem; color: var(--ink-secondary); margin-top: 4px; max-width: 76ch; }
 
 .breadcrumb {
   display: flex;
@@ -858,7 +887,7 @@ a.pill:hover {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   padding: 32px 44px 44px;
-  max-width: 780px;
+  max-width: var(--measure);
   margin: 0 auto;
 }
 
@@ -1324,6 +1353,17 @@ body.theme-eink .wiki-diff-removed {
   .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .profile-grid { grid-template-columns: minmax(0, 1fr); }
   .reader-sheet { padding: 22px 18px 28px; }
+}
+
+@media (max-width: 720px) {
+  /* Top nav collapses into the menu button; search takes the freed space. */
+  .topbar-inner { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .nav-desktop { display: none; }
+  .menu-nav-mobile { display: block; }
+  .settings-wrap > .icon-btn { width: auto; padding: 0 10px; gap: 6px; }
+  .menu-label { display: inline; }
+  .menu-nav-mobile > .dropdown-divider:first-child { margin-top: 0; }
+  body.is-home .brand-name { display: inline; }
 }
 
 @media print {

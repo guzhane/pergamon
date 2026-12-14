@@ -6,14 +6,19 @@
 {% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 
 {% block content %}
-<div class="wrap">
+<div class="wrap wrap-text">
+  <nav class="breadcrumb" aria-label="Breadcrumb">
+    <a href="/">Library</a>
+    <span>/</span>
+    <span>Field Notes</span>
+  </nav>
+
   <div class="page-head">
     <div>
       <h1 class="page-title">Field Notes &amp; Local Wiki</h1>
       <p class="page-sub">Locally authored, revisioned community knowledge stored in this node&rsquo;s library database and indexed for offline search.</p>
     </div>
-    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-      <a class="btn btn-sm" href="/">&larr; Library</a>
+    <div class="page-actions">
       <a class="btn btn-primary" href="/wiki/new">+ New Field Note</a>
     </div>
   </div>
@@ -34,7 +39,7 @@
         <span>&middot;</span>
         <span>Updated {{ a.updated_at }}</span>
         {% if a.has_conflict %}
-        <span class="pill" style="background: var(--emergency-soft); border-color: var(--emergency-border); color: var(--emergency);">Sync Conflict</span>
+        <span class="pill pill-danger">Sync Conflict</span>
         {% endif %}
       </div>
       <h2 class="catalog-title">

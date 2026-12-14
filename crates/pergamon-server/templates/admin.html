@@ -7,13 +7,18 @@
 
 {% block content %}
 <div class="wrap">
+  <nav class="breadcrumb" aria-label="Breadcrumb">
+    <a href="/">Library</a>
+    <span>/</span>
+    <span>System</span>
+  </nav>
+
   {% if admin_locked %}
   <div class="page-head">
     <div>
       <h1 class="page-title">Admin Unlock</h1>
       <p class="page-sub">This Pergamon node requires an administrator token to view system paths, manage packs, verify models, or import/export sync bundles.</p>
     </div>
-    <a class="btn btn-sm" href="/">&larr; Back to Library</a>
   </div>
 
   {% if let Some(err) = admin_error %}
@@ -39,7 +44,7 @@
       <h1 class="page-title">System &amp; Mounted Packs</h1>
       <p class="page-sub">Read-only <code class="mono">.perg</code> cartridges &middot; <code class="mono">{{ packs_dir }}</code></p>
     </div>
-    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+    <div class="page-actions">
       <form action="/admin/rescan" method="post">
         <button type="submit" class="btn btn-sm btn-primary">Rescan /packs</button>
       </form>
@@ -128,7 +133,7 @@
           {% if m.verify_state == "ok" %}
           <span class="pill pill-ok">BLAKE3 Verified</span>
           {% else if m.verify_state == "mismatch" %}
-          <span class="pill" style="border-color: var(--emergency); color: var(--emergency); background: var(--emergency-soft);">BLAKE3 Mismatch</span>
+          <span class="pill pill-danger">BLAKE3 Mismatch</span>
           {% else if m.verify_state == "computed" %}
           <span class="pill">BLAKE3 Computed</span>
           {% else if m.has_expected_blake3 %}

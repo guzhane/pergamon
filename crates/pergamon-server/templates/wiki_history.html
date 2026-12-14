@@ -1,11 +1,12 @@
 {% extends "base.html" %}
 
 {% block title %}History: {{ article.title }} · Field Notes · Pergamon{% endblock %}
+{% block nav_wiki_current %}aria-current="page"{% endblock %}
 {% block nav_keeper %}{% if keeper_available %}<a class="nav-btn" href="/keeper">Keeper</a>{% endif %}{% endblock %}
 {% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 
 {% block content %}
-<div class="wrap">
+<div class="wrap wrap-text">
   <nav class="breadcrumb" aria-label="Breadcrumb">
     <a href="/">Library</a>
     <span>/</span>
@@ -21,8 +22,7 @@
       <h1 class="page-title">Revision History</h1>
       <p class="page-sub">{{ article.title }} &middot; <span class="num">{{ total_revisions }}</span> immutable revision{% if total_revisions != 1 %}s{% endif %}{% if truncated_history %} (showing latest <span class="num">{{ revisions.len() }}</span>){% endif %}.</p>
     </div>
-    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-      <a class="btn btn-sm" href="/wiki/{{ article.slug }}">&larr; View Article</a>
+    <div class="page-actions">
       <a class="btn btn-sm btn-primary" href="/wiki/{{ article.slug }}/edit">Edit</a>
     </div>
   </div>
@@ -66,7 +66,7 @@
             <span class="pill pill-ok">Current</span>
             {% endif %}
             {% if rev.is_conflict %}
-            <span class="pill" style="background: var(--emergency-soft); border-color: var(--emergency-border); color: var(--emergency);">Conflict Branch</span>
+            <span class="pill pill-danger">Conflict Branch</span>
             {% endif %}
             {% if rev.is_compared %}
             <span class="pill">Comparing</span>

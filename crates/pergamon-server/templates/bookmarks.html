@@ -5,13 +5,18 @@
 {% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 
 {% block content %}
-<div class="wrap">
+<div class="wrap wrap-text">
+  <nav class="breadcrumb" aria-label="Breadcrumb">
+    <a href="/">Library</a>
+    <span>/</span>
+    <span>Bookmarks</span>
+  </nav>
+
   <div class="page-head">
     <div>
       <h1 class="page-title">Bookmarks &amp; Reading Lists</h1>
       <p class="page-sub">Your saved documents, custom reading lists, and reading progress stored locally on this device.</p>
     </div>
-    <a class="btn btn-sm" href="/">&larr; Back to Library</a>
   </div>
 
   {% if let Some(profile) = current %}

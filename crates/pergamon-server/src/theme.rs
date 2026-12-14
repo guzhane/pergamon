@@ -12,6 +12,12 @@ pub const THEME_COOKIE_NAME: &str = "pergamon_theme";
 /// Archival stylesheet, embedded at compile time and served at `/static/archival.css`.
 pub const ARCHIVAL_CSS: &str = include_str!("../static/archival.css");
 
+/// Cache-busting token appended to the stylesheet URL (`/static/archival.css?v=...`).
+///
+/// The stylesheet is served with a day-long `Cache-Control`, so without a versioned URL an
+/// upgraded server would render new markup against a browser's stale copy of the old CSS.
+pub const ASSET_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Pergamon Doric column brand mark, embedded at compile time and served at `/static/logo.svg`.
 pub const LOGO_SVG: &str = include_str!("../static/logo.svg");
 
@@ -238,6 +244,69 @@ mod tests {
         assert!(ARCHIVAL_CSS.contains("body.theme-light"));
         assert!(ARCHIVAL_CSS.contains("body.theme-dark"));
         assert!(ARCHIVAL_CSS.contains("body.theme-eink"));
+    }
+
+    #[test]
+    fn archival_css_defines_shared_layout_width_tokens() {
+        for token in ["--page-max:", "--measure:", "--text-max:"] {
+            assert!(ARCHIVAL_CSS.contains(token), "missing layout token {token}");
+        }
+        // The top bar and every page shell must share one outer width so edges line up.
+        for selector in [".topbar-inner {", ".wrap {", ".ws-shell {"] {
+            let start = ARCHIVAL_CSS
+                .find(selector)
+                .unwrap_or_else(|| panic!("missing rule {selector}"));
+            let rule = &ARCHIVAL_CSS[start..];
+            let rule = &rule[..rule.find('}').expect("unterminated rule")];
+            assert!(
+                rule.contains("max-width: var(--page-max);"),
+                "{selector} must use --page-max"
+            );
+        }
+    }
+
+    #[test]
+    fn page_templates_do_not_hardcode_shell_widths() {
+        // Page-local <style> blocks must size their outer shell from the shared token.
+        for (name, template) in [
+            ("keeper.html", include_str!("../templates/keeper.html")),
+            ("video.html", include_str!("../templates/video.html")),
+        ] {
+            assert!(
+                template.contains("max-width: var(--page-max);"),
+                "{name} shell must use --page-max"
+            );
+            for legacy in [
+                "max-width: 1080px",
+                "max-width: 1180px",
+                "max-width: 1320px",
+            ] {
+                assert!(!template.contains(legacy), "{name} hardcodes {legacy}");
+            }
+        }
+    }
+
+    #[test]
+    fn base_layout_keeps_primary_nav_short_and_versions_stylesheet() {
+        let base = include_str!("../templates/base.html");
+        assert!(base.contains("/static/archival.css?v={{ crate::theme::ASSET_VERSION }}"));
+        assert!(!ASSET_VERSION.is_empty());
+
+        let nav_start = base
+            .find("<nav class=\"nav-desktop\"")
+            .expect("primary nav");
+        let nav = &base[nav_start..];
+        let nav = &nav[..nav.find("</nav>").expect("primary nav end")];
+        for href in ["href=\"/\"", "href=\"/wiki\"", "href=\"/maps\""] {
+            assert!(nav.contains(href), "primary nav missing {href}");
+        }
+        // Utility destinations live in the menu, not the top bar.
+        for href in ["href=\"/upload\"", "href=\"/admin\""] {
+            assert!(!nav.contains(href), "primary nav should not link {href}");
+            assert!(base.contains(href), "menu must still link {href}");
+        }
+        // The collapsed (mobile) menu repeats the primary destinations.
+        assert!(base.contains("class=\"menu-nav-mobile\""));
     }
 
     #[test]

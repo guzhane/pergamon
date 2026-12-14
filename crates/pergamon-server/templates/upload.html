@@ -7,12 +7,17 @@
 
 {% block content %}
 <div class="wrap">
+  <nav class="breadcrumb" aria-label="Breadcrumb">
+    <a href="/">Library</a>
+    <span>/</span>
+    <span>Uploads</span>
+  </nav>
+
   <div class="page-head">
     <div>
       <h1 class="page-title">Upload Local Files</h1>
       <p class="page-sub">Import Markdown, HTML, text, PDF, EPUB, images, or MP4 clips onto this device. Files are content-addressed with BLAKE3 and indexed locally.</p>
     </div>
-    <a class="btn btn-sm" href="/">&larr; Back to Library</a>
   </div>
 
   {% if let Some(err) = error %}

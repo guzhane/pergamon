@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Unified page layout & navigation (PGM-310)**: The top bar and every page now share one outer width (`--page-max`), the global search box is centred, and the primary nav is trimmed to Library / Field Notes / Maps (+ Keeper) with Upload and System moved into the menu. Every non-home page uses the same breadcrumb + header + actions pattern (the scattered "Back to Library" buttons are gone), and single-column list and form pages cap their line length.
+
+### Fixed
+- **Top bar on phones**: Below 720px the nav links no longer overflow and squeeze the search box to nothing; they collapse into a labelled "Menu" button that works without JavaScript.
+- **Stale styles after upgrade**: The stylesheet URL is now versioned, so browsers stop using a day-old cached copy against new markup.
+- **Missing active nav state** on the Maps and field-note history pages.
+
 ### Added
 - **Unified `.perg` archival format & compression engine**: SQLite v1 schema (`application_id = "PERG"`), topic-sorted solid Zstd/LZMA2 blocks, domain Zstd dictionary training, contentless FTS5 search, BLAKE3 content-addressed blobs and chunk integrity (`pergamon verify`), tiered compression profiles (`fast`, `compact`, `archive`), automatic random-access 64 KiB Zstd-paged SQLite VFS container (`PERGZDB1`), in-place repacker (`pergamon repack`), and 50-year recovery export (`pergamon export-sqlite`).
 - **Pack builders (`pergamon build`)**: `folder` (Markdown/HTML/PDF), `gutenberg` (EPUB/HTML), `wikipedia` (native OpenZIM & MediaWiki XML dumps), `manuals` (OCR + FlateDecode PDFs + diagrams), `stackexchange` (streaming XML dumps), `video` (curated MP4 + searchable VTT transcripts), and `maps` (PMTiles v3 + offline gazetteer), plus `scripts/download_corpus.sh` for building a full Stronghold corpus.
