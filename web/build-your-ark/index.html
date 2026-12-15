@@ -1,373 +1,278 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Build Your Ark — Pergamon Offline Library Configurator</title>
-  <meta name="description" content="Configure a custom offline Pergamon civilization library Ark: choose hardware, storage budget, 10 Civilization Pillars, offline maps, languages, and local Library Keeper AI.">
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120' fill='none'%3E%3Cpath fill='%231C1917' fill-rule='evenodd' d='M 16 8 H 60 A 40 40 0 0 1 76 84.66 V 46.5 H 44 V 100 L 32 112 H 16 Z M 36 24 H 84 V 32 H 36 Z M 39 36 H 81 L 76 42.5 H 44 Z'/%3E%3Cpath fill='%231C1917' d='M 50 93 L 50 55.5 A 3.5 3.5 0 0 1 57 55.5 L 57 87.5 Z M 63 85 L 63 55.5 A 3.5 3.5 0 0 1 70 55.5 L 70 85 Z'/%3E%3C/svg%3E">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Build your ark: Pergamon</title>
+  <meta name="description" content="Configure a 256 GB, 512 GB, or 1 TB offline Pergamon library in one click, or customize your region, language, and knowledge packs with live size estimates.">
+  <meta property="og:title" content="Build your ark: Pergamon">
+  <meta property="og:description" content="Configure a 256 GB, 512 GB, or 1 TB offline Pergamon library in one click, or customize your region, language, and knowledge packs.">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Pergamon">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Crect width='120' height='120' rx='24' fill='%23181818'/%3E%3Cpath fill='%23FFFFFF' fill-rule='evenodd' d='M 16 8 H 60 A 40 40 0 0 1 76 84.66 V 46.5 H 44 V 100 L 32 112 H 16 Z M 36 24 H 84 V 32 H 36 Z M 39 36 H 81 L 76 42.5 H 44 Z'/%3E%3Cpath fill='%23FFFFFF' d='M 50 93 L 50 55.5 A 3.5 3.5 0 0 1 57 55.5 L 57 87.5 Z M 63 85 L 63 55.5 A 3.5 3.5 0 0 1 70 55.5 L 70 85 Z'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500&family=Geist+Mono:wght@400;500&display=swap">
+  <script>document.documentElement.classList.add('js');</script>
+  <link rel="stylesheet" href="../design-system/tokens.css">
+  <link rel="stylesheet" href="../design-system/components.css">
   <link rel="stylesheet" href="styles.css">
 </head>
-<body class="theme-light">
-  <header class="topbar">
-    <div class="topbar-inner">
-      <a class="brand" href="#top" title="Pergamon — Build Your Ark">
-        <svg class="brand-mark" viewBox="0 0 120 120" fill="none" aria-hidden="true">
-          <path fill="currentColor" fill-rule="evenodd" d="M 16 8 H 60 A 40 40 0 0 1 76 84.66 V 46.5 H 44 V 100 L 32 112 H 16 Z M 36 24 H 84 V 32 H 36 Z M 39 36 H 81 L 76 42.5 H 44 Z"/>
-          <path fill="currentColor" d="M 50 93 L 50 55.5 A 3.5 3.5 0 0 1 57 55.5 L 57 87.5 Z M 63 85 L 63 55.5 A 3.5 3.5 0 0 1 70 55.5 L 70 85 Z"/>
-        </svg>
-        <span class="brand-name">Pergamon</span>
-        <span class="brand-badge">Build Your Ark</span>
-      </a>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
 
-      <div class="topbar-right">
-        <div class="theme-switcher" role="group" aria-label="Reading theme">
-          <button type="button" class="theme-btn is-active" data-theme="light" aria-pressed="true">Archival</button>
-          <button type="button" class="theme-btn" data-theme="dark" aria-pressed="false">Night</button>
-          <button type="button" class="theme-btn" data-theme="eink" aria-pressed="false">E-Ink</button>
-        </div>
-        <a class="btn btn-sm btn-primary" href="#ark-outputs">Export Manifest</a>
+  <header class="band-inverse" id="top">
+    <div class="wrap">
+      <div class="site-head">
+        <a class="head-brand" href="../landing/index.html">
+          <svg width="24" height="24" viewBox="0 0 120 120" fill="none" aria-hidden="true">
+            <path fill="currentColor" fill-rule="evenodd" d="M 16 8 H 60 A 40 40 0 0 1 76 84.66 V 46.5 H 44 V 100 L 32 112 H 16 Z M 36 24 H 84 V 32 H 36 Z M 39 36 H 81 L 76 42.5 H 44 Z"/>
+            <path fill="currentColor" d="M 50 93 L 50 55.5 A 3.5 3.5 0 0 1 57 55.5 L 57 87.5 Z M 63 85 L 63 55.5 A 3.5 3.5 0 0 1 70 55.5 L 70 85 Z"/>
+          </svg>
+          <span>Pergamon</span>
+        </a>
+
+        <nav class="head-nav" aria-label="Primary">
+          <a class="head-link" href="../landing/index.html#why">Why</a>
+          <a class="head-link" href="../landing/index.html#setup">Setup</a>
+          <a class="head-link" href="../landing/index.html#faq">FAQ</a>
+          <!-- Swap for final repository URL when ready -->
+          <a class="head-link" href="https://github.com/pergamon-library/pergamon" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a class="btn btn-sm btn-primary" href="index.html" aria-current="page">Build your ark</a>
+        </nav>
+
+        <button type="button" class="menu-trigger" id="menu-trigger" aria-expanded="false" aria-controls="menu-drawer">
+          Menu
+        </button>
       </div>
+
+      <nav class="menu-drawer" id="menu-drawer" aria-label="Mobile" hidden>
+        <a class="head-link" href="../landing/index.html#why">Why</a>
+        <a class="head-link" href="../landing/index.html#setup">Setup</a>
+        <a class="head-link" href="../landing/index.html#faq">FAQ</a>
+        <!-- Swap for final repository URL when ready -->
+        <a class="head-link" href="https://github.com/pergamon-library/pergamon" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="btn btn-primary" href="index.html" aria-current="page">Build your ark</a>
+      </nav>
     </div>
   </header>
 
-  <section id="capacity-bar" class="capacity-bar-shell" aria-label="Live storage capacity meter">
-    <div class="capacity-bar-inner">
-      <div class="capacity-top">
-        <div class="capacity-headline">
-          <span class="capacity-title">Ark Storage</span>
-          <span id="cap-total-text" class="capacity-total">0 GB / 500 GB</span>
+  <main id="main">
+    <section class="ark-hero band-inverse">
+      <div class="wrap ark-hero-stack">
+        <div class="split-5-7 ark-hero-grid">
+          <div class="ark-hero-copy">
+            <h1>Build your ark</h1>
+            <p class="ark-hero-lead">Pick a drive size and download with our defaults in one click, or adjust your location, language, and packs below.</p>
+            <div class="ark-hero-actions">
+              <button type="button" class="btn btn-primary" id="btn-hero-download">Download with defaults</button>
+              <a class="text-link" href="#customize">Customize selections</a>
+            </div>
+          </div>
+
+          <aside class="ark-hero-card" aria-label="Selected archive summary">
+            <div class="ark-hero-card-top">
+              <span class="ark-kicker mono" id="hero-build-kicker">256 GB default ark</span>
+              <span class="ark-fit-tag mono" id="hero-fit-badge">Fits 256 GB drive</span>
+            </div>
+            <div class="ark-hero-size mono" id="hero-size">145.4 GB</div>
+            <dl class="spec-list">
+              <div class="spec-row">
+                <dt>Location</dt>
+                <dd id="hero-regions">World, North America</dd>
+              </div>
+              <div class="spec-row">
+                <dt>Language</dt>
+                <dd id="hero-langs">English</dd>
+              </div>
+              <div class="spec-row">
+                <dt>Knowledge packs</dt>
+                <dd id="hero-packs">21 of 21 selected</dd>
+              </div>
+            </dl>
+          </aside>
         </div>
-        <span id="cap-status-badge" class="capacity-status" role="status" aria-live="polite">Fits budget</span>
+
+        <div class="ark-builds" role="radiogroup" aria-label="Archive build size" id="builds-grid"></div>
       </div>
+    </section>
 
-      <div class="capacity-track" role="progressbar" id="cap-progressbar" aria-label="Storage budget usage" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-        <div id="seg-packs" class="capacity-seg seg-packs" style="width: 0%"></div>
-        <div id="seg-maps" class="capacity-seg seg-maps" style="width: 0%"></div>
-        <div id="seg-ai" class="capacity-seg seg-ai" style="width: 0%"></div>
-        <div id="seg-headroom" class="capacity-seg seg-headroom" style="width: 0%"></div>
-      </div>
-
-      <div class="capacity-legend">
-        <span class="legend-item">
-          <span class="legend-swatch seg-packs" aria-hidden="true"></span>
-          <span>Packs: <strong id="leg-packs" class="num">0 GB</strong></span>
-        </span>
-        <span class="legend-item">
-          <span class="legend-swatch seg-maps" aria-hidden="true"></span>
-          <span>Maps: <strong id="leg-maps" class="num">0 GB</strong></span>
-        </span>
-        <span class="legend-item">
-          <span class="legend-swatch seg-ai" aria-hidden="true"></span>
-          <span>AI Models: <strong id="leg-ai" class="num">0 GB</strong></span>
-        </span>
-        <span class="legend-item">
-          <span class="legend-swatch seg-headroom" aria-hidden="true"></span>
-          <span>Local Headroom: <strong id="leg-headroom" class="num">0 GB</strong></span>
-        </span>
-        <span id="leg-files" class="legend-files">0 files</span>
-      </div>
-    </div>
-  </section>
-
-  <main id="top">
-    <div class="wrap">
-      <div class="page-intro">
-        <div class="page-intro-copy">
-          <div class="eyebrow">
-            <span class="eyebrow-dot" aria-hidden="true"></span>
-            <span>Zero-CDN Static Configurator &middot; Works Offline</span>
-          </div>
-          <h1 class="page-title">Build Your Pergamon Ark</h1>
-          <p class="page-sub">
-            Tailor an offline civilization library to your hardware, drive size, geographic region, and local AI capacity. Export a verified <code>ark-manifest.toml</code> for <code>pergamon-get</code> and an optional Raspberry Pi <code>cloud-init.yaml</code> recipe.
-          </p>
-        </div>
-        <div class="intro-actions">
-          <button type="button" id="btn-reset" class="btn btn-sm">Reset Defaults</button>
-        </div>
-      </div>
-
-      <div class="catalog-sample-banner" role="note" aria-label="Sample pre-release catalog notice">
-        <div class="catalog-sample-badge">Sample Pre-Release Catalog</div>
-        <p class="catalog-sample-copy">
-          The bundled catalog entries use <strong>pre-release sample URLs and placeholder BLAKE3 digests</strong> for offline preview and sizing. Before deploying to real mirrors, use <code>pergamon publish</code> to generate a signed <code>catalog.toml</code> and <code>.torrent</code> bundle; pre-signed <code>ark-manifest.toml</code> presets verify with <code>pergamon-get --public-key</code>.
-        </p>
-      </div>
-
-      <nav class="stepper" id="wizard-stepper" aria-label="Ark configuration steps">
-        <button type="button" class="step-tab is-active" data-step="1" aria-current="step">
-          <span class="step-num">1</span>
-          <span class="step-meta">
-            <span class="step-name">Hardware</span>
-            <span id="stepper-val-1" class="step-value">Pi 3 (1 GB)</span>
-          </span>
-        </button>
-        <button type="button" class="step-tab" data-step="2">
-          <span class="step-num">2</span>
-          <span class="step-meta">
-            <span class="step-name">Storage Budget</span>
-            <span id="stepper-val-2" class="step-value">500 GB</span>
-          </span>
-        </button>
-        <button type="button" class="step-tab" data-step="3">
-          <span class="step-num">3</span>
-          <span class="step-meta">
-            <span class="step-name">Corpus &amp; Media</span>
-            <span id="stepper-val-3" class="step-value">Diagrams Only</span>
-          </span>
-        </button>
-        <button type="button" class="step-tab" data-step="4">
-          <span class="step-num">4</span>
-          <span class="step-meta">
-            <span class="step-name">Region &amp; Lang</span>
-            <span id="stepper-val-4" class="step-value">North America · en</span>
-          </span>
-        </button>
-        <button type="button" class="step-tab" data-step="5">
-          <span class="step-num">5</span>
-          <span class="step-meta">
-            <span class="step-name">Keeper AI</span>
-            <span id="stepper-val-5" class="step-value">Tier 1 · Qwen2.5-0.5B</span>
-          </span>
-        </button>
-      </nav>
-
-      <div class="wizard-card">
-        <!-- STEP 1: HARDWARE -->
-        <section id="step-1" class="step-panel" data-step-panel="1" aria-labelledby="step-1-heading">
-          <div class="panel-head">
-            <div>
-              <div class="panel-kicker">Step 1 of 5</div>
-              <h2 id="step-1-heading" class="panel-title">Choose Your Hardware</h2>
-              <p class="panel-desc">
-                Select the board or computer that will host your Ark. Pergamon automatically tunes binary architecture, SQLite cache caps, worker threads, and compatible Library Keeper AI models.
-              </p>
+    <section id="customize" class="band band-paper">
+      <div class="wrap split-4-8 ark-workspace">
+        <aside class="ark-sidebar" aria-label="Estimated download size">
+          <div class="cell-card ark-summary-card">
+            <div class="ark-summary-head">
+              <span class="ark-kicker mono">Estimated download</span>
+              <span class="ark-status-pill mono" id="summary-fit-pill" role="status" aria-live="polite">Fits 256 GB drive</span>
             </div>
-          </div>
 
-          <div id="hardware-grid" class="card-grid-3" role="radiogroup" aria-label="Target hardware"></div>
+            <div class="ark-size-figure mono" id="summary-size">145.4 GB</div>
+            <p class="ark-size-sub" id="summary-sub">Leaves room for local notes and index on a 256 GB drive.</p>
 
-          <div class="inline-form-grid">
-            <div class="field-group">
-              <label for="input-port" class="field-label">HTTP Server Port</label>
-              <input id="input-port" class="field-input mono" type="number" min="80" max="65535" value="8080">
-              <span class="field-help">Default 8080 (change e.g. 8090 for LAN co-existence).</span>
+            <div class="ark-meter" role="progressbar" id="size-progressbar" aria-label="Estimated size against 256 GB drive" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div class="ark-meter-seg ark-meter-packs" id="meter-packs" style="width: 0%"></div>
+              <div class="ark-meter-seg ark-meter-maps" id="meter-maps" style="width: 0%"></div>
+              <div class="ark-meter-seg ark-meter-langs" id="meter-langs" style="width: 0%"></div>
             </div>
-            <div class="field-group">
-              <label for="input-dest" class="field-label">Drive Mount Path</label>
-              <input id="input-dest" class="field-input mono" type="text" value="/mnt/pergamon">
-              <span class="field-help">Used in <code>pergamon-get</code> and <code>cloud-init.yaml</code>.</span>
+
+            <div class="ark-meter-legend mono">
+              <span><i class="ark-swatch ark-meter-packs" aria-hidden="true"></i>Packs</span>
+              <span><i class="ark-swatch ark-meter-maps" aria-hidden="true"></i>Maps</span>
+              <span><i class="ark-swatch ark-meter-langs" aria-hidden="true"></i>Languages</span>
             </div>
-            <div class="field-group">
-              <label for="input-hostname" class="field-label">Device Hostname (mDNS)</label>
-              <input id="input-hostname" class="field-input mono" type="text" value="pergamon">
-              <span class="field-help">Advertised on LAN as <code>&lt;hostname&gt;.local</code>.</span>
+
+            <dl class="spec-list">
+              <div class="spec-row">
+                <dt>Knowledge packs</dt>
+                <dd id="sum-packs">125.1 GB</dd>
+              </div>
+              <div class="spec-row">
+                <dt>Offline maps</dt>
+                <dd id="sum-maps">20.3 GB</dd>
+              </div>
+              <div class="spec-row">
+                <dt>Extra languages</dt>
+                <dd id="sum-langs">0 GB</dd>
+              </div>
+              <div class="spec-row">
+                <dt>Files</dt>
+                <dd id="sum-files">23 files</dd>
+              </div>
+            </dl>
+
+            <div class="ark-summary-actions">
+              <button type="button" class="btn btn-primary ark-btn-full" id="btn-sidebar-download">Download ark manifest</button>
+              <button type="button" class="btn btn-secondary btn-sm ark-btn-full" id="btn-reset-defaults" hidden>Reset to defaults</button>
             </div>
-          </div>
 
-          <div class="panel-footer">
-            <span class="pill" id="step-1-summary">Profile: pi3</span>
-            <button type="button" class="btn btn-primary" data-nav-step="2">Next: Storage Budget &rarr;</button>
+            <p class="ark-live-status mono" id="summary-status" role="status" aria-live="polite"></p>
           </div>
-        </section>
+        </aside>
 
-        <!-- STEP 2: STORAGE BUDGET -->
-        <section id="step-2" class="step-panel" data-step-panel="2" aria-labelledby="step-2-heading" hidden>
-          <div class="panel-head">
-            <div>
-              <div class="panel-kicker">Step 2 of 5</div>
-              <h2 id="step-2-heading" class="panel-title">Choose Your Storage Budget</h2>
-              <p class="panel-desc">
-                Pick the size of your microSD card, USB SSD, or archive drive. Pergamon reserves Local Headroom for <code>library.db</code>, field notes, community wiki revisions, and uploads.
-              </p>
+        <div class="ark-controls">
+          <div class="ark-group" aria-labelledby="heading-location">
+            <div class="ark-group-head">
+              <div>
+                <h2 id="heading-location" class="ark-group-title">Location</h2>
+                <p class="ark-group-lead">Choose your region for detailed offline street and terrain maps.</p>
+              </div>
             </div>
-            <button type="button" id="btn-match-budget-preset" class="btn btn-sm">Apply Recommended Corpus for Budget</button>
-          </div>
 
-          <div id="storage-grid" class="card-grid-5" role="radiogroup" aria-label="Storage budget"></div>
+            <div id="regions-grid" class="grid-3 ark-option-grid" role="group" aria-label="Regional offline maps"></div>
 
-          <div id="storage-feedback" class="notice-banner" style="margin-top: 18px;"></div>
-
-          <div class="panel-footer">
-            <button type="button" class="btn" data-nav-step="1">&larr; Back: Hardware</button>
-            <button type="button" class="btn btn-primary" data-nav-step="3">Next: Corpus &amp; Media &rarr;</button>
-          </div>
-        </section>
-
-        <!-- STEP 3: CORPUS PILLARS & MEDIA TIER -->
-        <section id="step-3" class="step-panel" data-step-panel="3" aria-labelledby="step-3-heading" hidden>
-          <div class="panel-head">
-            <div>
-              <div class="panel-kicker">Step 3 of 5</div>
-              <h2 id="step-3-heading" class="panel-title">Corpus Pillars &amp; Media Discipline</h2>
-              <p class="panel-desc">
-                Start from a curated preset or toggle individual packs across all 10 Civilization Pillars. Switch Media Tiers to balance ultra-compact schematics against identification photos and 480p instructional video.
-              </p>
-            </div>
-          </div>
-
-          <div class="section-heading">One-Click Presets</div>
-          <div id="presets-grid" class="card-grid-4"></div>
-
-          <div class="section-heading">Media Discipline Tier</div>
-          <div id="media-tier-grid" class="card-grid-3" role="radiogroup" aria-label="Media tier"></div>
-
-          <div class="toolbar-row">
-            <div class="section-heading" style="margin: 0;">All 10 Civilization Pillars</div>
-            <div class="toolbar-actions">
-              <button type="button" id="btn-select-all-packs" class="btn btn-sm">Select All Packs</button>
-              <button type="button" id="btn-select-essential-packs" class="btn btn-sm">Essential Only</button>
-              <button type="button" id="btn-clear-packs" class="btn btn-sm">Clear Packs</button>
-            </div>
-          </div>
-          <div id="pillars-grid" class="pillar-grid"></div>
-
-          <div class="panel-footer">
-            <button type="button" class="btn" data-nav-step="2">&larr; Back: Storage Budget</button>
-            <button type="button" class="btn btn-primary" data-nav-step="4">Next: Region &amp; Languages &rarr;</button>
-          </div>
-        </section>
-
-        <!-- STEP 4: REGION & LANGUAGES -->
-        <section id="step-4" class="step-panel" data-step-panel="4" aria-labelledby="step-4-heading" hidden>
-          <div class="panel-head">
-            <div>
-              <div class="panel-kicker">Step 4 of 5</div>
-              <h2 id="step-4-heading" class="panel-title">Offline Maps &amp; Languages</h2>
-              <p class="panel-desc">
-                Choose regional OpenStreetMap PMTiles (<code>.perg-map</code>) bundles with topographic contours, plus primary and secondary language editions for your community.
-              </p>
-            </div>
-          </div>
-
-          <div class="section-heading">Offline OSM Vector Maps (.perg-map)</div>
-          <div id="regions-grid" class="card-grid-3"></div>
-
-          <div class="section-heading">Primary &amp; Secondary Languages</div>
-          <div class="inline-form-grid" style="margin-top: 0; margin-bottom: 14px; grid-template-columns: minmax(0, 320px) 1fr;">
-            <div class="field-group">
-              <label for="select-primary-lang" class="field-label">Primary Language</label>
-              <select id="select-primary-lang" class="field-select"></select>
-              <span class="field-help">Listed first in <code>languages</code> and set as default UI/search locale.</span>
-            </div>
-            <div class="field-group">
-              <span class="field-label">Multilingual Pack Behavior</span>
-              <span class="field-help" style="font-size: 0.84rem; color: var(--ink-secondary); margin-top: 4px;">
-                English is included in the base corpus packs. Selecting additional languages adds a curated localized core pack (<code>pergamon-core-&lt;lang&gt;.perg</code>) scaled to your active Media Tier.
-              </span>
-            </div>
-          </div>
-
-          <div id="languages-grid" class="lang-grid"></div>
-
-          <div class="panel-footer">
-            <button type="button" class="btn" data-nav-step="3">&larr; Back: Corpus &amp; Media</button>
-            <button type="button" class="btn btn-primary" data-nav-step="5">Next: Library Keeper AI &rarr;</button>
-          </div>
-        </section>
-
-        <!-- STEP 5: LIBRARY KEEPER AI TIER -->
-        <section id="step-5" class="step-panel" data-step-panel="5" aria-labelledby="step-5-heading" hidden>
-          <div class="panel-head">
-            <div>
-              <div class="panel-kicker">Step 5 of 5</div>
-              <h2 id="step-5-heading" class="panel-title">Library Keeper AI Tier</h2>
-              <p class="panel-desc">
-                Choose an optional offline GGUF model grounded in your mounted packs via RAG + mandatory inline citations, or keep Tier 0 Pure Index for zero AI overhead.
-              </p>
-            </div>
-          </div>
-
-          <div id="keeper-hardware-banner" class="notice-banner">
-            <span id="keeper-hardware-note">Hardware recommendation</span>
-            <label class="filter-toggle">
-              <input type="checkbox" id="toggle-fit-only">
-              <span>Show only models that fit selected hardware</span>
+            <label class="ark-inline-check" id="world-overview-row">
+              <input type="checkbox" id="toggle-world-overview" checked>
+              <span class="ark-check-box" aria-hidden="true"></span>
+              <span class="ark-inline-check-text">Include World Overview Atlas</span>
+              <span class="ark-inline-check-size mono" id="world-overview-size">3.8 GB</span>
             </label>
           </div>
 
-          <div class="section-heading">Primary Library Keeper Model (Tier 0 &ndash; Tier 4)</div>
-          <div id="models-grid" class="card-grid-2" role="radiogroup" aria-label="Library Keeper model"></div>
+          <hr class="hairline">
 
-          <div class="section-heading">Optional Tier 4 Specialist Micro-Models</div>
-          <div id="specialists-grid" class="card-grid-3"></div>
+          <div class="ark-group" aria-labelledby="heading-language">
+            <div class="ark-group-head">
+              <div>
+                <h2 id="heading-language" class="ark-group-title">Language</h2>
+                <p class="ark-group-lead">English is included in the base archive. Add any additional language packs you need.</p>
+              </div>
+            </div>
 
-          <div class="inline-form-grid" style="grid-template-columns: repeat(2, minmax(0, 1fr));">
-            <div class="field-group">
-              <label for="input-keeper-endpoint" class="field-label">Keeper Sidecar Endpoint</label>
-              <input id="input-keeper-endpoint" class="field-input mono" type="text" value="http://127.0.0.1:11434">
-              <span class="field-help">Local <code>llama-server</code> or OpenAI-compatible LAN sidecar URL.</span>
-            </div>
-            <div class="field-group">
-              <span class="field-label">Safety &amp; Grounding Policy</span>
-              <span class="field-help" style="font-size: 0.84rem; color: var(--ink-secondary); margin-top: 4px;">
-                Every Keeper response is constrained to retrieved <code>.perg</code> passages with clickable citations and primary-source verification banners for life-critical topics.
-              </span>
-            </div>
+            <div id="languages-grid" class="grid-3 ark-option-grid" role="group" aria-label="Archive languages"></div>
           </div>
 
-          <div class="panel-footer">
-            <button type="button" class="btn" data-nav-step="4">&larr; Back: Region &amp; Languages</button>
-            <a class="btn btn-primary" href="#ark-outputs">Review &amp; Download Outputs &darr;</a>
+          <hr class="hairline">
+
+          <div class="ark-group" aria-labelledby="heading-packs">
+            <div class="ark-group-head">
+              <div>
+                <h2 id="heading-packs" class="ark-group-title">Knowledge packs</h2>
+                <p class="ark-group-lead">All ten pillars are included by default. Turn off anything you do not want, or open a pillar to trim individual packs.</p>
+              </div>
+              <div class="ark-pack-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-packs-all">Select all</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-packs-essential">Essentials only</button>
+              </div>
+            </div>
+
+            <div id="pillars-list" class="ark-pillar-list"></div>
           </div>
-        </section>
+        </div>
       </div>
+    </section>
 
-      <!-- TURNKEY OUTPUTS WORKSPACE -->
-      <section id="ark-outputs" class="output-card" aria-labelledby="outputs-heading">
-        <div class="output-head">
-          <div>
-            <div class="panel-kicker">Turnkey Outputs &middot; Live Preview</div>
-            <h2 id="outputs-heading" class="panel-title">Your Ready-to-Build Ark</h2>
-            <p class="panel-desc">
-              Download your self-verifying manifest and run <code>pergamon-get</code> to fetch via BitTorrent P2P + Archive.org WebSeed fallback with automatic BLAKE3 verification.
-            </p>
+    <section id="download" class="band band-vellum">
+      <div class="wrap split-5-7 ark-download-split">
+        <div class="band-intro">
+          <h2>Download your ark</h2>
+          <p class="band-lead">Save your manifest file, then run one command to download and verify every pack onto your drive.</p>
+
+          <div class="ark-download-actions">
+            <button type="button" class="btn btn-primary" id="btn-download-manifest">Download ark-manifest.toml</button>
+            <button type="button" class="btn btn-secondary" id="btn-copy-manifest">Copy manifest</button>
           </div>
-          <div id="copy-status" class="toast-live" role="status" aria-live="polite"></div>
+
+          <p class="ark-note">Official mirrors are not live yet. This configurator uses a preview catalog with sample URLs and placeholder BLAKE3 digests for sizing and testing.</p>
         </div>
 
-        <div id="summary-strip" class="summary-strip"></div>
+        <div class="ark-terminal-col">
+          <div class="setup-terminal">
+            <div class="setup-terminal-bar">
+              <span class="mono">pergamon-get · BLAKE3 verified</span>
+              <span class="cmd-status mono" id="cmd-copy-status" role="status" aria-live="polite"></span>
+            </div>
 
-        <div class="cli-box">
-          <div style="min-width: 0; flex: 1;">
-            <div class="cli-label">One-Line Resumable Downloader Command</div>
-            <code id="cli-command-text" class="cli-cmd">pergamon-get --manifest ark-manifest.toml --dest /mnt/pergamon --target-mount /mnt/pergamon</code>
+            <div class="cmd-bar">
+              <span class="cmd-prompt" aria-hidden="true">$</span>
+              <code class="cmd-code" id="cli-cmd">pergamon-get --manifest ark-manifest.toml --dest ./pergamon-ark</code>
+              <button type="button" class="cmd-copy" id="btn-copy-cmd">Copy</button>
+            </div>
+
+            <pre class="setup-output mono" id="cli-preview"></pre>
           </div>
-          <button type="button" id="btn-copy-cmd" class="btn btn-sm btn-primary">Copy Command</button>
-        </div>
 
-        <div class="output-tabs-bar">
-          <div class="output-tabs" role="tablist" aria-label="Generated configuration files">
-            <button type="button" class="output-tab is-active" role="tab" id="tab-manifest" aria-selected="true" data-output-tab="manifest">ark-manifest.toml</button>
-            <button type="button" class="output-tab" role="tab" id="tab-cloudinit" aria-selected="false" data-output-tab="cloudinit">Pi cloud-init.yaml</button>
+          <details class="disclosure ark-manifest-disclosure">
+            <summary>
+              <span>Inspect ark-manifest.toml</span>
+              <svg class="disclosure-chevron" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                <path d="m6 9 6 6 6-6"/>
+              </svg>
+            </summary>
+            <div class="disclosure-body">
+              <pre class="ark-code-preview mono" id="manifest-preview" tabindex="0"></pre>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <div class="closing-forest band-inverse">
+      <canvas class="ascii-canvas cta-horizon" id="cta-horizon" aria-hidden="true"></canvas>
+
+      <footer class="forest-footer">
+        <div class="wrap forest-footer-inner">
+          <div class="forest-footer-brand">
+            <a class="footer-logo-link" href="../landing/index.html" aria-label="Back to Pergamon">
+              <svg class="footer-logo-mark" width="56" height="56" viewBox="0 0 120 120" fill="none" aria-hidden="true">
+                <path fill="currentColor" fill-rule="evenodd" d="M 16 8 H 60 A 40 40 0 0 1 76 84.66 V 46.5 H 44 V 100 L 32 112 H 16 Z M 36 24 H 84 V 32 H 36 Z M 39 36 H 81 L 76 42.5 H 44 Z"/>
+                <path fill="currentColor" d="M 50 93 L 50 55.5 A 3.5 3.5 0 0 1 57 55.5 L 57 87.5 Z M 63 85 L 63 55.5 A 3.5 3.5 0 0 1 70 55.5 L 70 85 Z"/>
+              </svg>
+              <span class="footer-logo-wordmark">Pergamon</span>
+            </a>
+            <p class="footer-meta mono">Open source · AGPL v3</p>
           </div>
-          <div class="output-actions">
-            <button type="button" id="btn-copy-active" class="btn btn-sm">Copy File</button>
-            <button type="button" id="btn-download-manifest" class="btn btn-sm btn-primary">Download ark-manifest.toml</button>
-            <button type="button" id="btn-download-cloudinit" class="btn btn-sm">Download cloud-init.yaml</button>
-          </div>
-        </div>
 
-        <div id="cloud-init-options" class="cloud-init-options" hidden>
-          <label class="filter-toggle">
-            <input type="checkbox" id="toggle-kiosk">
-            <span>Enable local HDMI Kiosk mode</span>
-          </label>
-          <label class="filter-toggle">
-            <input type="checkbox" id="toggle-hotspot" checked>
-            <span>Enable fallback off-grid Wi-Fi hotspot (<code>PERGAMON-LIBRARY</code>)</span>
-          </label>
+          <nav class="forest-footer-links" aria-label="Footer">
+            <a class="text-link" href="../landing/index.html">Home</a>
+            <!-- Swap for final repository URL when ready -->
+            <a class="text-link" href="https://github.com/pergamon-library/pergamon" target="_blank" rel="noopener noreferrer">GitHub</a>
+            <a class="text-link" href="../landing/privacy.html">Privacy</a>
+            <a class="text-link" href="../landing/terms.html">Terms</a>
+          </nav>
         </div>
-
-        <pre id="code-preview" class="code-preview" tabindex="0"></pre>
-      </section>
+      </footer>
     </div>
   </main>
-
-  <footer class="site-footer">
-    <p>Pergamon &middot; Build Your Ark Static Configurator &middot; 100% self-contained &middot; Zero external CDN requests &middot; AGPL-3.0.</p>
-  </footer>
 
   <script src="app.js" defer></script>
 </body>
