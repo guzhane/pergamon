@@ -14,6 +14,8 @@ pub const DEFAULT_CONFIG_FILENAME: &str = "pergamon.toml";
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HardwareProfile {
+    #[serde(rename = "auto")]
+    Auto,
     PiZero,
     #[default]
     Pi3,
@@ -22,13 +24,98 @@ pub enum HardwareProfile {
     Desktop,
 }
 
+/// Hardware resources detected from the host operating system.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DetectedHardware {
+    pub mem_total_mib: u64,
+    pub cpu_count: usize,
+}
+
+/// Outcome of resolving `HardwareProfile::Auto` against host hardware.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AutoProfileResolution {
+    pub resolved_profile: HardwareProfile,
+    pub detected: Option<DetectedHardware>,
+    pub fell_back: bool,
+    pub capped_workers: Option<usize>,
+}
+
+/// Parses `MemTotal: <kB> kB` from Linux `/proc/meminfo` into whole MiB.
+#[must_use]
+pub fn parse_meminfo_total_mib(meminfo: &str) -> Option<u64> {
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb_str = rest.split_whitespace().next()?;
+            let kb = kb_str.parse::<u64>().ok()?;
+            return Some(kb / 1024);
+        }
+    }
+    None
+}
+
+/// Detects total system RAM (in MiB) and logical CPU count on Linux hosts.
+#[must_use]
+pub fn detect_hardware() -> Option<DetectedHardware> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mem_total_mib = parse_meminfo_total_mib(&meminfo)?;
+    let cpu_count = std::thread::available_parallelism()
+        .ok()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    Some(DetectedHardware {
+        mem_total_mib,
+        cpu_count,
+    })
+}
+
 impl HardwareProfile {
+    /// Selects a concrete hardware profile based on total physical RAM in MiB.
+    #[must_use]
+    pub const fn from_mem_mib(mem_mib: u64) -> Self {
+        if mem_mib < 768 {
+            Self::PiZero
+        } else if mem_mib < 2048 {
+            Self::Pi3
+        } else if mem_mib < 6144 {
+            Self::Pi4
+        } else if mem_mib < 12288 {
+            Self::Pi5
+        } else {
+            Self::Desktop
+        }
+    }
+
+    /// Resolves `HardwareProfile::Auto` using detected hardware, falling back to
+    /// `Pi3` when hardware detection is unavailable.
+    ///
+    /// Returns `(resolved_profile, fell_back)`.
+    #[must_use]
+    pub const fn resolve(self, hw: Option<DetectedHardware>) -> (Self, bool) {
+        match self {
+            Self::Auto => match hw {
+                Some(h) => (Self::from_mem_mib(h.mem_total_mib), false),
+                None => (Self::Pi3, true),
+            },
+            concrete => (concrete, false),
+        }
+    }
+
+    /// Systemd `(MemoryHigh, MemoryMax)` limits for this hardware profile.
+    #[must_use]
+    pub const fn memory_limits(self) -> (&'static str, &'static str) {
+        match self {
+            Self::PiZero | Self::Pi3 | Self::Auto => ("96M", "128M"),
+            Self::Pi4 => ("192M", "256M"),
+            Self::Pi5 | Self::Desktop => ("384M", "512M"),
+        }
+    }
+
     /// Default HTTP/worker thread count for this hardware profile.
     #[must_use]
     pub const fn worker_threads(self) -> usize {
         match self {
             Self::PiZero => 1,
-            Self::Pi3 => 2,
+            Self::Pi3 | Self::Auto => 2,
             Self::Pi4 | Self::Pi5 => 4,
             Self::Desktop => 8,
         }
@@ -39,7 +126,7 @@ impl HardwareProfile {
     pub const fn sqlite_cache_kb(self) -> usize {
         match self {
             Self::PiZero => 1024,
-            Self::Pi3 => 2048,
+            Self::Pi3 | Self::Auto => 2048,
             Self::Pi4 => 8192,
             Self::Pi5 => 16384,
             Self::Desktop => 32768,
@@ -51,7 +138,7 @@ impl HardwareProfile {
     pub const fn block_lru_mb(self) -> usize {
         match self {
             Self::PiZero => 2,
-            Self::Pi3 => 4,
+            Self::Pi3 | Self::Auto => 4,
             Self::Pi4 => 16,
             Self::Pi5 => 32,
             Self::Desktop => 64,
@@ -63,7 +150,7 @@ impl HardwareProfile {
     pub const fn max_open_packs(self) -> usize {
         match self {
             Self::PiZero => 6,
-            Self::Pi3 => 10,
+            Self::Pi3 | Self::Auto => 10,
             Self::Pi4 => 24,
             Self::Pi5 => 32,
             Self::Desktop => 64,
@@ -74,7 +161,7 @@ impl HardwareProfile {
     #[must_use]
     pub const fn default_keeper_tier(self) -> KeeperTier {
         match self {
-            Self::PiZero | Self::Pi3 => KeeperTier::Tier0,
+            Self::PiZero | Self::Pi3 | Self::Auto => KeeperTier::Tier0,
             Self::Pi4 => KeeperTier::Tier2,
             Self::Pi5 | Self::Desktop => KeeperTier::Tier3,
         }
@@ -84,6 +171,7 @@ impl HardwareProfile {
 impl fmt::Display for HardwareProfile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
+            Self::Auto => "auto",
             Self::PiZero => "pi-zero",
             Self::Pi3 => "pi3",
             Self::Pi4 => "pi4",
@@ -99,6 +187,7 @@ impl FromStr for HardwareProfile {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
             "pi-zero" => Ok(Self::PiZero),
             "pi3" => Ok(Self::Pi3),
             "pi4" => Ok(Self::Pi4),
@@ -166,7 +255,7 @@ pub enum ConfigError {
     #[error("failed to serialize TOML config: {0}")]
     TomlSerialize(#[from] toml::ser::Error),
 
-    #[error("unknown hardware profile '{0}' (expected pi-zero, pi3, pi4, pi5, or desktop)")]
+    #[error("unknown hardware profile '{0}' (expected auto, pi-zero, pi3, pi4, pi5, or desktop)")]
     InvalidProfile(String),
 
     #[error("invalid environment variable {name}='{value}': {reason}")]
@@ -437,6 +526,45 @@ impl Config {
         }
 
         Ok(())
+    }
+
+    /// Resolves `HardwareProfile::Auto` using caller-supplied hardware info.
+    ///
+    /// Returns `None` when `self.profile` is already a concrete profile.
+    pub fn resolve_auto_profile_with(
+        &mut self,
+        hw: Option<DetectedHardware>,
+    ) -> Option<AutoProfileResolution> {
+        if self.profile != HardwareProfile::Auto {
+            return None;
+        }
+        let (resolved_profile, fell_back) = self.profile.resolve(hw);
+        self.profile = resolved_profile;
+        let mut capped_workers = None;
+        if self.server.worker_threads.is_none()
+            && let Some(h) = hw
+            && h.cpu_count > 0
+        {
+            let workers = resolved_profile.worker_threads().min(h.cpu_count.max(1));
+            self.server.worker_threads = Some(workers);
+            capped_workers = Some(workers);
+        }
+        Some(AutoProfileResolution {
+            resolved_profile,
+            detected: hw,
+            fell_back,
+            capped_workers,
+        })
+    }
+
+    /// Resolves `HardwareProfile::Auto` using host hardware detection.
+    ///
+    /// Returns `None` when `self.profile` is already a concrete profile.
+    pub fn resolve_auto_profile(&mut self) -> Option<AutoProfileResolution> {
+        if self.profile != HardwareProfile::Auto {
+            return None;
+        }
+        self.resolve_auto_profile_with(detect_hardware())
     }
 
     /// Returns the effective worker thread count (explicit override or profile preset).
@@ -930,5 +1058,104 @@ timeout_secs = 90
             assert_eq!(KeeperTier::from_str(raw).expect("parse tier"), expected);
         }
         assert!(KeeperTier::from_str("tier9").is_err());
+    }
+
+    #[test]
+    fn hardware_profile_auto_roundtrip_default_and_memory_limits() {
+        assert_eq!(HardwareProfile::default(), HardwareProfile::Pi3);
+
+        let parsed = HardwareProfile::from_str("auto").expect("parse auto");
+        assert_eq!(parsed, HardwareProfile::Auto);
+        assert_eq!(parsed.to_string(), "auto");
+
+        // Safe fallback presets on Auto before resolution match Pi3
+        assert_eq!(HardwareProfile::Auto.worker_threads(), 2);
+        assert_eq!(HardwareProfile::Auto.sqlite_cache_kb(), 2048);
+        assert_eq!(HardwareProfile::Auto.block_lru_mb(), 4);
+        assert_eq!(HardwareProfile::Auto.max_open_packs(), 10);
+        assert_eq!(
+            HardwareProfile::Auto.default_keeper_tier(),
+            KeeperTier::Tier0
+        );
+
+        assert_eq!(HardwareProfile::PiZero.memory_limits(), ("96M", "128M"));
+        assert_eq!(HardwareProfile::Pi3.memory_limits(), ("96M", "128M"));
+        assert_eq!(HardwareProfile::Auto.memory_limits(), ("96M", "128M"));
+        assert_eq!(HardwareProfile::Pi4.memory_limits(), ("192M", "256M"));
+        assert_eq!(HardwareProfile::Pi5.memory_limits(), ("384M", "512M"));
+        assert_eq!(HardwareProfile::Desktop.memory_limits(), ("384M", "512M"));
+    }
+
+    #[test]
+    fn from_mem_mib_thresholds_and_meminfo_parser() {
+        let cases = [
+            (0, HardwareProfile::PiZero),
+            (767, HardwareProfile::PiZero),
+            (768, HardwareProfile::Pi3),
+            (2047, HardwareProfile::Pi3),
+            (2048, HardwareProfile::Pi4),
+            (6143, HardwareProfile::Pi4),
+            (6144, HardwareProfile::Pi5),
+            (12287, HardwareProfile::Pi5),
+            (12288, HardwareProfile::Desktop),
+            (16384, HardwareProfile::Desktop),
+        ];
+        for (mem_mib, expected) in cases {
+            assert_eq!(
+                HardwareProfile::from_mem_mib(mem_mib),
+                expected,
+                "mem_mib={mem_mib}"
+            );
+        }
+
+        let sample = "MemTotal:       16384000 kB\nMemFree:         1000000 kB\n";
+        assert_eq!(parse_meminfo_total_mib(sample), Some(16000));
+        assert_eq!(parse_meminfo_total_mib("MemFree: 1024 kB\n"), None);
+        assert_eq!(parse_meminfo_total_mib("MemTotal: bad kB\n"), None);
+    }
+
+    #[test]
+    fn resolve_auto_profile_cpu_cap_and_fallback() {
+        // 16 GiB RAM + 2 CPUs -> Desktop profile capped to 2 worker threads
+        let mut cfg = Config {
+            profile: HardwareProfile::Auto,
+            ..Config::default()
+        };
+        let hw = DetectedHardware {
+            mem_total_mib: 16384,
+            cpu_count: 2,
+        };
+        let res = cfg
+            .resolve_auto_profile_with(Some(hw))
+            .expect("auto profile should resolve");
+        assert_eq!(res.resolved_profile, HardwareProfile::Desktop);
+        assert_eq!(res.detected, Some(hw));
+        assert!(!res.fell_back);
+        assert_eq!(res.capped_workers, Some(2));
+        assert_eq!(cfg.profile, HardwareProfile::Desktop);
+        assert_eq!(cfg.effective_worker_threads(), 2);
+
+        // Fallback to Pi3 when hardware detection returns None
+        let mut fallback_cfg = Config {
+            profile: HardwareProfile::Auto,
+            ..Config::default()
+        };
+        let fb = fallback_cfg
+            .resolve_auto_profile_with(None)
+            .expect("auto profile should fall back");
+        assert_eq!(fb.resolved_profile, HardwareProfile::Pi3);
+        assert_eq!(fb.detected, None);
+        assert!(fb.fell_back);
+        assert_eq!(fb.capped_workers, None);
+        assert_eq!(fallback_cfg.profile, HardwareProfile::Pi3);
+        assert_eq!(fallback_cfg.effective_worker_threads(), 2);
+
+        // Concrete profile returns None and does not overwrite profile
+        let mut concrete_cfg = Config {
+            profile: HardwareProfile::Pi4,
+            ..Config::default()
+        };
+        assert!(concrete_cfg.resolve_auto_profile_with(Some(hw)).is_none());
+        assert_eq!(concrete_cfg.profile, HardwareProfile::Pi4);
     }
 }

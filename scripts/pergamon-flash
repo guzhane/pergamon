@@ -1,0 +1,742 @@
+#!/usr/bin/env bash
+# Pergamon Live USB Flasher, Cloner, and A/B OS Updater
+#
+# Modes:
+#   Flash new stick : --device <DEV> --image <pergamon-live.img.zst> [...]
+#   Clone stick     : --device <DEV> --clone-from <MOUNT_OR_DEV> [--with-data]
+#   A/B OS update   : --device <DEV> --update-os <pergamon-live.img.zst>
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+ASSETS_DIR="${REPO_ROOT}/deploy/live/assets"
+DOWNLOAD_CORPUS="${SCRIPT_DIR}/download_corpus.sh"
+
+MODE=""
+DEVICE=""
+IMAGE_PATH=""
+CORPUS_FROM=""
+PRESET=""
+SCRATCH_DIR=""
+COUNTRY=""
+LANG_CODE=""
+BINS_DIR=""
+MIN_SCRATCH_GIB=180
+CLONE_FROM=""
+WITH_DATA=0
+UPDATE_OS_IMAGE=""
+DRY_RUN=0
+YES_I_KNOW=0
+
+SUPPORTED_TARGETS=(
+  "x86_64-unknown-linux-musl"
+  "aarch64-unknown-linux-musl"
+  "armv7-unknown-linux-musleabihf"
+)
+
+usage() {
+  cat <<'EOF'
+Usage:
+  pergamon-flash --device <DEV> --image <pergamon-live.img.zst> [OPTIONS]
+  pergamon-flash --device <DEV> --clone-from <MOUNT_OR_DEV> [--with-data] [OPTIONS]
+  pergamon-flash --device <DEV> --update-os <pergamon-live.img.zst> [OPTIONS]
+
+Modes (mutually exclusive):
+  --image <PATH>              Flash a new Live USB from a compressed .img.zst
+  --clone-from <MOUNT_OR_DEV> Clone an existing stick offline (excludes data/live/pergamon.toml)
+  --update-os <PATH>          A/B OS-only update on PERG-EFI/PERG-SYS (never touches PERGAMON)
+
+Flash options:
+  --corpus-from <DIR>         Copy existing packs/ and models/ from <DIR>
+  --preset 256gb              Build corpus using scripts/download_corpus.sh --preset 256gb
+  --scratch <HOST_DIR>        Host scratch directory for --preset 256gb (required for --preset)
+  --country <XX>              Country code passed through to download_corpus.sh
+  --lang <CODE>               Language code passed through to download_corpus.sh
+  --bins-dir <DIR>            Directory containing per-arch <target>/ binaries
+  --min-scratch-gib <N>       Minimum free GiB required on --scratch (default: 180)
+
+Clone options:
+  --with-data                 Include user data/ when cloning (still excludes data/live/pergamon.toml)
+
+Common options:
+  --device <DEV>              Target block device (required, e.g. /dev/sdb)
+  --dry-run                   Run all safety checks and print planned steps without modifying disks
+  --yes-i-know-what-i-am-doing Skip interactive typed confirmation prompt
+  -h, --help                  Show this help message
+EOF
+}
+
+log() {
+  printf '[pergamon-flash] %s\n' "$*"
+}
+
+die() {
+  printf '[pergamon-flash] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+set_mode() {
+  local new_mode="$1"
+  if [[ -n "${MODE}" && "${MODE}" != "${new_mode}" ]]; then
+    die "Cannot combine modes '${MODE}' and '${new_mode}'"
+  fi
+  MODE="${new_mode}"
+}
+
+parse_args() {
+  while (( $# > 0 )); do
+    case "$1" in
+      --device)
+        [[ $# -ge 2 ]] || die "--device requires a value"
+        DEVICE="$2"
+        shift 2
+        ;;
+      --device=*)
+        DEVICE="${1#*=}"
+        shift
+        ;;
+      --image)
+        [[ $# -ge 2 ]] || die "--image requires a value"
+        set_mode "flash"
+        IMAGE_PATH="$2"
+        shift 2
+        ;;
+      --image=*)
+        set_mode "flash"
+        IMAGE_PATH="${1#*=}"
+        shift
+        ;;
+      --corpus-from)
+        [[ $# -ge 2 ]] || die "--corpus-from requires a value"
+        CORPUS_FROM="$2"
+        shift 2
+        ;;
+      --corpus-from=*)
+        CORPUS_FROM="${1#*=}"
+        shift
+        ;;
+      --preset)
+        [[ $# -ge 2 ]] || die "--preset requires a value"
+        PRESET="$2"
+        shift 2
+        ;;
+      --preset=*)
+        PRESET="${1#*=}"
+        shift
+        ;;
+      --scratch)
+        [[ $# -ge 2 ]] || die "--scratch requires a value"
+        SCRATCH_DIR="$2"
+        shift 2
+        ;;
+      --scratch=*)
+        SCRATCH_DIR="${1#*=}"
+        shift
+        ;;
+      --country)
+        [[ $# -ge 2 ]] || die "--country requires a value"
+        COUNTRY="$2"
+        shift 2
+        ;;
+      --country=*)
+        COUNTRY="${1#*=}"
+        shift
+        ;;
+      --lang)
+        [[ $# -ge 2 ]] || die "--lang requires a value"
+        LANG_CODE="$2"
+        shift 2
+        ;;
+      --lang=*)
+        LANG_CODE="${1#*=}"
+        shift
+        ;;
+      --bins-dir)
+        [[ $# -ge 2 ]] || die "--bins-dir requires a value"
+        BINS_DIR="$2"
+        shift 2
+        ;;
+      --bins-dir=*)
+        BINS_DIR="${1#*=}"
+        shift
+        ;;
+      --min-scratch-gib)
+        [[ $# -ge 2 ]] || die "--min-scratch-gib requires a value"
+        MIN_SCRATCH_GIB="$2"
+        shift 2
+        ;;
+      --min-scratch-gib=*)
+        MIN_SCRATCH_GIB="${1#*=}"
+        shift
+        ;;
+      --clone-from)
+        [[ $# -ge 2 ]] || die "--clone-from requires a value"
+        set_mode "clone"
+        CLONE_FROM="$2"
+        shift 2
+        ;;
+      --clone-from=*)
+        set_mode "clone"
+        CLONE_FROM="${1#*=}"
+        shift
+        ;;
+      --with-data)
+        WITH_DATA=1
+        shift
+        ;;
+      --update-os)
+        [[ $# -ge 2 ]] || die "--update-os requires a value"
+        set_mode "update-os"
+        UPDATE_OS_IMAGE="$2"
+        shift 2
+        ;;
+      --update-os=*)
+        set_mode "update-os"
+        UPDATE_OS_IMAGE="${1#*=}"
+        shift
+        ;;
+      --dry-run)
+        DRY_RUN=1
+        shift
+        ;;
+      --yes-i-know-what-i-am-doing)
+        YES_I_KNOW=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        die "Unknown option: $1 (use --help for usage)"
+        ;;
+    esac
+  done
+
+  [[ -n "${DEVICE}" ]] || die "--device is required"
+  [[ -n "${MODE}" ]] || die "One of --image, --clone-from, or --update-os is required"
+
+  if [[ -n "${CORPUS_FROM}" && -n "${PRESET}" ]]; then
+    die "--corpus-from and --preset are mutually exclusive"
+  fi
+
+  if [[ -n "${PRESET}" && "${PRESET}" != "256gb" ]]; then
+    die "Unsupported --preset '${PRESET}': expected 256gb"
+  fi
+
+  if ! [[ "${MIN_SCRATCH_GIB}" =~ ^[0-9]+$ ]]; then
+    die "--min-scratch-gib must be a non-negative integer"
+  fi
+}
+
+part_path() {
+  local dev="$1"
+  local part_num="$2"
+  if [[ "${dev}" =~ [0-9]$ ]]; then
+    printf '%sp%s\n' "${dev}" "${part_num}"
+  else
+    printf '%s%s\n' "${dev}" "${part_num}"
+  fi
+}
+
+resolve_root_disk() {
+  if [[ -n "${PERGAMON_ROOT_DISK_OVERRIDE:-}" ]]; then
+    printf '%s\n' "${PERGAMON_ROOT_DISK_OVERRIDE}"
+    return 0
+  fi
+
+  local root_src pkname
+  root_src="$(findmnt -no SOURCE / 2>/dev/null || true)"
+  if [[ -z "${root_src}" ]]; then
+    printf '\n'
+    return 0
+  fi
+
+  pkname="$(lsblk -no PKNAME "${root_src}" 2>/dev/null | head -n1 | xargs || true)"
+  if [[ -n "${pkname}" ]]; then
+    printf '/dev/%s\n' "${pkname}"
+  else
+    printf '%s\n' "${root_src}"
+  fi
+}
+
+check_target_device_safety() {
+  if (( DRY_RUN == 0 )) && [[ ! -b "${DEVICE}" ]]; then
+    die "Target device '${DEVICE}' is not a block device"
+  fi
+
+  local root_disk
+  root_disk="$(resolve_root_disk)"
+  if [[ -n "${root_disk}" ]]; then
+    if [[ "${DEVICE}" == "${root_disk}" || "${DEVICE}" == "${root_disk}"* ]]; then
+      die "Refusing to operate on '${DEVICE}': matches running root disk '${root_disk}'"
+    fi
+
+    local dev_real root_real
+    dev_real="$(readlink -f "${DEVICE}" 2>/dev/null || printf '%s' "${DEVICE}")"
+    root_real="$(readlink -f "${root_disk}" 2>/dev/null || printf '%s' "${root_disk}")"
+    if [[ -n "${root_real}" && ( "${dev_real}" == "${root_real}" || "${dev_real}" == "${root_real}"* ) ]]; then
+      die "Refusing to operate on '${DEVICE}' (${dev_real}): matches running root disk '${root_real}'"
+    fi
+  fi
+}
+
+confirm_target_device() {
+  local model size
+  if [[ -n "${PERGAMON_DEV_MODEL_OVERRIDE+x}" ]]; then
+    model="${PERGAMON_DEV_MODEL_OVERRIDE}"
+  else
+    model="$(lsblk -dn -o MODEL "${DEVICE}" 2>/dev/null | xargs || true)"
+  fi
+  model="${model:-unknown}"
+
+  if [[ -n "${PERGAMON_DEV_SIZE_OVERRIDE+x}" ]]; then
+    size="${PERGAMON_DEV_SIZE_OVERRIDE}"
+  else
+    size="$(lsblk -dn -o SIZE "${DEVICE}" 2>/dev/null | xargs || true)"
+  fi
+  size="${size:-unknown}"
+
+  log "Target device details:"
+  log "  Device : ${DEVICE}"
+  log "  Model  : ${model}"
+  log "  Size   : ${size}"
+
+  if (( YES_I_KNOW == 1 )); then
+    return 0
+  fi
+
+  local expected="FLASH ${DEVICE} ${size}"
+  local reply=""
+  printf "Type '%s' to proceed: " "${expected}" >&2
+  if ! IFS= read -r reply; then
+    die "Aborted: no confirmation received"
+  fi
+  if [[ "${reply}" != "${expected}" ]]; then
+    die "Confirmation mismatch (expected '${expected}', got '${reply}')"
+  fi
+}
+
+nearest_existing_dir() {
+  local p="$1"
+  while [[ ! -e "${p}" && "${p}" != "/" ]]; do
+    p="$(dirname -- "${p}")"
+  done
+  printf '%s\n' "${p}"
+}
+
+check_scratch_safety() {
+  [[ -n "${SCRATCH_DIR}" ]] || die "--preset ${PRESET} requires --scratch <HOST_DIR> (never stage raw dumps on the stick)"
+
+  local check_path
+  check_path="$(nearest_existing_dir "${SCRATCH_DIR}")"
+
+  local scratch_src
+  scratch_src="$(findmnt -no SOURCE --target "${check_path}" 2>/dev/null || true)"
+  if [[ -n "${scratch_src}" && ( "${scratch_src}" == "${DEVICE}" || "${scratch_src}" == "${DEVICE}"* ) ]]; then
+    die "--scratch '${SCRATCH_DIR}' is located on target stick '${DEVICE}' (${scratch_src}); must be on host disk"
+  fi
+
+  local mnt
+  while IFS= read -r mnt; do
+    [[ -n "${mnt}" ]] || continue
+    if [[ "${SCRATCH_DIR}" == "${mnt}" || "${SCRATCH_DIR}" == "${mnt}/"* ]]; then
+      die "--scratch '${SCRATCH_DIR}' is inside target stick mountpoint '${mnt}'"
+    fi
+  done < <(lsblk -nr -o MOUNTPOINT "${DEVICE}" 2>/dev/null || true)
+
+  local free_gib
+  if [[ -n "${PERGAMON_SCRATCH_FREE_GIB_OVERRIDE:-}" ]]; then
+    free_gib="${PERGAMON_SCRATCH_FREE_GIB_OVERRIDE}"
+  else
+    free_gib="$(df -BG --output=avail "${check_path}" 2>/dev/null | tail -n1 | tr -dc '0-9')"
+  fi
+
+  [[ -n "${free_gib}" ]] || die "Unable to determine free space for --scratch '${SCRATCH_DIR}'"
+  if (( free_gib < MIN_SCRATCH_GIB )); then
+    die "Insufficient free space on --scratch '${SCRATCH_DIR}': ${free_gib} GiB available, need >= ${MIN_SCRATCH_GIB} GiB"
+  fi
+
+  log "Scratch check passed: ${SCRATCH_DIR} (${free_gib} GiB free >= ${MIN_SCRATCH_GIB} GiB)"
+}
+
+install_host_assets() {
+  local perg_mnt="$1"
+  mkdir -p "${perg_mnt}/bin" "${perg_mnt}/packs" "${perg_mnt}/models" "${perg_mnt}/data"
+
+  if [[ -n "${BINS_DIR}" ]]; then
+    local target
+    for target in "${SUPPORTED_TARGETS[@]}"; do
+      if [[ -d "${BINS_DIR}/${target}" ]]; then
+        mkdir -p "${perg_mnt}/bin/${target}"
+        cp -a "${BINS_DIR}/${target}/." "${perg_mnt}/bin/${target}/"
+      fi
+    done
+  fi
+
+  install -m 0755 "${ASSETS_DIR}/run.sh" "${perg_mnt}/bin/run.sh"
+  install -m 0644 "${ASSETS_DIR}/README.txt" "${perg_mnt}/README.txt"
+}
+
+verify_packs() {
+  local perg_mnt="$1"
+  local host_arch target verify_bin=""
+  host_arch="$(uname -m)"
+  case "${host_arch}" in
+    x86_64|amd64) target="x86_64-unknown-linux-musl" ;;
+    aarch64|arm64) target="aarch64-unknown-linux-musl" ;;
+    armv7l|armhf) target="armv7-unknown-linux-musleabihf" ;;
+    *) target="" ;;
+  esac
+
+  if [[ -n "${PERGAMON_BIN:-}" && -x "${PERGAMON_BIN}" ]]; then
+    verify_bin="${PERGAMON_BIN}"
+  elif [[ -n "${target}" && -x "${perg_mnt}/bin/${target}/pergamon" ]]; then
+    verify_bin="${perg_mnt}/bin/${target}/pergamon"
+  elif command -v pergamon >/dev/null 2>&1; then
+    verify_bin="$(command -v pergamon)"
+  fi
+
+  local -a packs=()
+  shopt -s nullglob
+  packs=("${perg_mnt}/packs/"*.perg)
+  shopt -u nullglob
+
+  if (( ${#packs[@]} == 0 )); then
+    log "No .perg packs found in ${perg_mnt}/packs; skipping pergamon verify."
+    return 0
+  fi
+
+  [[ -n "${verify_bin}" ]] || die "Cannot verify .perg packs: pergamon binary not found (set PERGAMON_BIN or provide --bins-dir)"
+
+  local pack
+  for pack in "${packs[@]}"; do
+    log "Verifying ${pack}..."
+    "${verify_bin}" verify "${pack}"
+  done
+}
+
+build_download_corpus_cmd() {
+  local dest_mnt="$1"
+  local -a cmd=("${DOWNLOAD_CORPUS}" --preset "${PRESET}" --dest "${dest_mnt}" --scratch "${SCRATCH_DIR}")
+  if [[ -n "${COUNTRY}" ]]; then
+    cmd+=(--country "${COUNTRY}")
+  fi
+  if [[ -n "${LANG_CODE}" ]]; then
+    cmd+=(--lang "${LANG_CODE}")
+  fi
+  printf '%s\n' "${cmd[@]}"
+}
+
+run_flash() {
+  if [[ -n "${PRESET}" ]]; then
+    check_scratch_safety
+  fi
+
+  if (( DRY_RUN == 1 )); then
+    cat <<EOF
+Pergamon Flash Plan (dry-run)
+  Mode:               flash
+  Target device:      ${DEVICE}
+  OS image:           ${IMAGE_PATH}
+  Partition layout:
+    p1 BIOS-BOOT      1 MiB (ef02)
+    p2 PERG-EFI       512 MiB FAT32 (ef00)
+    p3 PERG-SYS       2 GiB ext4
+    p4 PERGAMON       expanded to remainder of ${DEVICE} (ext4 -m 0, 0% reserved blocks)
+  Assets:
+    bin/<target>/     from ${BINS_DIR:-<none>}
+    bin/run.sh        from ${ASSETS_DIR}/run.sh
+    README.txt        from ${ASSETS_DIR}/README.txt
+EOF
+    if [[ -n "${CORPUS_FROM}" ]]; then
+      printf '  Corpus source:      copy packs/ and models/ from %s\n' "${CORPUS_FROM}"
+    elif [[ -n "${PRESET}" ]]; then
+      local -a dl_cmd=()
+      mapfile -t dl_cmd < <(build_download_corpus_cmd "<PERGAMON_MOUNT>")
+      printf '  Corpus preset:     '
+      printf ' %q' "${dl_cmd[@]}"
+      printf '\n'
+    else
+      printf '  Corpus:             none (empty packs/ and models/)\n'
+    fi
+    printf '  Verification:       pergamon verify across all .perg packs on PERGAMON\n'
+    return 0
+  fi
+
+  [[ -f "${IMAGE_PATH}" ]] || die "OS image not found: ${IMAGE_PATH}"
+  (( EUID == 0 )) || die "Flashing a block device requires root (or pass --dry-run)"
+
+  local cmd
+  for cmd in zstd dd sgdisk partprobe e2fsck resize2fs mkfs.ext4 mount umount; do
+    command -v "${cmd}" >/dev/null 2>&1 || die "Required tool not found: ${cmd}"
+  done
+
+  log "Writing OS image ${IMAGE_PATH} to ${DEVICE} (partitions 1-3: BIOS-BOOT, PERG-EFI, PERG-SYS)..."
+  zstd -dc "${IMAGE_PATH}" | dd of="${DEVICE}" bs=4M conv=fsync status=progress
+
+  partprobe "${DEVICE}" || true
+  udevadm settle 2>/dev/null || sleep 2
+
+  log "Expanding partition 4 (PERGAMON) to fill remaining space on ${DEVICE}..."
+  sgdisk -e "${DEVICE}"
+  sgdisk -d 4 -n 4:0:0 -t 4:8300 -c 4:"PERGAMON" "${DEVICE}"
+  partprobe "${DEVICE}" || true
+  udevadm settle 2>/dev/null || sleep 2
+
+  local p4
+  p4="$(part_path "${DEVICE}" 4)"
+  mkfs.ext4 -F -m 0 -L "PERGAMON" "${p4}"
+
+  local workdir perg_mnt
+  workdir="$(mktemp -d /tmp/pergamon-flash.XXXXXX)"
+  perg_mnt="${workdir}/pergamon"
+  mkdir -p "${perg_mnt}"
+  trap 'umount "${perg_mnt}" 2>/dev/null || true; rm -rf "${workdir}"' EXIT
+
+  mount "${p4}" "${perg_mnt}"
+  install_host_assets "${perg_mnt}"
+
+  if [[ -n "${CORPUS_FROM}" ]]; then
+    [[ -d "${CORPUS_FROM}" ]] || die "--corpus-from directory not found: ${CORPUS_FROM}"
+    if [[ -d "${CORPUS_FROM}/packs" ]]; then
+      cp -a "${CORPUS_FROM}/packs/." "${perg_mnt}/packs/"
+    fi
+    if [[ -d "${CORPUS_FROM}/models" ]]; then
+      cp -a "${CORPUS_FROM}/models/." "${perg_mnt}/models/"
+    fi
+  elif [[ -n "${PRESET}" ]]; then
+    local -a dl_cmd=()
+    mapfile -t dl_cmd < <(build_download_corpus_cmd "${perg_mnt}")
+    "${dl_cmd[@]}"
+  fi
+
+  verify_packs "${perg_mnt}"
+  sync
+  umount "${perg_mnt}"
+  log "Flash complete: ${DEVICE}"
+}
+
+run_clone() {
+  if (( DRY_RUN == 1 )); then
+    cat <<EOF
+Pergamon Clone Plan (dry-run)
+  Mode:               clone
+  Source:             ${CLONE_FROM}
+  Target device:      ${DEVICE}
+  OS partitions:      copy BIOS-BOOT, PERG-EFI, PERG-SYS from ${CLONE_FROM} to ${DEVICE}
+  PERGAMON partition: ext4 -m 0, label PERGAMON
+  Copied content:     packs/, models/, bin/, README.txt
+  Excluded:           data/live/pergamon.toml (fresh admin_token generated on first boot)
+EOF
+    if (( WITH_DATA == 1 )); then
+      printf '  User data/:         copied (--with-data), still excluding data/live/pergamon.toml\n'
+    else
+      printf '  User data/:         empty (pass --with-data to copy user data)\n'
+    fi
+    printf '  Verification:       pergamon verify across all .perg packs on PERGAMON\n'
+    return 0
+  fi
+
+  [[ -e "${CLONE_FROM}" ]] || die "Clone source not found: ${CLONE_FROM}"
+  (( EUID == 0 )) || die "Cloning to a block device requires root (or pass --dry-run)"
+
+  local src_dev="" src_perg_mnt="" cleanup_src_mnt=0
+  local workdir
+  workdir="$(mktemp -d /tmp/pergamon-clone.XXXXXX)"
+  local dst_perg_mnt="${workdir}/dst-pergamon"
+  mkdir -p "${dst_perg_mnt}"
+  trap 'umount "${dst_perg_mnt}" 2>/dev/null || true; if (( cleanup_src_mnt == 1 )); then umount "${src_perg_mnt}" 2>/dev/null || true; fi; rm -rf "${workdir}"' EXIT
+
+  if [[ -b "${CLONE_FROM}" ]]; then
+    src_dev="${CLONE_FROM}"
+    src_perg_mnt="${workdir}/src-pergamon"
+    mkdir -p "${src_perg_mnt}"
+    mount -o ro "$(part_path "${src_dev}" 4)" "${src_perg_mnt}"
+    cleanup_src_mnt=1
+  else
+    [[ -d "${CLONE_FROM}" ]] || die "--clone-from must be a mounted directory or block device: ${CLONE_FROM}"
+    src_perg_mnt="${CLONE_FROM}"
+    local mnt_src pkname
+    mnt_src="$(findmnt -no SOURCE --target "${CLONE_FROM}" 2>/dev/null || true)"
+    if [[ -n "${mnt_src}" ]]; then
+      pkname="$(lsblk -no PKNAME "${mnt_src}" 2>/dev/null | head -n1 | xargs || true)"
+      if [[ -n "${pkname}" ]]; then
+        src_dev="/dev/${pkname}"
+      fi
+    fi
+  fi
+
+  if [[ -n "${src_dev}" && -b "${src_dev}" ]]; then
+    log "Copying GPT and OS partitions (1-3: BIOS-BOOT, PERG-EFI, PERG-SYS) from ${src_dev} to ${DEVICE}..."
+    sgdisk --replicate="${DEVICE}" "${src_dev}"
+    sgdisk -G "${DEVICE}"
+    partprobe "${DEVICE}" || true
+    udevadm settle 2>/dev/null || sleep 2
+
+    local p
+    for p in 1 2 3; do
+      dd if="$(part_path "${src_dev}" "${p}")" of="$(part_path "${DEVICE}" "${p}")" bs=4M conv=fsync status=progress
+    done
+  else
+    die "Unable to resolve source block device from '${CLONE_FROM}' to copy OS partitions 1-3"
+  fi
+
+  local dst_p4
+  dst_p4="$(part_path "${DEVICE}" 4)"
+  mkfs.ext4 -F -m 0 -L "PERGAMON" "${dst_p4}"
+  mount "${dst_p4}" "${dst_perg_mnt}"
+
+  mkdir -p "${dst_perg_mnt}/packs" "${dst_perg_mnt}/models" "${dst_perg_mnt}/bin" "${dst_perg_mnt}/data"
+  local item
+  for item in packs models bin; do
+    if [[ -d "${src_perg_mnt}/${item}" ]]; then
+      cp -a "${src_perg_mnt}/${item}/." "${dst_perg_mnt}/${item}/"
+    fi
+  done
+  if [[ -f "${src_perg_mnt}/README.txt" ]]; then
+    cp -f "${src_perg_mnt}/README.txt" "${dst_perg_mnt}/README.txt"
+  else
+    install -m 0644 "${ASSETS_DIR}/README.txt" "${dst_perg_mnt}/README.txt"
+  fi
+
+  if (( WITH_DATA == 1 )) && [[ -d "${src_perg_mnt}/data" ]]; then
+    cp -a "${src_perg_mnt}/data/." "${dst_perg_mnt}/data/"
+  fi
+  rm -f "${dst_perg_mnt}/data/live/pergamon.toml"
+
+  verify_packs "${dst_perg_mnt}"
+  sync
+  umount "${dst_perg_mnt}"
+  if (( cleanup_src_mnt == 1 )); then
+    umount "${src_perg_mnt}"
+  fi
+  log "Clone complete: ${DEVICE}"
+}
+
+write_ab_grub_cfg() {
+  local cfg_path="$1"
+  local primary_slot="$2"
+  local fallback_slot="$3"
+  local primary_title="Pergamon Live USB (${primary_slot})"
+  local fallback_title="Pergamon Live USB (${fallback_slot} - Fallback)"
+
+  cat > "${cfg_path}" <<EOF
+set timeout=3
+set default=0
+
+menuentry "${primary_title}" --id ${primary_slot} {
+  search --no-floppy --label --set=sysroot PERG-SYS
+  linux /${primary_slot}/vmlinuz boot=live components quiet splash live-media-path=/live/${primary_slot} persistence=read-only
+  initrd /${primary_slot}/initrd.img
+}
+
+menuentry "${fallback_title}" --id ${fallback_slot} {
+  search --no-floppy --label --set=sysroot PERG-SYS
+  linux /${fallback_slot}/vmlinuz boot=live components quiet splash live-media-path=/live/${fallback_slot} persistence=read-only
+  initrd /${fallback_slot}/initrd.img
+}
+EOF
+}
+
+detect_active_slot() {
+  local grub_cfg="$1"
+  if [[ -f "${grub_cfg}" ]] && grep -qE 'live-media-path=/live/slot-b' "${grub_cfg}"; then
+    # Check which menuentry appears first (default=0)
+    local first_slot
+    first_slot="$(grep -oE 'live-media-path=/live/slot-[ab]' "${grub_cfg}" | head -n1 | sed 's|.*live/||')"
+    if [[ -n "${first_slot}" ]]; then
+      printf '%s\n' "${first_slot}"
+      return 0
+    fi
+  fi
+  printf 'slot-a\n'
+}
+
+run_update_os() {
+  if (( DRY_RUN == 1 )); then
+    local active_slot="slot-a"
+    local target_slot="slot-b"
+    cat <<EOF
+Pergamon A/B OS Update Plan (dry-run)
+  Mode:               update-os
+  Target device:      ${DEVICE}
+  OS image:           ${UPDATE_OS_IMAGE}
+  Active slot:        ${active_slot} (detected on PERG-EFI/PERG-SYS)
+  Target slot:        ${target_slot} (write squashfs to PERG-SYS:/live/${target_slot}/filesystem.squashfs and kernel/initrd to PERG-EFI:/${target_slot}/)
+  Fallback slot:      ${active_slot} (preserved in GRUB config as fallback entry)
+  Partition 4:        PERGAMON is untouched
+EOF
+    return 0
+  fi
+
+  [[ -f "${UPDATE_OS_IMAGE}" ]] || die "OS update image not found: ${UPDATE_OS_IMAGE}"
+  (( EUID == 0 )) || die "Updating OS partitions requires root (or pass --dry-run)"
+
+  local workdir
+  workdir="$(mktemp -d /tmp/pergamon-update-os.XXXXXX)"
+  local raw_img="${workdir}/update.img"
+  local src_efi="${workdir}/src-efi"
+  local src_sys="${workdir}/src-sys"
+  local dst_efi="${workdir}/dst-efi"
+  local dst_sys="${workdir}/dst-sys"
+  local src_loop=""
+
+  mkdir -p "${src_efi}" "${src_sys}" "${dst_efi}" "${dst_sys}"
+  trap 'umount "${src_efi}" "${src_sys}" "${dst_efi}" "${dst_sys}" 2>/dev/null || true; if [[ -n "${src_loop}" ]]; then losetup -d "${src_loop}" 2>/dev/null || true; fi; rm -rf "${workdir}"' EXIT
+
+  zstd -dc "${UPDATE_OS_IMAGE}" > "${raw_img}"
+  src_loop="$(losetup --find --show --partscan "${raw_img}")"
+
+  mount -o ro "${src_loop}p2" "${src_efi}"
+  mount -o ro "${src_loop}p3" "${src_sys}"
+  mount "$(part_path "${DEVICE}" 2)" "${dst_efi}"
+  mount "$(part_path "${DEVICE}" 3)" "${dst_sys}"
+
+  local active_slot target_slot
+  active_slot="$(detect_active_slot "${dst_efi}/boot/grub/grub.cfg")"
+  if [[ "${active_slot}" == "slot-a" ]]; then
+    target_slot="slot-b"
+  else
+    target_slot="slot-a"
+  fi
+
+  log "Active slot: ${active_slot}; updating inactive slot: ${target_slot} (PERGAMON partition untouched)..."
+
+  mkdir -p "${dst_efi}/${target_slot}" "${dst_sys}/live/${target_slot}"
+  cp -f "${src_efi}/slot-a/vmlinuz" "${dst_efi}/${target_slot}/vmlinuz"
+  cp -f "${src_efi}/slot-a/initrd.img" "${dst_efi}/${target_slot}/initrd.img"
+  cp -f "${src_sys}/live/slot-a/filesystem.squashfs" "${dst_sys}/live/${target_slot}/filesystem.squashfs"
+
+  write_ab_grub_cfg "${dst_efi}/boot/grub/grub.cfg" "${target_slot}" "${active_slot}"
+
+  sync
+  umount "${src_efi}" "${src_sys}" "${dst_efi}" "${dst_sys}"
+  losetup -d "${src_loop}"
+  src_loop=""
+  log "A/B OS update complete: booted slot=${target_slot}, fallback=${active_slot} (PERGAMON untouched)"
+}
+
+main() {
+  parse_args "$@"
+  check_target_device_safety
+  confirm_target_device
+
+  case "${MODE}" in
+    flash)
+      run_flash
+      ;;
+    clone)
+      run_clone
+      ;;
+    update-os)
+      run_update_os
+      ;;
+    *)
+      die "Internal error: unknown mode '${MODE}'"
+      ;;
+  esac
+}
+
+main "$@"

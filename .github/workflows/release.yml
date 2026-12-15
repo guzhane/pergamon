@@ -58,9 +58,109 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
+  build-llama-server:
+    name: build llama-server ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build
+
+      - uses: goto-bus-stop/setup-zig@v2
+
+      - name: Configure musl compiler wrappers
+        run: |
+          set -euo pipefail
+          bin_dir="${RUNNER_TEMP}/musl-bin"
+          mkdir -p "${bin_dir}"
+          for triple in x86_64-linux-musl aarch64-linux-musl; do
+            cat > "${bin_dir}/${triple}-gcc" <<EOF
+          #!/usr/bin/env bash
+          exec zig cc -target ${triple} "\$@"
+          EOF
+            cat > "${bin_dir}/${triple}-g++" <<EOF
+          #!/usr/bin/env bash
+          exec zig c++ -target ${triple} "\$@"
+          EOF
+            chmod +x "${bin_dir}/${triple}-gcc" "${bin_dir}/${triple}-g++"
+          done
+          echo "${bin_dir}" >> "${GITHUB_PATH}"
+
+      - name: Build portable llama-server
+        run: |
+          deploy/live/build-llama-server.sh \
+            --target "${{ matrix.target }}" \
+            --output "dist/llama-server-${{ matrix.target }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llama-server-${{ matrix.target }}
+          path: dist/llama-server-${{ matrix.target }}
+          if-no-files-found: error
+
+  build-live-image:
+    name: build live usb image
+    needs: [build, build-llama-server]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: pergamon-x86_64-unknown-linux-musl
+          path: artifacts/pergamon
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: llama-server-x86_64-unknown-linux-musl
+          path: artifacts/llama-server
+
+      - name: Install live-build and disk image tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            live-build \
+            zstd \
+            gdisk \
+            dosfstools \
+            e2fsprogs \
+            grub-pc-bin \
+            grub-efi-amd64-bin
+
+      - name: Build Live USB image
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/extracted dist
+          tar -xzf artifacts/pergamon/pergamon-"${REF_NAME}"-x86_64-unknown-linux-musl.tar.gz -C artifacts/extracted
+          pergamon_bin="artifacts/extracted/pergamon-${REF_NAME}-x86_64-unknown-linux-musl/pergamon"
+          llama_bin="artifacts/llama-server/llama-server-x86_64-unknown-linux-musl"
+          chmod +x "${pergamon_bin}" "${llama_bin}"
+          sudo deploy/live/build-live-image.sh \
+            --version "${REF_NAME}" \
+            --pergamon-bin "${pergamon_bin}" \
+            --llama-server-bin "${llama_bin}" \
+            --output "dist/pergamon-live-${REF_NAME}-x86_64.img.zst"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pergamon-live-x86_64
+          path: dist/pergamon-live-*.img.zst
+          if-no-files-found: error
+
   release:
     name: publish release
-    needs: build
+    needs: [build, build-llama-server, build-live-image]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -71,15 +171,153 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Generate SHA256SUMS.txt and BLAKE3SUMS.txt
         working-directory: dist
         run: |
           set -euo pipefail
-          sha256sum *.tar.gz > SHA256SUMS.txt
+          shopt -s nullglob
+          files=(*.tar.gz *.img.zst llama-server-*)
+          if (( ${#files[@]} == 0 )); then
+            echo "No release artifacts found in dist/" >&2
+            exit 1
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+          if command -v b3sum >/dev/null 2>&1; then
+            b3sum "${files[@]}" > BLAKE3SUMS.txt
+          else
+            python3 - "${files[@]}" > BLAKE3SUMS.txt <<'PY'
+          import struct
+          import sys
+
+          IV = [
+              0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+              0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+          ]
+          MSG_PERM = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+          CHUNK_START, CHUNK_END, PARENT, ROOT = 1, 2, 4, 8
+
+          def rotr(x, n):
+              return ((x >> n) | (x << (32 - n))) & 0xFFFFFFFF
+
+          def g(s, a, b, c, d, mx, my):
+              s[a] = (s[a] + s[b] + mx) & 0xFFFFFFFF
+              s[d] = rotr(s[d] ^ s[a], 16)
+              s[c] = (s[c] + s[d]) & 0xFFFFFFFF
+              s[b] = rotr(s[b] ^ s[c], 12)
+              s[a] = (s[a] + s[b] + my) & 0xFFFFFFFF
+              s[d] = rotr(s[d] ^ s[a], 8)
+              s[c] = (s[c] + s[d]) & 0xFFFFFFFF
+              s[b] = rotr(s[b] ^ s[c], 7)
+
+          def compress(cv, block, counter, block_len, flags):
+              m = list(struct.unpack("<16I", block.ljust(64, b"\x00")))
+              s = [
+                  cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+                  IV[0], IV[1], IV[2], IV[3],
+                  counter & 0xFFFFFFFF, (counter >> 32) & 0xFFFFFFFF, block_len, flags,
+              ]
+              for r in range(7):
+                  g(s, 0, 4, 8, 12, m[0], m[1]); g(s, 1, 5, 9, 13, m[2], m[3])
+                  g(s, 2, 6, 10, 14, m[4], m[5]); g(s, 3, 7, 11, 15, m[6], m[7])
+                  g(s, 0, 5, 10, 15, m[8], m[9]); g(s, 1, 6, 11, 12, m[10], m[11])
+                  g(s, 2, 7, 8, 13, m[12], m[13]); g(s, 3, 4, 9, 14, m[14], m[15])
+                  if r < 6:
+                      m = [m[i] for i in MSG_PERM]
+              return [(s[i] ^ s[i + 8]) & 0xFFFFFFFF for i in range(8)] + [
+                  (s[i + 8] ^ cv[i]) & 0xFFFFFFFF for i in range(8)
+              ]
+
+          def blake3_file(path):
+              stack = []
+              chunk_idx = 0
+              with open(path, "rb") as fh:
+                  first = fh.read(1024)
+                  if not first:
+                      out = compress(IV, b"", 0, 0, CHUNK_START | CHUNK_END | ROOT)
+                      return struct.pack("<8I", *out[:8]).hex()
+                  chunk = first
+                  while chunk:
+                      nxt = fh.read(1024)
+                      cv = list(IV)
+                      blocks = [chunk[i:i + 64] for i in range(0, len(chunk), 64)]
+                      for bi, blk in enumerate(blocks):
+                          flags = (CHUNK_START if bi == 0 else 0) | (CHUNK_END if bi == len(blocks) - 1 else 0)
+                          is_root = (not nxt) and (chunk_idx == 0) and (bi == len(blocks) - 1)
+                          if is_root:
+                              flags |= ROOT
+                          cv = compress(cv, blk, chunk_idx, len(blk), flags)[:8]
+                      total_chunks = chunk_idx + 1
+                      if not nxt and chunk_idx > 0:
+                          while len(stack) > 1:
+                              blk = struct.pack("<8I8I", *stack.pop(), *cv)
+                              cv = compress(IV, blk, 0, 64, PARENT)[:8]
+                          if stack:
+                              blk = struct.pack("<8I8I", *stack.pop(), *cv)
+                              cv = compress(IV, blk, 0, 64, PARENT | ROOT)[:8]
+                      elif nxt:
+                          while total_chunks & 1 == 0:
+                              left = stack.pop()
+                              blk = struct.pack("<8I8I", *left, *cv)
+                              cv = compress(IV, blk, 0, 64, PARENT)[:8]
+                              total_chunks >>= 1
+                          stack.append(cv)
+                      chunk_idx += 1
+                      chunk = nxt
+              return struct.pack("<8I", *cv).hex()
+
+          for path in sys.argv[1:]:
+              print(f"{blake3_file(path)}  {path}")
+          PY
+          fi
+          cat BLAKE3SUMS.txt
+
+      - name: Sign release artifacts with Ed25519 (if configured)
+        working-directory: dist
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          SIGNING_KEY: ${{ secrets.PERGAMON_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${SIGNING_KEY}" ]]; then
+            echo "PERGAMON_RELEASE_SIGNING_KEY not configured; skipping Ed25519 signing."
+            exit 0
+          fi
+          key_file="${RUNNER_TEMP}/pergamon-release-signing.key"
+          trap 'rm -f "${key_file}"' EXIT
+          if [[ "${SIGNING_KEY}" == *"BEGIN PRIVATE KEY"* ]]; then
+            printf '%s\n' "${SIGNING_KEY}" > "${key_file}"
+            keyform="PEM"
+          else
+            python3 - "${key_file}" <<'PY'
+          import os
+          import sys
+
+          raw = os.environ["SIGNING_KEY"].strip()
+          seed = bytes.fromhex(raw)
+          if len(seed) != 32:
+              raise SystemExit(f"Expected 32-byte hex Ed25519 seed, got {len(seed)} bytes")
+          # PKCS#8 v1 Ed25519 private key DER prefix (RFC 8410)
+          der = bytes.fromhex("302e020100300506032b657004220420") + seed
+          with open(sys.argv[1], "wb") as fh:
+              fh.write(der)
+          PY
+            keyform="DER"
+          fi
+          chmod 0600 "${key_file}"
+          for target in "pergamon-live-${REF_NAME}-x86_64.img.zst" "BLAKE3SUMS.txt"; do
+            if [[ -f "${target}" ]]; then
+              openssl pkeyutl -sign -inkey "${key_file}" -keyform "${keyform}" -rawin -in "${target}" -out "${target}.sig"
+            fi
+          done
 
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/*.tar.gz
+            dist/*.img.zst
+            dist/llama-server-*
             dist/SHA256SUMS.txt
+            dist/BLAKE3SUMS.txt
+            dist/*.sig

@@ -23,7 +23,7 @@ use crate::pack::reader::PackReader;
 use crate::pack::schema;
 use crate::pack::types::{
     BlobEncoding, BlockCodec, ContentFormat, DocType, DocumentInput, DocumentRecord, FtsDetail,
-    MAX_BLOB_RAW_BYTES, MAX_STORED_BLOB_BYTES, PackMetaInput, load_zstd_dicts_bounded,
+    IndexMode, MAX_BLOB_RAW_BYTES, MAX_STORED_BLOB_BYTES, PackMetaInput, load_zstd_dicts_bounded,
 };
 use crate::pack::writer::{PackWriter, SolidBlockConfig};
 use crate::pack::zdb::{self, DEFAULT_ZDB_CHUNK_SIZE, DEFAULT_ZDB_LEVEL};
@@ -86,6 +86,8 @@ pub struct RepackReport {
     pub codec: BlockCodec,
     /// FTS5 `detail` mode written to the repacked pack.
     pub fts_detail: FtsDetail,
+    /// Hybrid FTS5 indexing mode written to the repacked pack.
+    pub index_mode: IndexMode,
     /// Whether the output was wrapped in a `.perg.zdb` container.
     pub zdb: bool,
 }
@@ -226,10 +228,10 @@ pub fn repack_pack(input: &Path, output: &Path, options: &RepackOptions) -> Resu
         root_hash: meta.root_hash,
         codec: options.config.codec,
         fts_detail: options.config.fts_detail,
+        index_mode: options.config.index_mode,
         zdb: options.zdb,
     })
 }
-
 
 fn decompress_zstd(
     data: &[u8],
@@ -1663,6 +1665,103 @@ mod tests {
             fs::read(&output_path).expect("read sentinel"),
             sentinel,
             "existing output file must not be modified when repack fails"
+        );
+    }
+
+    #[test]
+    fn repack_transitions_full_keywords_metadata_full_cleanly() {
+        let dir = TempDirGuard::new("index_mode_transitions");
+        let (pack_path, _fixture) = build_fixture_pack(&dir.path, "field");
+
+        let verify_ok = |path: &Path, expected_mode: IndexMode| {
+            let report = verify_pack(path).expect("verify_pack");
+            assert!(
+                report.is_ok(),
+                "mode {expected_mode} verify_pack errors: {:?}",
+                report.errors
+            );
+            let conn = schema::open_readonly(path, 1024).expect("open_readonly");
+            let stored_mode: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM pack_meta WHERE key = 'index_mode'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .expect("query index_mode");
+            if expected_mode == IndexMode::Full {
+                assert_eq!(stored_mode, None);
+            } else {
+                assert_eq!(
+                    stored_mode.as_deref(),
+                    Some(expected_mode.to_string().as_str())
+                );
+            }
+        };
+
+        let kw_opts = RepackOptions {
+            config: SolidBlockConfig {
+                index_mode: IndexMode::Keywords,
+                ..SolidBlockConfig::default()
+            },
+            ..RepackOptions::default()
+        };
+        let r_kw = repack_pack(&pack_path, &pack_path, &kw_opts).expect("repack to Keywords");
+        assert_eq!(r_kw.index_mode, IndexMode::Keywords);
+        verify_ok(&pack_path, IndexMode::Keywords);
+
+        let kw_reader = PackReader::open(&pack_path, 1024, 4).expect("open Keywords pack");
+        assert!(
+            !kw_reader
+                .search_fts("gravel", 5)
+                .expect("search bold term")
+                .is_empty()
+        );
+        drop(kw_reader);
+
+        let meta_opts = RepackOptions {
+            config: SolidBlockConfig {
+                index_mode: IndexMode::Metadata,
+                ..SolidBlockConfig::default()
+            },
+            ..RepackOptions::default()
+        };
+        let r_meta = repack_pack(&pack_path, &pack_path, &meta_opts).expect("repack to Metadata");
+        assert_eq!(r_meta.index_mode, IndexMode::Metadata);
+        verify_ok(&pack_path, IndexMode::Metadata);
+
+        let meta_reader = PackReader::open(&pack_path, 1024, 4).expect("open Metadata pack");
+        assert!(
+            !meta_reader
+                .search_fts("Biosand", 5)
+                .expect("search heading")
+                .is_empty()
+        );
+        drop(meta_reader);
+
+        let full_opts = RepackOptions {
+            config: SolidBlockConfig {
+                index_mode: IndexMode::Full,
+                ..SolidBlockConfig::default()
+            },
+            ..RepackOptions::default()
+        };
+        let r_full = repack_pack(&pack_path, &pack_path, &full_opts).expect("repack back to Full");
+        assert_eq!(r_full.index_mode, IndexMode::Full);
+        verify_ok(&pack_path, IndexMode::Full);
+
+        let full_reader = PackReader::open(&pack_path, 1024, 4).expect("open Full pack");
+        assert!(
+            !full_reader
+                .search_fts("schmutzdecke", 5)
+                .expect("full body search restored")
+                .is_empty()
+        );
+        assert!(
+            full_reader
+                .search_fts("hidden_script_marker", 5)
+                .expect("script still excluded")
+                .is_empty()
         );
     }
 }

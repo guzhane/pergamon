@@ -1,0 +1,21 @@
+[Unit]
+Description=Check and Mount Pergamon Data Partition (LABEL=PERGAMON)
+DefaultDependencies=no
+After=systemd-udevd.service local-fs-pre.target
+Before=local-fs.target pergamon-first-boot.service pergamon.service pergamon-keeper.service
+Conflicts=umount.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# fsck -p exits 0 (no errors) or 1 (filesystem errors corrected); >=4 is unrecoverable.
+ExecStart=/bin/sh -c 'fsck -p LABEL=PERGAMON; rc=$?; if [ "$rc" -gt 1 ]; then echo "fsck failed with code $rc" >&2; exit "$rc"; fi'
+ExecStart=/bin/mkdir -p /mnt/pergamon
+ExecStart=/bin/mount -o noatime LABEL=PERGAMON /mnt/pergamon
+ExecStart=/usr/bin/install -d -m 0755 -o root -g 950 /mnt/pergamon/packs /mnt/pergamon/models
+ExecStart=/usr/bin/install -d -m 0755 -o 950 -g 950 /mnt/pergamon/data /mnt/pergamon/data/live
+ExecStart=/bin/chown -R 950:950 /mnt/pergamon/data
+ExecStop=/bin/umount /mnt/pergamon
+
+[Install]
+WantedBy=local-fs.target

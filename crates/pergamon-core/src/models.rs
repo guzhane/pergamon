@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::KeeperTier;
+use crate::config::{HardwareProfile, KeeperTier};
 use crate::error::{PergamonError, Result};
 
 /// 4-byte ASCII magic prefix for GGUF model files.
@@ -425,6 +425,118 @@ fn default_recommended_flags(filename: &str, tier: KeeperTier, role: ModelRole) 
     };
     let quoted = shell_quote_filename(filename);
     format!("llama-server -m {quoted} -c {ctx} -t {threads}{embed_flag}")
+}
+
+/// Fixed RAM reserve (in MiB) kept for the kernel, tmpfs overlay, cog, and server.
+pub const KEEPER_RAM_RESERVE_MIB: u64 = 1536;
+
+/// Effective Keeper AI plan selected for a hardware profile, RAM size, and local model set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveKeeperPlan {
+    pub tier: KeeperTier,
+    pub ram_budget_mib: u64,
+    pub chat_model: Option<DetectedModel>,
+    pub embed_model: Option<DetectedModel>,
+    pub reason: String,
+}
+
+/// Returns the effective RAM requirement (in MiB) for a detected GGUF model.
+#[must_use]
+pub fn effective_model_ram_mb(model: &DetectedModel) -> u64 {
+    if model.estimated_ram_mb > 0 {
+        model.estimated_ram_mb
+    } else {
+        (model.size_bytes / (1024 * 1024)).saturating_mul(12) / 10 + 128
+    }
+}
+
+/// Resolves the effective Keeper tier and best-fitting chat/embed models within the
+/// profile cap and available RAM budget (`mem_total_mib - KEEPER_RAM_RESERVE_MIB`).
+#[must_use]
+pub fn resolve_effective_keeper_tier(
+    profile: HardwareProfile,
+    mem_total_mib: u64,
+    models: &[DetectedModel],
+) -> EffectiveKeeperPlan {
+    let profile_cap = profile.default_keeper_tier();
+    let ram_budget_mib = mem_total_mib.saturating_sub(KEEPER_RAM_RESERVE_MIB);
+
+    if profile_cap == KeeperTier::Tier0 {
+        return EffectiveKeeperPlan {
+            tier: KeeperTier::Tier0,
+            ram_budget_mib,
+            chat_model: None,
+            embed_model: None,
+            reason: format!("profile '{profile}' caps Keeper at tier0"),
+        };
+    }
+
+    let best_chat = models
+        .iter()
+        .filter(|m| {
+            m.role == ModelRole::Chat
+                && m.tier > KeeperTier::Tier0
+                && m.tier <= profile_cap
+                && effective_model_ram_mb(m) <= ram_budget_mib
+        })
+        .max_by(|a, b| {
+            a.tier
+                .cmp(&b.tier)
+                .then_with(|| effective_model_ram_mb(a).cmp(&effective_model_ram_mb(b)))
+                .then_with(|| b.filename.cmp(&a.filename))
+        })
+        .cloned();
+
+    let Some(chat) = best_chat else {
+        let reason = if models.is_empty() {
+            "no local GGUF models found".to_owned()
+        } else {
+            format!(
+                "no chat model fits within {ram_budget_mib} MiB RAM budget and {profile_cap} profile cap"
+            )
+        };
+        return EffectiveKeeperPlan {
+            tier: KeeperTier::Tier0,
+            ram_budget_mib,
+            chat_model: None,
+            embed_model: None,
+            reason,
+        };
+    };
+
+    let chat_ram = effective_model_ram_mb(&chat);
+    let best_embed = models
+        .iter()
+        .filter(|m| {
+            m.role == ModelRole::Embed
+                && chat_ram.saturating_add(effective_model_ram_mb(m)) <= ram_budget_mib
+        })
+        .max_by(|a, b| {
+            effective_model_ram_mb(a)
+                .cmp(&effective_model_ram_mb(b))
+                .then_with(|| b.filename.cmp(&a.filename))
+        })
+        .cloned();
+
+    let tier = chat.tier.min(profile_cap);
+    let reason = match &best_embed {
+        Some(embed) => format!(
+            "selected {} ({}) + {} ({}) within {ram_budget_mib} MiB RAM budget",
+            chat.name, chat.tier, embed.name, embed.role
+        ),
+        None => format!(
+            "selected {} ({}) within {ram_budget_mib} MiB RAM budget",
+            chat.name, chat.tier
+        ),
+    };
+
+    EffectiveKeeperPlan {
+        tier,
+        ram_budget_mib,
+        chat_model: Some(chat),
+        embed_model: best_embed,
+        reason,
+    }
 }
 
 /// Kind of optional Tier 4 offline specialist service.
@@ -888,5 +1000,97 @@ expected_blake3 = "{model_a_hash}"
         let (digest, verified) = verify_model_blake3(&models[0]).expect("verify upper hash");
         assert_eq!(digest, blake3::hash(&payload).to_hex().to_string());
         assert_eq!(verified, Some(true));
+    }
+
+    fn make_test_model(
+        filename: &str,
+        role: ModelRole,
+        tier: KeeperTier,
+        estimated_ram_mb: u64,
+    ) -> DetectedModel {
+        DetectedModel {
+            filename: filename.to_owned(),
+            path: PathBuf::from(format!("/models/{filename}")),
+            name: filename.trim_end_matches(".gguf").to_owned(),
+            size_bytes: 1_000_000_000,
+            gguf_version: 3,
+            tensor_count: 100,
+            tier,
+            role,
+            estimated_ram_mb,
+            recommended_flags: String::new(),
+            expected_blake3: None,
+            verified: None,
+        }
+    }
+
+    #[test]
+    fn resolve_effective_keeper_tier_handles_budgets_caps_and_bundles() {
+        let compact_bundle = vec![
+            make_test_model(
+                "qwen2.5-1.5b-q4.gguf",
+                ModelRole::Chat,
+                KeeperTier::Tier2,
+                1600,
+            ),
+            make_test_model(
+                "bge-small-en.gguf",
+                ModelRole::Embed,
+                KeeperTier::Tier1,
+                200,
+            ),
+        ];
+
+        // 16 GB + compact bundle -> Tier 2 (capped by present model, not Tier 3)
+        let desktop_plan =
+            resolve_effective_keeper_tier(HardwareProfile::Desktop, 16384, &compact_bundle);
+        assert_eq!(desktop_plan.tier, KeeperTier::Tier2);
+        assert_eq!(desktop_plan.ram_budget_mib, 16384 - KEEPER_RAM_RESERVE_MIB);
+        assert_eq!(
+            desktop_plan
+                .chat_model
+                .as_ref()
+                .map(|m| m.filename.as_str()),
+            Some("qwen2.5-1.5b-q4.gguf")
+        );
+        assert_eq!(
+            desktop_plan
+                .embed_model
+                .as_ref()
+                .map(|m| m.filename.as_str()),
+            Some("bge-small-en.gguf")
+        );
+
+        // 2 GB -> Tier 0 (RAM budget 512 MiB < 1600 MiB)
+        let low_ram_plan =
+            resolve_effective_keeper_tier(HardwareProfile::Pi4, 2048, &compact_bundle);
+        assert_eq!(low_ram_plan.tier, KeeperTier::Tier0);
+        assert_eq!(low_ram_plan.ram_budget_mib, 512);
+        assert!(low_ram_plan.chat_model.is_none());
+        assert!(low_ram_plan.embed_model.is_none());
+
+        // 8 GB + compact bundle -> Tier 2 with both chat & embed selected
+        let pi5_plan = resolve_effective_keeper_tier(HardwareProfile::Pi5, 8192, &compact_bundle);
+        assert_eq!(pi5_plan.tier, KeeperTier::Tier2);
+        assert_eq!(
+            pi5_plan.chat_model.as_ref().map(|m| m.filename.as_str()),
+            Some("qwen2.5-1.5b-q4.gguf")
+        );
+        assert_eq!(
+            pi5_plan.embed_model.as_ref().map(|m| m.filename.as_str()),
+            Some("bge-small-en.gguf")
+        );
+
+        // Empty models -> Tier 0
+        let empty_plan = resolve_effective_keeper_tier(HardwareProfile::Desktop, 16384, &[]);
+        assert_eq!(empty_plan.tier, KeeperTier::Tier0);
+        assert!(empty_plan.chat_model.is_none());
+        assert!(empty_plan.embed_model.is_none());
+
+        // Pi3 profile even with 8 GB -> Tier 0 (capped by profile)
+        let pi3_plan = resolve_effective_keeper_tier(HardwareProfile::Pi3, 8192, &compact_bundle);
+        assert_eq!(pi3_plan.tier, KeeperTier::Tier0);
+        assert!(pi3_plan.chat_model.is_none());
+        assert!(pi3_plan.embed_model.is_none());
     }
 }

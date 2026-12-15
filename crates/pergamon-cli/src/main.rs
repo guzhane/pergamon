@@ -17,15 +17,20 @@ use pergamon_build::stackexchange::build_stackexchange_pack;
 use pergamon_build::video::build_video_pack;
 use pergamon_build::wikipedia::build_wikipedia_pack;
 use pergamon_build::zim::{ZimBuildOptions, build_zim_packs_sharded};
-use pergamon_core::config::{Config, HardwareProfile, KeeperTier};
+use pergamon_core::config::{
+    AutoProfileResolution, Config, HardwareProfile, KeeperTier, detect_hardware,
+};
 use pergamon_core::library::LibraryDb;
 use pergamon_core::library::sync::{ExportOptions, default_source_node, peek_delta_blake3_hex};
+use pergamon_core::models::{
+    DetectedModel, EffectiveKeeperPlan, resolve_effective_keeper_tier, scan_models_dir,
+};
 use pergamon_core::pack::cold::{ColdCodec, pack_cold, unpack_cold};
 use pergamon_core::pack::reader::PackReader;
 use pergamon_core::pack::repack::{RepackOptions, repack_pack};
 use pergamon_core::pack::schema as pack_schema;
 use pergamon_core::pack::types::{
-    BlockCodec, CompressionProfile, ContentFormat, DocumentRecord, FtsDetail, MediaTier,
+    BlockCodec, CompressionProfile, ContentFormat, DocumentRecord, FtsDetail, IndexMode, MediaTier,
     PackMetaInput, pack_stem_path,
 };
 use pergamon_core::pack::verify::verify_pack;
@@ -99,6 +104,8 @@ enum Commands {
     UnpackZdb(UnpackZdbArgs),
     /// Export any .perg pack (auto-optimized or plain SQLite) to a standard SQLite database file.
     ExportSqlite(ExportSqliteArgs),
+    /// Compute the effective Keeper AI tier and model plan for host hardware and local models.
+    KeeperPlan(KeeperPlanArgs),
 }
 
 #[derive(Args, Debug, Clone)]
@@ -197,6 +204,10 @@ struct RepackArgs {
     /// Override FTS5 detail storage mode (full, column, none).
     #[arg(long, value_name = "DETAIL")]
     fts_detail: Option<FtsDetail>,
+
+    /// FTS5 body indexing mode (full, keywords, metadata).
+    #[arg(long, default_value = "full", value_name = "MODE")]
+    index_mode: IndexMode,
 
     /// Force wrapping the repacked output in a random-access ZDB container.
     #[arg(long, conflicts_with = "no_zdb")]
@@ -415,6 +426,10 @@ struct BuildCommonArgs {
     #[arg(long, value_name = "DETAIL")]
     fts_detail: Option<FtsDetail>,
 
+    /// FTS5 body indexing mode (full, keywords, metadata).
+    #[arg(long, default_value = "full", value_name = "MODE")]
+    index_mode: IndexMode,
+
     /// Force wrapping the built .perg pack into a random-access .perg.zdb container.
     #[arg(long, conflicts_with = "no_zdb")]
     zdb: bool,
@@ -446,7 +461,7 @@ struct ConfigOverrideArgs {
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
 
-    /// Hardware profile preset (pi-zero, pi3, pi4, pi5, desktop).
+    /// Hardware profile preset (auto, pi-zero, pi3, pi4, pi5, desktop).
     #[arg(long, value_name = "PROFILE")]
     profile: Option<HardwareProfile>,
 
@@ -477,10 +492,64 @@ struct ServeArgs {
     print_config: bool,
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+enum ConfigShowFormat {
+    #[default]
+    Toml,
+    Env,
+}
+
+#[derive(Args, Debug, Clone)]
+struct ConfigShowArgs {
+    #[command(flatten)]
+    overrides: ConfigOverrideArgs,
+
+    /// Output format (toml or env).
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = ConfigShowFormat::Toml,
+        value_name = "FORMAT"
+    )]
+    format: ConfigShowFormat,
+}
+
 #[derive(Subcommand, Debug)]
 enum ConfigAction {
-    /// Print the resolved configuration as TOML.
-    Show(ConfigOverrideArgs),
+    /// Print the resolved configuration as TOML or shell environment variables.
+    Show(ConfigShowArgs),
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+enum KeeperPlanFormat {
+    #[default]
+    Text,
+    Env,
+    Json,
+}
+
+#[derive(Args, Debug, Clone)]
+struct KeeperPlanArgs {
+    /// Directory containing local .gguf models and optional .toml manifests.
+    #[arg(long, default_value = "./models", value_name = "DIR")]
+    models: PathBuf,
+
+    /// Hardware profile preset (auto, pi-zero, pi3, pi4, pi5, desktop).
+    #[arg(long, default_value_t = HardwareProfile::Auto, value_name = "PROFILE")]
+    profile: HardwareProfile,
+
+    /// Override detected total system RAM in MiB (for testing or scripts).
+    #[arg(long, value_name = "N")]
+    mem_mib: Option<u64>,
+
+    /// Output format (text, env, or json).
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = KeeperPlanFormat::Text,
+        value_name = "FORMAT"
+    )]
+    format: KeeperPlanFormat,
 }
 
 impl ConfigOverrideArgs {
@@ -515,8 +584,11 @@ fn init_tracing() {
 }
 
 fn format_resolved_config(cfg: &Config) -> Result<String, Box<dyn std::error::Error>> {
+    let (memory_high, memory_max) = cfg.profile.memory_limits();
     let header = format!(
-        "# Effective hardware profile: {}\n# Effective worker_threads={}, sqlite_cache_kb={}, block_lru_mb={}, max_open_packs={}, keeper_tier={}\n",
+        "# resolved_profile = {}\n# memory_high = {memory_high}\n# memory_max = {memory_max}\n# effective_worker_threads = {}\n# Effective hardware profile: {}\n# Effective worker_threads={}, sqlite_cache_kb={}, block_lru_mb={}, max_open_packs={}, keeper_tier={}\n",
+        cfg.profile,
+        cfg.effective_worker_threads(),
         cfg.profile,
         cfg.effective_worker_threads(),
         cfg.effective_sqlite_cache_kb(),
@@ -526,6 +598,186 @@ fn format_resolved_config(cfg: &Config) -> Result<String, Box<dyn std::error::Er
     );
     let body = cfg.to_toml_redacted()?;
     Ok(format!("{header}{body}"))
+}
+
+fn format_resolved_config_env(cfg: &Config) -> String {
+    let (memory_high, memory_max) = cfg.profile.memory_limits();
+    format!(
+        "PERGAMON_PROFILE={}\nPERGAMON_MEMORY_HIGH={memory_high}\nPERGAMON_MEMORY_MAX={memory_max}\nPERGAMON_WORKER_THREADS={}\n",
+        cfg.profile,
+        cfg.effective_worker_threads(),
+    )
+}
+
+fn format_config_output(
+    cfg: &Config,
+    format: ConfigShowFormat,
+) -> Result<String, Box<dyn std::error::Error>> {
+    match format {
+        ConfigShowFormat::Toml => format_resolved_config(cfg),
+        ConfigShowFormat::Env => Ok(format_resolved_config_env(cfg)),
+    }
+}
+
+fn log_auto_profile_resolution(res: &AutoProfileResolution, effective_worker_threads: usize) {
+    if res.fell_back {
+        tracing::warn!(
+            resolved_profile = %res.resolved_profile,
+            effective_worker_threads,
+            "hardware detection failed; fell back to pi3 profile"
+        );
+    } else {
+        let (mem_total_mib, cpu_count) = res
+            .detected
+            .map(|h| (h.mem_total_mib, h.cpu_count))
+            .unwrap_or((0, 0));
+        tracing::info!(
+            resolved_profile = %res.resolved_profile,
+            mem_total_mib,
+            cpu_count,
+            effective_worker_threads,
+            "resolved auto hardware profile"
+        );
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn format_detected_model_json(m: &DetectedModel, indent: &str) -> String {
+    let expected_blake3 = match &m.expected_blake3 {
+        Some(h) => json_escape(h),
+        None => "null".to_owned(),
+    };
+    let verified = match m.verified {
+        Some(v) => v.to_string(),
+        None => "null".to_owned(),
+    };
+    format!(
+        "{{\n{indent}  \"filename\": {},\n{indent}  \"path\": {},\n{indent}  \"name\": {},\n{indent}  \"size_bytes\": {},\n{indent}  \"gguf_version\": {},\n{indent}  \"tensor_count\": {},\n{indent}  \"tier\": {},\n{indent}  \"role\": {},\n{indent}  \"estimated_ram_mb\": {},\n{indent}  \"recommended_flags\": {},\n{indent}  \"expected_blake3\": {expected_blake3},\n{indent}  \"verified\": {verified}\n{indent}}}",
+        json_escape(&m.filename),
+        json_escape(&m.path.to_string_lossy()),
+        json_escape(&m.name),
+        m.size_bytes,
+        m.gguf_version,
+        m.tensor_count,
+        json_escape(&m.tier.to_string()),
+        json_escape(&m.role.to_string()),
+        m.estimated_ram_mb,
+        json_escape(&m.recommended_flags),
+    )
+}
+
+fn format_keeper_plan_json(plan: &EffectiveKeeperPlan) -> String {
+    let chat_model = match &plan.chat_model {
+        Some(m) => format_detected_model_json(m, "  "),
+        None => "null".to_owned(),
+    };
+    let embed_model = match &plan.embed_model {
+        Some(m) => format_detected_model_json(m, "  "),
+        None => "null".to_owned(),
+    };
+    format!(
+        "{{\n  \"tier\": {},\n  \"ram_budget_mib\": {},\n  \"chat_model\": {chat_model},\n  \"embed_model\": {embed_model},\n  \"reason\": {}\n}}\n",
+        json_escape(&plan.tier.to_string()),
+        plan.ram_budget_mib,
+        json_escape(&plan.reason),
+    )
+}
+
+fn compute_keeper_plan(
+    args: &KeeperPlanArgs,
+) -> Result<(HardwareProfile, EffectiveKeeperPlan), Box<dyn std::error::Error>> {
+    let (resolved_profile, mem_mib) = match args.mem_mib {
+        Some(mem) => {
+            let profile = if args.profile == HardwareProfile::Auto {
+                HardwareProfile::from_mem_mib(mem)
+            } else {
+                args.profile
+            };
+            (profile, mem)
+        }
+        None => {
+            let hw = detect_hardware();
+            let mem = hw.map(|h| h.mem_total_mib).unwrap_or(0);
+            let (profile, _fell_back) = args.profile.resolve(hw);
+            (profile, mem)
+        }
+    };
+    let models = scan_models_dir(&args.models)?;
+    let plan = resolve_effective_keeper_tier(resolved_profile, mem_mib, &models);
+    Ok((resolved_profile, plan))
+}
+
+fn format_keeper_plan(
+    profile: HardwareProfile,
+    plan: &EffectiveKeeperPlan,
+    format: KeeperPlanFormat,
+) -> String {
+    match format {
+        KeeperPlanFormat::Text => {
+            let chat = plan
+                .chat_model
+                .as_ref()
+                .map(|m| m.filename.as_str())
+                .unwrap_or("none");
+            let embed = plan
+                .embed_model
+                .as_ref()
+                .map(|m| m.filename.as_str())
+                .unwrap_or("none");
+            format!(
+                "Profile: {profile}\nRAM budget: {} MiB\nEffective tier: {}\nChat model: {chat}\nEmbed model: {embed}\nReason: {}\n",
+                plan.ram_budget_mib, plan.tier, plan.reason
+            )
+        }
+        KeeperPlanFormat::Env => {
+            let chat_model = plan
+                .chat_model
+                .as_ref()
+                .map(|m| m.filename.as_str())
+                .unwrap_or("");
+            let embed_model = plan
+                .embed_model
+                .as_ref()
+                .map(|m| m.filename.as_str())
+                .unwrap_or("");
+            let chat_flags = plan
+                .chat_model
+                .as_ref()
+                .map(|m| m.recommended_flags.as_str())
+                .unwrap_or("");
+            format!(
+                "KEEPER_TIER={}\nKEEPER_RAM_BUDGET_MIB={}\nKEEPER_CHAT_MODEL={chat_model}\nKEEPER_EMBED_MODEL={embed_model}\nKEEPER_CHAT_FLAGS={chat_flags}\n",
+                plan.tier, plan.ram_budget_mib
+            )
+        }
+        KeeperPlanFormat::Json => format_keeper_plan_json(plan),
+    }
+}
+
+fn run_keeper_plan(args: KeeperPlanArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let (profile, plan) = compute_keeper_plan(&args)?;
+    print!("{}", format_keeper_plan(profile, &plan, args.format));
+    Ok(())
 }
 
 fn print_resolved_config(cfg: &Config) -> Result<(), Box<dyn std::error::Error>> {
@@ -685,6 +937,7 @@ impl BuildCommonArgs {
         if let Some(detail) = self.fts_detail {
             config.fts_detail = detail;
         }
+        config.index_mode = self.index_mode;
         Ok(config)
     }
 }
@@ -880,7 +1133,8 @@ fn build_pack(source: BuildSource) -> Result<(), Box<dyn std::error::Error>> {
             media_tier: args.media_tier,
             default_taxonomy: args.taxonomy,
             max_documents: args.max_documents,
-        };
+        }
+        .with_index_mode(args.index_mode);
         let zim_opts = ZimBuildOptions {
             shard_docs: zim_args.shard_docs,
             resume: zim_args.resume,
@@ -1211,6 +1465,7 @@ fn run_repack(args: RepackArgs) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(detail) = args.fts_detail {
         config.fts_detail = detail;
     }
+    config.index_mode = args.index_mode;
 
     let options = RepackOptions {
         config,
@@ -1257,9 +1512,10 @@ fn run_repack(args: RepackArgs) -> Result<(), Box<dyn std::error::Error>> {
         delta_pct,
     );
     println!(
-        "Details: codec={}, fts_detail={}, zdb={}, docs={}, blobs={}, root={root}...",
+        "Details: codec={}, fts_detail={}, index_mode={}, zdb={}, docs={}, blobs={}, root={root}...",
         report.codec,
         report.fts_detail,
+        args.index_mode,
         report.zdb,
         report.documents_repacked,
         report.blobs_repacked,
@@ -1826,7 +2082,10 @@ fn run_build_vec(args: BuildVecArgs) -> Result<(), Box<dyn std::error::Error>> {
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Commands::Serve(args) => {
-            let cfg = args.overrides.load_and_validate()?;
+            let mut cfg = args.overrides.load_and_validate()?;
+            if let Some(res) = cfg.resolve_auto_profile() {
+                log_auto_profile_resolution(&res, cfg.effective_worker_threads());
+            }
             if args.print_config {
                 print_resolved_config(&cfg)?;
                 return Ok(());
@@ -1852,9 +2111,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             runtime.block_on(pergamon_server::serve(cfg))?;
         }
         Commands::Config { action } => match action {
-            ConfigAction::Show(overrides) => {
-                let cfg = overrides.load_and_validate()?;
-                print_resolved_config(&cfg)?;
+            ConfigAction::Show(show_args) => {
+                let mut cfg = show_args.overrides.load_and_validate()?;
+                cfg.resolve_auto_profile();
+                print!("{}", format_config_output(&cfg, show_args.format)?);
             }
         },
         Commands::Verify { path } => verify_path(&path)?,
@@ -1868,6 +2128,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::PackZdb(args) => run_pack_zdb(args)?,
         Commands::UnpackZdb(args) => run_unpack_zdb(args)?,
         Commands::ExportSqlite(args) => run_export_sqlite(args)?,
+        Commands::KeeperPlan(args) => run_keeper_plan(args)?,
     }
 
     Ok(())
@@ -1932,10 +2193,11 @@ mod tests {
 
         match cli.command {
             Commands::Config {
-                action: ConfigAction::Show(overrides),
+                action: ConfigAction::Show(args),
             } => {
-                assert_eq!(overrides.profile, Some(HardwareProfile::PiZero));
-                assert_eq!(overrides.config, None);
+                assert_eq!(args.overrides.profile, Some(HardwareProfile::PiZero));
+                assert_eq!(args.overrides.config, None);
+                assert_eq!(args.format, ConfigShowFormat::Toml);
             }
             other => panic!("expected Config::Show, got {other:?}"),
         }
@@ -3196,6 +3458,7 @@ mod tests {
                 },
                 profile: CompressionProfile::Compact,
                 fts_detail: Some(FtsDetail::None),
+                index_mode: IndexMode::Full,
                 zdb: true,
                 no_zdb: false,
                 zdb_level: 3,
@@ -3218,6 +3481,7 @@ mod tests {
                 },
                 profile: CompressionProfile::Archive,
                 fts_detail: None,
+                index_mode: IndexMode::Full,
                 zdb: false,
                 no_zdb: true,
                 zdb_level: DEFAULT_ZDB_LEVEL,
@@ -3243,6 +3507,7 @@ mod tests {
                 },
                 profile: CompressionProfile::Fast,
                 fts_detail: Some(FtsDetail::Column),
+                index_mode: IndexMode::Full,
                 zdb: true,
                 no_zdb: false,
                 zdb_level: 3,
@@ -3277,6 +3542,7 @@ mod tests {
                 },
                 profile: CompressionProfile::Fast,
                 fts_detail: None,
+                index_mode: IndexMode::Full,
                 zdb: false,
                 no_zdb: true,
                 zdb_level: DEFAULT_ZDB_LEVEL,
@@ -3297,6 +3563,7 @@ mod tests {
                 },
                 profile: CompressionProfile::Fast,
                 fts_detail: None,
+                index_mode: IndexMode::Full,
                 zdb: false,
                 no_zdb: true,
                 zdb_level: DEFAULT_ZDB_LEVEL,
@@ -4570,5 +4837,289 @@ mod tests {
             );
             assert!(!zero_out.exists());
         }
+    }
+
+    #[test]
+    fn parses_auto_profile_keeper_plan_and_index_mode_flags() {
+        let serve_cli =
+            Cli::try_parse_from(["pergamon", "serve", "--profile", "auto"]).expect("parse serve");
+        match serve_cli.command {
+            Commands::Serve(args) => {
+                assert_eq!(args.overrides.profile, Some(HardwareProfile::Auto));
+            }
+            other => panic!("expected Serve, got {other:?}"),
+        }
+
+        let cfg_cli = Cli::try_parse_from([
+            "pergamon",
+            "config",
+            "show",
+            "--profile",
+            "auto",
+            "--format",
+            "env",
+        ])
+        .expect("parse config show --profile auto --format env");
+        match cfg_cli.command {
+            Commands::Config {
+                action: ConfigAction::Show(args),
+            } => {
+                assert_eq!(args.overrides.profile, Some(HardwareProfile::Auto));
+                assert_eq!(args.format, ConfigShowFormat::Env);
+            }
+            other => panic!("expected Config::Show, got {other:?}"),
+        }
+
+        let kp_cli = Cli::try_parse_from([
+            "pergamon",
+            "keeper-plan",
+            "--models",
+            "/tmp/x",
+            "--profile",
+            "auto",
+            "--mem-mib",
+            "16384",
+            "--format",
+            "env",
+        ])
+        .expect("parse keeper-plan");
+        match kp_cli.command {
+            Commands::KeeperPlan(args) => {
+                assert_eq!(args.models, PathBuf::from("/tmp/x"));
+                assert_eq!(args.profile, HardwareProfile::Auto);
+                assert_eq!(args.mem_mib, Some(16384));
+                assert_eq!(args.format, KeeperPlanFormat::Env);
+            }
+            other => panic!("expected KeeperPlan, got {other:?}"),
+        }
+
+        let build_cli = Cli::try_parse_from([
+            "pergamon",
+            "build",
+            "folder",
+            "--input",
+            "/tmp/src",
+            "--output",
+            "/tmp/out.perg",
+            "--pack-id",
+            "kw-pack",
+            "--title",
+            "KW Pack",
+            "--index-mode",
+            "keywords",
+        ])
+        .expect("parse build folder --index-mode keywords");
+        match build_cli.command {
+            Commands::Build {
+                source: BuildSource::Folder(args),
+            } => {
+                assert_eq!(args.index_mode, IndexMode::Keywords);
+                let cfg = args.resolve_solid_block_config().expect("resolve config");
+                assert_eq!(cfg.index_mode, IndexMode::Keywords);
+            }
+            other => panic!("expected Build::Folder, got {other:?}"),
+        }
+
+        let repack_cli = Cli::try_parse_from([
+            "pergamon",
+            "repack",
+            "--input",
+            "/tmp/in.perg",
+            "--output",
+            "/tmp/out.perg",
+            "--index-mode",
+            "metadata",
+        ])
+        .expect("parse repack --index-mode metadata");
+        match repack_cli.command {
+            Commands::Repack(args) => {
+                assert_eq!(args.index_mode, IndexMode::Metadata);
+            }
+            other => panic!("expected Repack, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn config_show_formats_toml_comments_and_env() {
+        let mut cfg = Config {
+            profile: HardwareProfile::Auto,
+            ..Config::default()
+        };
+        let hw = pergamon_core::config::DetectedHardware {
+            mem_total_mib: 4096,
+            cpu_count: 4,
+        };
+        let res = cfg
+            .resolve_auto_profile_with(Some(hw))
+            .expect("auto resolves");
+        assert_eq!(res.resolved_profile, HardwareProfile::Pi4);
+
+        let toml_out = format_config_output(&cfg, ConfigShowFormat::Toml).expect("toml output");
+        assert!(toml_out.contains("# resolved_profile = pi4\n"));
+        assert!(toml_out.contains("# memory_high = 192M\n"));
+        assert!(toml_out.contains("# memory_max = 256M\n"));
+        assert!(toml_out.contains("# effective_worker_threads = 4\n"));
+
+        let env_out = format_config_output(&cfg, ConfigShowFormat::Env).expect("env output");
+        assert_eq!(
+            env_out,
+            "PERGAMON_PROFILE=pi4\nPERGAMON_MEMORY_HIGH=192M\nPERGAMON_MEMORY_MAX=256M\nPERGAMON_WORKER_THREADS=4\n"
+        );
+    }
+
+    #[test]
+    fn keeper_plan_resolves_budgets_and_formats_text_env_json() {
+        let mut dir_path = std::env::temp_dir();
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        dir_path.push(format!(
+            "pergamon-cli-keeper-plan-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir_path).expect("create temp models dir");
+
+        let mut gguf = Vec::with_capacity(24);
+        gguf.extend_from_slice(b"GGUF");
+        gguf.extend_from_slice(&3u32.to_le_bytes());
+        gguf.extend_from_slice(&16u64.to_le_bytes());
+        gguf.extend_from_slice(&4u64.to_le_bytes());
+        std::fs::write(dir_path.join("qwen2.5-1.5b-q4.gguf"), &gguf).expect("write chat gguf");
+        std::fs::write(
+            dir_path.join("qwen2.5-1.5b-q4.toml"),
+            r#"
+name = "Qwen 2.5 1.5B"
+tier = "tier2"
+role = "chat"
+ram_mb = 1600
+recommended_flags = "llama-server -m 'qwen2.5-1.5b-q4.gguf' -c 4096 -t 4"
+"#,
+        )
+        .expect("write chat manifest");
+
+        // 2048 MiB -> Pi4 profile, RAM budget 512 MiB -> Tier 0 (insufficient RAM)
+        let args_2048 = KeeperPlanArgs {
+            models: dir_path.clone(),
+            profile: HardwareProfile::Auto,
+            mem_mib: Some(2048),
+            format: KeeperPlanFormat::Env,
+        };
+        let (prof_2048, plan_2048) = compute_keeper_plan(&args_2048).expect("plan 2048");
+        assert_eq!(prof_2048, HardwareProfile::Pi4);
+        assert_eq!(plan_2048.tier, KeeperTier::Tier0);
+        let env_2048 = format_keeper_plan(prof_2048, &plan_2048, KeeperPlanFormat::Env);
+        assert!(env_2048.contains("KEEPER_TIER=tier0\n"));
+        assert!(env_2048.contains("KEEPER_CHAT_MODEL=\n"));
+        assert!(env_2048.contains("KEEPER_CHAT_FLAGS=\n"));
+
+        // 8192 MiB -> Pi5 profile, RAM budget 6656 MiB -> Tier 2
+        let args_8192 = KeeperPlanArgs {
+            models: dir_path.clone(),
+            profile: HardwareProfile::Auto,
+            mem_mib: Some(8192),
+            format: KeeperPlanFormat::Text,
+        };
+        let (prof_8192, plan_8192) = compute_keeper_plan(&args_8192).expect("plan 8192");
+        assert_eq!(prof_8192, HardwareProfile::Pi5);
+        assert_eq!(plan_8192.tier, KeeperTier::Tier2);
+        let text_8192 = format_keeper_plan(prof_8192, &plan_8192, KeeperPlanFormat::Text);
+        assert!(text_8192.contains("Effective tier: tier2\n"));
+        assert!(text_8192.contains("Chat model: qwen2.5-1.5b-q4.gguf\n"));
+
+        // 16384 MiB -> Desktop profile, still capped at Tier 2 by compact model
+        let args_16384 = KeeperPlanArgs {
+            models: dir_path.clone(),
+            profile: HardwareProfile::Auto,
+            mem_mib: Some(16384),
+            format: KeeperPlanFormat::Json,
+        };
+        let (prof_16384, plan_16384) = compute_keeper_plan(&args_16384).expect("plan 16384");
+        assert_eq!(prof_16384, HardwareProfile::Desktop);
+        assert_eq!(plan_16384.tier, KeeperTier::Tier2);
+        let env_16384 = format_keeper_plan(prof_16384, &plan_16384, KeeperPlanFormat::Env);
+        assert!(env_16384.contains("KEEPER_TIER=tier2\n"));
+        assert!(env_16384.contains("KEEPER_CHAT_MODEL=qwen2.5-1.5b-q4.gguf\n"));
+        assert!(
+            env_16384.contains(
+                "KEEPER_CHAT_FLAGS=llama-server -m 'qwen2.5-1.5b-q4.gguf' -c 4096 -t 4\n"
+            )
+        );
+        let json_16384 = format_keeper_plan(prof_16384, &plan_16384, KeeperPlanFormat::Json);
+        assert!(json_16384.contains("\"tier\": \"tier2\""));
+        assert!(json_16384.contains("\"filename\": \"qwen2.5-1.5b-q4.gguf\""));
+
+        let _ = std::fs::remove_dir_all(&dir_path);
+    }
+
+    #[test]
+    fn build_folder_and_repack_accept_index_mode_keywords_and_metadata() {
+        let mut dir_path = std::env::temp_dir();
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        dir_path.push(format!(
+            "pergamon-cli-index-mode-{}-{unique}",
+            std::process::id()
+        ));
+        let src_dir = dir_path.join("src");
+        std::fs::create_dir_all(&src_dir).expect("create src dir");
+        std::fs::write(
+            src_dir.join("water-filter.md"),
+            "# Water Filter\n\nBoil water for one minute to purify drinking water.\n",
+        )
+        .expect("write markdown doc");
+
+        let built_perg = dir_path.join("built.perg");
+        let repacked_perg = dir_path.join("repacked.perg");
+
+        build_pack(BuildSource::Folder(BuildCommonArgs {
+            input: src_dir,
+            output: built_perg.clone(),
+            pack_id: "index-mode-test".to_owned(),
+            title: "Index Mode Test".to_owned(),
+            description: String::new(),
+            source_url: String::new(),
+            license: "CC0-1.0".to_owned(),
+            language: "en".to_owned(),
+            media_tier: MediaTier::Text,
+            compression_profile: CompressionProfile::Fast,
+            fts_detail: None,
+            index_mode: IndexMode::Keywords,
+            zdb: false,
+            no_zdb: true,
+            level: None,
+            no_dict: false,
+            taxonomy: Vec::new(),
+            max_documents: None,
+        }))
+        .expect("build folder with --index-mode keywords");
+        assert!(built_perg.is_file());
+        assert!(verify_pack(&built_perg).expect("verify built").is_ok());
+
+        run_repack(RepackArgs {
+            input: built_perg,
+            target: RepackTargetArgs {
+                output: Some(repacked_perg.clone()),
+                in_place: false,
+            },
+            profile: CompressionProfile::Fast,
+            fts_detail: None,
+            index_mode: IndexMode::Metadata,
+            zdb: false,
+            no_zdb: true,
+            zdb_level: DEFAULT_ZDB_LEVEL,
+            zdb_chunk_size: DEFAULT_ZDB_CHUNK_SIZE,
+        })
+        .expect("repack with --index-mode metadata");
+        assert!(repacked_perg.is_file());
+        assert!(
+            verify_pack(&repacked_perg)
+                .expect("verify repacked")
+                .is_ok()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir_path);
     }
 }

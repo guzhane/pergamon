@@ -1,20 +1,23 @@
 //! Topic-sorted solid-block Zstd writer with streaming SQLite staging, deterministic
 //! reservoir dictionary sampling, complete table/asset integrity digests, and atomic commits.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lzma_rust2::{XzOptions, XzWriter};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::{PergamonError, Result};
+use crate::pack::index_mode::build_fts_body_for_mode;
 use crate::pack::schema;
 use crate::pack::types::{
-    BlobEncoding, BlockCodec, CompressionProfile, DocType, DocumentInput, FtsDetail,
-    MAX_BLOB_RAW_BYTES, MAX_SOLID_BLOCK_RAW_BYTES, PackMeta, PackMetaInput,
+    BlobEncoding, BlockCodec, CompressionProfile, ContentFormat, DocType, DocumentInput, FtsDetail,
+    IndexMode, MAX_BLOB_RAW_BYTES, MAX_SOLID_BLOCK_RAW_BYTES, PackMeta, PackMetaInput,
 };
 use crate::pack::verify;
 
@@ -45,6 +48,8 @@ pub struct SolidBlockConfig {
     pub codec: BlockCodec,
     /// SQLite FTS5 `detail` storage mode (default: [`FtsDetail::Full`]).
     pub fts_detail: FtsDetail,
+    /// Hybrid FTS5 indexing mode controlling `fts_documents.body_text` density (default: [`IndexMode::Full`]).
+    pub index_mode: IndexMode,
     /// SQLite database page size in bytes, power of two in `4096..=65536` (default: 16384).
     pub page_size: u32,
 }
@@ -61,6 +66,7 @@ impl SolidBlockConfig {
                 dict_max_bytes: 112 * 1024,
                 codec: BlockCodec::Zstd,
                 fts_detail: FtsDetail::Full,
+                index_mode: IndexMode::Full,
                 page_size: 16_384,
             },
             CompressionProfile::Compact => Self {
@@ -70,6 +76,7 @@ impl SolidBlockConfig {
                 dict_max_bytes: 256 * 1024,
                 codec: BlockCodec::Zstd,
                 fts_detail: FtsDetail::Column,
+                index_mode: IndexMode::Full,
                 page_size: 16_384,
             },
             CompressionProfile::Archive => Self {
@@ -79,6 +86,7 @@ impl SolidBlockConfig {
                 dict_max_bytes: 0,
                 codec: BlockCodec::Lzma2,
                 fts_detail: FtsDetail::Column,
+                index_mode: IndexMode::Full,
                 page_size: 16_384,
             },
         }
@@ -495,6 +503,13 @@ impl PackWriter {
                 String::new(),
             );
             meta.write_to_conn(conn)?;
+            if self.config.index_mode != IndexMode::Full {
+                let mode_str = self.config.index_mode.to_string();
+                conn.execute(
+                    "INSERT OR REPLACE INTO pack_meta (key, value) VALUES ('index_mode', ?1)",
+                    params![mode_str],
+                )?;
+            }
 
             let table_digests = verify::compute_all_table_digests(conn)?;
             {
@@ -689,11 +704,26 @@ impl PackWriter {
             }
 
             let tags = taxonomy.join(" ");
+            let fts_body: Cow<'_, str> = if self.config.index_mode == IndexMode::Full {
+                Cow::Borrowed(plain_text.as_str())
+            } else {
+                let fmt = ContentFormat::from_str(&content_format)?;
+                let raw_body = String::from_utf8_lossy(&body);
+                Cow::Owned(build_fts_body_for_mode(
+                    self.config.index_mode,
+                    &title,
+                    &raw_body,
+                    &plain_text,
+                    fmt,
+                    &taxonomy,
+                    author.as_deref(),
+                ))
+            };
             fts_stmt.execute(params![
                 doc_id,
                 &title,
                 author.as_deref().unwrap_or(""),
-                &plain_text,
+                fts_body.as_ref(),
                 tags,
             ])?;
 
@@ -1653,5 +1683,166 @@ mod tests {
 
         let report = verify_pack(&guard.path).expect("verify_pack");
         assert!(report.is_ok(), "unexpected errors: {:?}", report.errors);
+    }
+
+    #[test]
+    fn index_modes_full_keywords_and_metadata_verify_and_reduce_fts_size() {
+        use crate::pack::reader::PackReader;
+
+        let make_verbose_doc = |slug: &str, title: &str, heading: &str, bold: &str, kw: &str| {
+            let prefix = slug.replace('-', "");
+            let unique_filler: String = (0..120)
+                .map(|i| format!("{prefix}term{i:03}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let verbose_filler = format!("{unique_filler} ").repeat(2);
+            let html = format!(
+                "<article><h1>{title}</h1><h2>{heading}</h2>\
+                 <p>Essential protocol: <strong>{bold}</strong>.</p>\
+                 <p>{kw} {kw} {kw} {kw} {kw} {kw} {verbose_filler}</p></article>"
+            );
+            let plain = format!(
+                "{title} {heading} Essential protocol: {bold}. {kw} {kw} {kw} {kw} {kw} {kw} {verbose_filler}"
+            );
+            DocumentInput {
+                slug: slug.to_owned(),
+                parent_slug: None,
+                doc_type: DocType::Article,
+                title: title.to_owned(),
+                subtitle: None,
+                author: Some("Archival Guild".to_owned()),
+                published_year: Some(2026),
+                language: "en".to_owned(),
+                summary: None,
+                content_format: ContentFormat::Html,
+                body: html.into_bytes(),
+                plain_text: plain,
+                toc_json: None,
+                metadata_json: None,
+                word_count: 800,
+                taxonomy: vec!["survival/field".to_owned()],
+            }
+        };
+
+        let build_for_mode = |mode: IndexMode| -> (TempFileGuard, u64, i64) {
+            let guard = TempFileGuard::new(&format!("index_mode_{mode}"));
+            let config = SolidBlockConfig {
+                target_block_bytes: 16 * 1024,
+                compression_level: 3,
+                train_dict: false,
+                index_mode: mode,
+                ..SolidBlockConfig::default()
+            };
+            let mut writer = PackWriter::create(&guard.path, sample_meta_input(), config)
+                .expect("create writer");
+            writer.add_document(make_verbose_doc(
+                "water-sodis",
+                "Solar Disinfection",
+                "Ultraviolet Photolysis",
+                "polyethylene",
+                "pasteurization",
+            ));
+            writer.add_document(make_verbose_doc(
+                "shelter-earth",
+                "Rammed Earth",
+                "Thermal Mass",
+                "laterite",
+                "compaction",
+            ));
+            writer.add_document(make_verbose_doc(
+                "medical-triage",
+                "Wound Irrigation",
+                "Isotonic Saline",
+                "debridement",
+                "antisepsis",
+            ));
+            for i in 0..10 {
+                writer.add_document(make_verbose_doc(
+                    &format!("appendix-{i}"),
+                    &format!("Appendix Topic {i}"),
+                    &format!("Section {i}"),
+                    &format!("emphasis{i}"),
+                    &format!("keyword{i}"),
+                ));
+            }
+            writer.finish().expect("finish pack");
+
+            let report = verify_pack(&guard.path).expect("verify_pack");
+            assert!(
+                report.is_ok(),
+                "mode {mode} verify_pack errors: {:?}",
+                report.errors
+            );
+
+            let conn = schema::open_readonly(&guard.path, 1024).expect("open_readonly");
+            let stored_mode: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM pack_meta WHERE key = 'index_mode'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .expect("query index_mode");
+            if mode == IndexMode::Full {
+                assert_eq!(stored_mode, None);
+            } else {
+                assert_eq!(stored_mode.as_deref(), Some(mode.to_string().as_str()));
+            }
+
+            let fts_bytes: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(LENGTH(block)), 0) FROM fts_documents_data",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("sum fts_documents_data");
+            let file_bytes = std::fs::metadata(&guard.path).expect("metadata").len();
+            (guard, file_bytes, fts_bytes)
+        };
+
+        let (full_guard, full_bytes, full_fts) = build_for_mode(IndexMode::Full);
+        let (kw_guard, kw_bytes, kw_fts) = build_for_mode(IndexMode::Keywords);
+        let (meta_guard, meta_bytes, meta_fts) = build_for_mode(IndexMode::Metadata);
+
+        assert!(
+            kw_fts < full_fts,
+            "expected Keywords FTS ({kw_fts}) < Full FTS ({full_fts})"
+        );
+        assert!(
+            meta_fts <= kw_fts,
+            "expected Metadata FTS ({meta_fts}) <= Keywords FTS ({kw_fts})"
+        );
+        assert!(
+            kw_bytes < full_bytes && meta_bytes < full_bytes,
+            "expected reduced pack sizes: full={full_bytes}, kw={kw_bytes}, meta={meta_bytes}"
+        );
+
+        for guard in [&full_guard, &kw_guard, &meta_guard] {
+            let reader = PackReader::open(&guard.path, 1024, 4).expect("open PackReader");
+            assert_eq!(
+                reader.search_fts("Solar", 5).expect("search title")[0].slug,
+                "water-sodis"
+            );
+            assert_eq!(
+                reader.search_fts("Photolysis", 5).expect("search heading")[0].slug,
+                "water-sodis"
+            );
+            assert_eq!(
+                reader
+                    .search_fts("pasteurization", 5)
+                    .expect("search keyword")[0]
+                    .slug,
+                "water-sodis"
+            );
+        }
+
+        let kw_reader = PackReader::open(&kw_guard.path, 1024, 4).expect("open kw PackReader");
+        assert_eq!(
+            kw_reader
+                .search_fts("polyethylene", 5)
+                .expect("search bold")[0]
+                .slug,
+            "water-sodis"
+        );
     }
 }

@@ -1,0 +1,14 @@
+[Unit]
+Description=Pergamon Live USB First-Boot Configuration
+After=pergamon-data-mount.service
+Requires=pergamon-data-mount.service
+Before=pergamon.service pergamon-keeper.service
+ConditionPathIsMountPoint=/mnt/pergamon
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/pergamon/first-boot.sh
+
+[Install]
+WantedBy=multi-user.target

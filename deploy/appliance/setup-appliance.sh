@@ -17,18 +17,26 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 ENABLE_KIOSK=0
 ENABLE_HOTSPOT=0
+LIVE_MODE=0
+STAGE="all"
 PERGAMON_PORT="8080"
 PERGAMON_BIND="0.0.0.0"
 PERGAMON_PROFILE="pi3"
 DRIVE_LABEL="PERGAMON"
 MOUNT_POINT="/mnt/pergamon"
 SERVICE_USER="pergamon"
+SERVICE_UID="950"
+SERVICE_GID="950"
 KIOSK_USER="pergamon-kiosk"
+KIOSK_UID="951"
+KIOSK_GID="951"
 PERGAMON_BIN="/usr/local/bin/pergamon"
 CONFIG_DIR="/etc/pergamon"
 LIBEXEC_DIR="/usr/local/libexec/pergamon"
 ARK_WIFI_COUNTRY="${ARK_WIFI_COUNTRY:-US}"
 GENERATED_ADMIN_TOKEN=""
+MEMORY_HIGH=""
+MEMORY_MAX=""
 
 usage() {
   cat <<'EOF'
@@ -41,7 +49,9 @@ Options:
   --port <N>             TCP port for Pergamon HTTP server (default: 8080)
   --drive-label <LABEL>  Filesystem label to auto-mount at /mnt/pergamon (default: PERGAMON)
   --bind <ADDR>          Bind address for Pergamon server (default: 0.0.0.0)
-  --profile <PROFILE>    Hardware profile: pi-zero, pi3, pi4, pi5, desktop (default: pi3)
+  --profile <PROFILE>    Hardware profile: pi-zero, pi3, pi4, pi5, desktop, auto (default: pi3)
+  --stage <STAGE>        Setup stage: 1 (packages), 2 (static config), 3 (device secrets), all (default: all)
+  --live-mode            Live USB mode: skip hotspot & fstab, symlink pergamon.toml to /mnt/pergamon/data/live/pergamon.toml
   --mount-point <DIR>    Mount point for the library drive (default: /mnt/pergamon)
   --binary <PATH>        Path to the pergamon binary (default: /usr/local/bin/pergamon)
   --user <USER>          System user running Pergamon services (default: pergamon)
@@ -106,6 +116,19 @@ parse_args() {
         PERGAMON_PROFILE="$2"
         shift 2
         ;;
+      --stage)
+        [[ $# -ge 2 ]] || die "--stage requires a value"
+        STAGE="$2"
+        shift 2
+        ;;
+      --stage=*)
+        STAGE="${1#*=}"
+        shift
+        ;;
+      --live-mode)
+        LIVE_MODE=1
+        shift
+        ;;
       --mount-point)
         [[ $# -ge 2 ]] || die "--mount-point requires a value"
         MOUNT_POINT="$2"
@@ -162,8 +185,13 @@ parse_args() {
   fi
 
   case "${PERGAMON_PROFILE}" in
-    pi-zero|pi3|pi4|pi5|desktop) ;;
-    *) die "Invalid --profile '${PERGAMON_PROFILE}': expected pi-zero, pi3, pi4, pi5, or desktop" ;;
+    pi-zero|pi3|pi4|pi5|desktop|auto) ;;
+    *) die "Invalid --profile '${PERGAMON_PROFILE}': expected pi-zero, pi3, pi4, pi5, desktop, or auto" ;;
+  esac
+
+  case "${STAGE}" in
+    1|2|3|all) ;;
+    *) die "Invalid --stage '${STAGE}': expected 1, 2, 3, or all" ;;
   esac
 }
 
@@ -232,20 +260,41 @@ install_packages() {
   fi
 }
 
-ensure_user() {
-  if ! id -u "${SERVICE_USER}" >/dev/null 2>&1; then
-    log "Creating system user '${SERVICE_USER}'..."
-    useradd --system --create-home --home-dir "/var/lib/pergamon" --shell /usr/sbin/nologin "${SERVICE_USER}"
+ensure_system_account() {
+  local user="$1"
+  local uid="$2"
+  local gid="$3"
+  local home="$4"
+  local desc="$5"
+
+  if id -u "${user}" >/dev/null 2>&1; then
+    return 0
   fi
+
+  log "Creating ${desc} '${user}'..."
+  if ! getent group "${user}" >/dev/null 2>&1; then
+    if ! getent group "${gid}" >/dev/null 2>&1; then
+      groupadd --system --gid "${gid}" "${user}"
+    else
+      groupadd --system "${user}"
+    fi
+  fi
+
+  if ! getent passwd "${uid}" >/dev/null 2>&1; then
+    useradd --system --uid "${uid}" --gid "${user}" --create-home --home-dir "${home}" --shell /usr/sbin/nologin "${user}"
+  else
+    useradd --system --gid "${user}" --create-home --home-dir "${home}" --shell /usr/sbin/nologin "${user}"
+  fi
+}
+
+ensure_user() {
+  ensure_system_account "${SERVICE_USER}" "${SERVICE_UID}" "${SERVICE_GID}" "/var/lib/pergamon" "system user"
 
   # Run the kiosk browser under a separate unprivileged user so Chromium never
   # has group read access to /etc/pergamon/pergamon.toml (admin_token) or write
   # access to library.db.
   if (( ENABLE_KIOSK == 1 )); then
-    if ! id -u "${KIOSK_USER}" >/dev/null 2>&1; then
-      log "Creating isolated kiosk user '${KIOSK_USER}'..."
-      useradd --system --create-home --home-dir "/var/lib/pergamon-kiosk" --shell /usr/sbin/nologin "${KIOSK_USER}"
-    fi
+    ensure_system_account "${KIOSK_USER}" "${KIOSK_UID}" "${KIOSK_GID}" "/var/lib/pergamon-kiosk" "isolated kiosk user"
     local grp
     for grp in video render input tty; do
       if getent group "${grp}" >/dev/null 2>&1; then
@@ -273,20 +322,27 @@ ensure_directories() {
 }
 
 install_assets() {
-  log "Installing appliance scripts and hotspot configs..."
+  log "Installing appliance scripts..."
   [[ -f "${SCRIPT_DIR}/kiosk-launch.sh" ]] || die "Missing ${SCRIPT_DIR}/kiosk-launch.sh"
-  [[ -f "${SCRIPT_DIR}/ark-hotspot-fallback.sh" ]] || die "Missing ${SCRIPT_DIR}/ark-hotspot-fallback.sh"
-  [[ -f "${SCRIPT_DIR}/hostapd.conf" ]] || die "Missing ${SCRIPT_DIR}/hostapd.conf"
-  [[ -f "${SCRIPT_DIR}/dnsmasq-captive.conf" ]] || die "Missing ${SCRIPT_DIR}/dnsmasq-captive.conf"
-
   install -m 0755 "${SCRIPT_DIR}/kiosk-launch.sh" "${LIBEXEC_DIR}/kiosk-launch.sh"
-  install -m 0755 "${SCRIPT_DIR}/ark-hotspot-fallback.sh" "${LIBEXEC_DIR}/ark-hotspot-fallback.sh"
-  install -m 0644 "${SCRIPT_DIR}/hostapd.conf" "${CONFIG_DIR}/hostapd.conf"
-  sed -i "s/^country_code=.*/country_code=${ARK_WIFI_COUNTRY}/" "${CONFIG_DIR}/hostapd.conf"
-  install -m 0644 "${SCRIPT_DIR}/dnsmasq-captive.conf" "${CONFIG_DIR}/dnsmasq-captive.conf"
+
+  if (( LIVE_MODE == 0 )); then
+    log "Installing hotspot scripts and configs..."
+    [[ -f "${SCRIPT_DIR}/ark-hotspot-fallback.sh" ]] || die "Missing ${SCRIPT_DIR}/ark-hotspot-fallback.sh"
+    [[ -f "${SCRIPT_DIR}/hostapd.conf" ]] || die "Missing ${SCRIPT_DIR}/hostapd.conf"
+    [[ -f "${SCRIPT_DIR}/dnsmasq-captive.conf" ]] || die "Missing ${SCRIPT_DIR}/dnsmasq-captive.conf"
+
+    install -m 0755 "${SCRIPT_DIR}/ark-hotspot-fallback.sh" "${LIBEXEC_DIR}/ark-hotspot-fallback.sh"
+    install -m 0644 "${SCRIPT_DIR}/hostapd.conf" "${CONFIG_DIR}/hostapd.conf"
+    install -m 0644 "${SCRIPT_DIR}/dnsmasq-captive.conf" "${CONFIG_DIR}/dnsmasq-captive.conf"
+  fi
 }
 
 configure_fstab() {
+  if (( LIVE_MODE == 1 )); then
+    log "Live mode enabled; skipping /etc/fstab configuration."
+    return 0
+  fi
   local fstab="/etc/fstab"
   local marker="# pergamon-appliance-mount"
   local entry="LABEL=${DRIVE_LABEL}  ${MOUNT_POINT}  auto  defaults,nofail,noatime,x-systemd.device-timeout=10s  0  2"
@@ -335,6 +391,15 @@ ARK_HOSTAPD_CONF=${CONFIG_DIR}/hostapd.conf
 ARK_DNSMASQ_CONF=${CONFIG_DIR}/dnsmasq-captive.conf
 EOF
   chmod 0644 "${CONFIG_DIR}/appliance.env"
+
+  if (( LIVE_MODE == 0 )) && [[ -f "${CONFIG_DIR}/hostapd.conf" ]]; then
+    sed -i "s/^country_code=.*/country_code=${ARK_WIFI_COUNTRY}/" "${CONFIG_DIR}/hostapd.conf"
+  fi
+
+  if (( LIVE_MODE == 1 )); then
+    ln -sfn "${MOUNT_POINT}/data/live/pergamon.toml" "${CONFIG_DIR}/pergamon.toml"
+    return 0
+  fi
 
   if [[ ! -f "${CONFIG_DIR}/pergamon.toml" ]]; then
     GENERATED_ADMIN_TOKEN="$(generate_admin_token)"
@@ -412,7 +477,7 @@ EOF
 
 profile_memory_limits() {
   case "${PERGAMON_PROFILE}" in
-    pi-zero|pi3)
+    pi-zero|pi3|auto)
       MEMORY_HIGH="96M"
       MEMORY_MAX="128M"
       ;;
@@ -452,7 +517,7 @@ Type=simple
 User=${SERVICE_USER}
 Group=${SERVICE_USER}
 EnvironmentFile=-${CONFIG_DIR}/appliance.env
-ExecStartPre=+/bin/sh -c 'mountpoint -q "${MOUNT_POINT}" && /usr/bin/install -d -m 0755 -o ${SERVICE_USER} -g ${SERVICE_USER} "${MOUNT_POINT}/packs" "${MOUNT_POINT}/data" "${MOUNT_POINT}/models"'
+ExecStartPre=+/bin/sh -c 'mountpoint -q "${MOUNT_POINT}" && /usr/bin/install -d -m 0755 -o root -g ${SERVICE_USER} "${MOUNT_POINT}/packs" "${MOUNT_POINT}/models" && /usr/bin/install -d -m 0755 -o ${SERVICE_USER} -g ${SERVICE_USER} "${MOUNT_POINT}/data" && chown -R ${SERVICE_USER}:${SERVICE_USER} "${MOUNT_POINT}/data"'
 ExecStart=${PERGAMON_BIN} serve --config ${CONFIG_DIR}/pergamon.toml
 Restart=on-failure
 RestartSec=3
@@ -510,7 +575,8 @@ RestartSec=5
 WantedBy=multi-user.target
 EOF
 
-  cat > /etc/systemd/system/pergamon-ark-hotspot.service <<EOF
+  if (( LIVE_MODE == 0 )); then
+    cat > /etc/systemd/system/pergamon-ark-hotspot.service <<EOF
 [Unit]
 Description=Pergamon Off-Grid Ark Hotspot Fallback (PERGAMON-LIBRARY)
 After=network.target pergamon.service
@@ -530,10 +596,15 @@ RestartSec=10
 WantedBy=multi-user.target
 EOF
 
-  chmod 0644 \
-    /etc/systemd/system/pergamon.service \
-    /etc/systemd/system/pergamon-kiosk.service \
-    /etc/systemd/system/pergamon-ark-hotspot.service
+    chmod 0644 \
+      /etc/systemd/system/pergamon.service \
+      /etc/systemd/system/pergamon-kiosk.service \
+      /etc/systemd/system/pergamon-ark-hotspot.service
+  else
+    chmod 0644 \
+      /etc/systemd/system/pergamon.service \
+      /etc/systemd/system/pergamon-kiosk.service
+  fi
 }
 
 enable_services() {
@@ -558,7 +629,7 @@ enable_services() {
     systemctl disable pergamon-kiosk.service >/dev/null 2>&1 || true
   fi
 
-  if (( ENABLE_HOTSPOT == 1 )); then
+  if (( LIVE_MODE == 0 && ENABLE_HOTSPOT == 1 )); then
     # Disable stock hostapd/dnsmasq daemons so they never interfere with LAN boot;
     # pergamon-ark-hotspot.service launches them on demand only if no router is found.
     systemctl disable --now hostapd.service dnsmasq.service >/dev/null 2>&1 || true
@@ -572,25 +643,46 @@ enable_services() {
 main() {
   parse_args "$@"
   ensure_root "$@"
-  install_packages
-  ensure_user
-  ensure_directories
-  install_assets
-  configure_fstab
-  write_config_files
-  write_avahi_service
-  write_systemd_units
-  enable_services
+  profile_memory_limits
 
-  log "Pergamon appliance setup complete."
+  if [[ "${STAGE}" == "1" || "${STAGE}" == "all" ]]; then
+    install_packages
+  fi
+
+  if [[ "${STAGE}" == "2" || "${STAGE}" == "all" ]]; then
+    ensure_user
+    ensure_directories
+    if (( LIVE_MODE == 1 )); then
+      ln -sfn "${MOUNT_POINT}/data/live/pergamon.toml" "${CONFIG_DIR}/pergamon.toml"
+    fi
+    install_assets
+    configure_fstab
+    write_avahi_service
+    write_systemd_units
+    enable_services
+  fi
+
+  if [[ "${STAGE}" == "3" || "${STAGE}" == "all" ]]; then
+    write_config_files
+  fi
+
+  log "Pergamon appliance setup complete (stage=${STAGE})."
   log "  Server:      http://pergamon.local:${PERGAMON_PORT}/ (bind=${PERGAMON_BIND}, profile=${PERGAMON_PROFILE}, MemoryMax=${MEMORY_MAX})"
-  log "  Drive mount: LABEL=${DRIVE_LABEL} -> ${MOUNT_POINT}"
-  log "  Kiosk mode:  $( (( ENABLE_KIOSK == 1 )) && echo enabled || echo disabled )"
-  log "  Ark Hotspot: $( (( ENABLE_HOTSPOT == 1 )) && echo "enabled (country=${ARK_WIFI_COUNTRY})" || echo disabled )"
-  if [[ -n "${GENERATED_ADMIN_TOKEN}" ]]; then
-    log "  Admin token: ${GENERATED_ADMIN_TOKEN} (saved to ${CONFIG_DIR}/pergamon.toml, mode 0640 root:${SERVICE_USER})"
+  if (( LIVE_MODE == 1 )); then
+    log "  Drive mount: live-mode (handled by pergamon-data-mount.service -> ${MOUNT_POINT})"
   else
-    log "  Admin token: preserved in existing ${CONFIG_DIR}/pergamon.toml (inspect with: sudo grep admin_token ${CONFIG_DIR}/pergamon.toml)"
+    log "  Drive mount: LABEL=${DRIVE_LABEL} -> ${MOUNT_POINT}"
+  fi
+  log "  Kiosk mode:  $( (( ENABLE_KIOSK == 1 )) && echo enabled || echo disabled )"
+  log "  Ark Hotspot: $( (( LIVE_MODE == 0 && ENABLE_HOTSPOT == 1 )) && echo "enabled (country=${ARK_WIFI_COUNTRY})" || echo disabled )"
+  if (( LIVE_MODE == 1 )); then
+    log "  Config:      ${CONFIG_DIR}/pergamon.toml -> ${MOUNT_POINT}/data/live/pergamon.toml"
+  elif [[ "${STAGE}" == "3" || "${STAGE}" == "all" ]]; then
+    if [[ -n "${GENERATED_ADMIN_TOKEN}" ]]; then
+      log "  Admin token: ${GENERATED_ADMIN_TOKEN} (saved to ${CONFIG_DIR}/pergamon.toml, mode 0640 root:${SERVICE_USER})"
+    else
+      log "  Admin token: preserved in existing ${CONFIG_DIR}/pergamon.toml (inspect with: sudo grep admin_token ${CONFIG_DIR}/pergamon.toml)"
+    fi
   fi
   if [[ ! -x "${PERGAMON_BIN}" ]]; then
     log "  Note: install the compiled binary to ${PERGAMON_BIN} before starting pergamon.service."

@@ -166,3 +166,45 @@ If you want to inspect the effective `pi3` or `pi-zero` limits on the target boa
 /usr/local/bin/pergamon config show --profile pi3
 /usr/local/bin/pergamon config show --profile pi-zero
 ```
+
+---
+
+## 7. Hybrid Per-Pack FTS5 Indexing (`--index-mode`) & `256gb` Live USB Size Budget (`PGM-907`)
+
+### Hybrid Per-Pack FTS5 Indexing (`--index-mode`)
+
+`scripts/corpus_pipeline.py` supports `--index-mode <auto|full|keywords|metadata>` (defaulting to `auto` under `--preset 256gb`, and `full` otherwise) and forwards `--index-mode` to `pergamon build` whenever a part resolves to a non-`full` mode:
+
+- **`full`**: Complete FTS5 inverted index (supports exact phrase queries and full-text search). Assigned in `auto` mode to **Parts 1–4** (Medicine, Shelter/iFixit/Engineering, Sciences/OpenStax, Computing/RFCs) and **Parts 5, 8, 9**.
+- **`keywords`**: Keyword-focused FTS5 index (reduces index footprint on massive encyclopedias while preserving topic/keyword lookup). Assigned in `auto` mode to **Part 7** (Wikipedia).
+- **`metadata`**: Title/author/catalog metadata FTS5 index (avoids multi-gigabyte full-book FTS5 overhead on classic literature). Assigned in `auto` mode to **Part 6** (Project Gutenberg).
+
+### `256gb` Live USB Size Budget (`PGM-907`)
+
+A nominal 256 GB USB drive provides **~238 GiB** usable capacity. Reserving space for the live appliance partitions, binaries, filesystem overhead, and writable user data leaves **~229 GiB** (`DEFAULT_256GB_BUDGET_GIB = 229.0`) for `packs/` and `models/`:
+
+| Allocation | Size (GiB) | Notes |
+| --- | ---: | --- |
+| Nominal 256 GB USB usable capacity | 238.0 | Physical flash capacity |
+| EFI / BIOS boot partition | -0.5 | Bootloader & kernel |
+| `PERG-SYS` system partition | -2.0 | Live OS image |
+| `pergamon` binaries & tools | -0.5 | Static binaries & scripts |
+| ext4 filesystem overhead | -2.0 | Inodes, journal, superblocks |
+| Writable `data/` reserve (`DATA_RESERVATION_GIB`) | -4.0 | User notes, logs, runtime state |
+| **Available for `packs/` + `models/`** | **229.0** | Enforced by `--budget-gib 229.0` |
+
+`scripts/corpus_pipeline.py` enforces this budget via two gates (unless `--skip-budget-check` is passed):
+1. **Preflight Gate (`check_budget_preflight`)**: Sums projected per-part GiB (`PART_ESTIMATED_GIB_COMPACT` vs `PART_ESTIMATED_GIB_HYBRID`) before downloading or building, failing fast if projected total exceeds `min(budget_gib, disk_total_gib - 4.0)`.
+2. **Final Gate (`check_budget_final`)**: Walks `dest_dir/packs` and `dest_dir/models` after builds complete and fails with a non-zero exit code if actual disk usage exceeds the effective cap.
+
+| Part | Corpus Scope | `compact` Projected (GiB) | `compact + hybrid` Projected (GiB) | Measured Upstream Dump Size |
+| --- | --- | ---: | ---: | --- |
+| Part 1 | Medicine & Agriculture | 9.0 | 9.0 | *Pending manual full-corpus run* |
+| Part 2 | Shelter, Energy & Engineering | 12.0 | 12.0 | *Pending manual full-corpus run* |
+| Part 3 | Sciences & OpenStax | 11.0 | 11.0 | *Pending manual full-corpus run* |
+| Part 4 | Computing & RFCs | 9.0 | 9.0 | *Pending manual full-corpus run* |
+| Part 5 | Wikimedia, Culture & Videos | 24.0 | 24.0 | *Pending manual full-corpus run* |
+| Part 6 | Project Gutenberg (`metadata`) | 21.0 | 15.0 | *Pending manual full-corpus run* |
+| Part 7 | Wikipedia XML (`keywords`) | 42.0 | 28.0 | *Pending manual full-corpus run* |
+| Part 8 | Maps & Compact Keeper Models | 3.0 | 3.0 | *Pending manual full-corpus run* |
+| **Total (Parts 1–8)** | **Full 256 GB Preset** | **131.0** | **111.0** | *Pending manual full-corpus run* |

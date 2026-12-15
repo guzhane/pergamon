@@ -230,6 +230,130 @@ def dir_size_bytes(path: Path) -> int:
     return total
 
 
+# ---------------------------------------------------------------------------
+# Hybrid Indexing & 256 GB Preset Budget Gates (PGM-906 / PGM-907)
+# ---------------------------------------------------------------------------
+
+DATA_RESERVATION_GIB: float = 4.0
+DEFAULT_256GB_BUDGET_GIB: float = 229.0
+
+PART_ESTIMATED_GIB_COMPACT: dict[int, float] = {
+    1: 9.0,
+    2: 12.0,
+    3: 11.0,
+    4: 9.0,
+    5: 24.0,
+    6: 21.0,
+    7: 42.0,
+    8: 3.0,
+}
+
+PART_ESTIMATED_GIB_HYBRID: dict[int, float] = {
+    1: 9.0,
+    2: 12.0,
+    3: 11.0,
+    4: 9.0,
+    5: 24.0,
+    6: 15.0,
+    7: 28.0,
+    8: 3.0,
+}
+
+
+def resolve_part_index_mode(part_num: int, index_mode: str) -> str:
+    """Resolve effective FTS5 `--index-mode` for a corpus part."""
+    if index_mode != "auto":
+        return index_mode
+    if part_num in (1, 2, 3, 4):
+        return "full"
+    if part_num == 6:
+        return "metadata"
+    if part_num == 7:
+        return "keywords"
+    return "full"
+
+
+def _compute_effective_cap_gib(
+    dest_dir: Path,
+    budget_gib: float,
+    disk_total_bytes: int | None,
+    data_reserve_gib: float,
+) -> tuple[float, float | None]:
+    """Return `(effective_cap_gib, disk_cap_gib_or_none)`."""
+    if disk_total_bytes is None and dest_dir.exists():
+        disk_total_bytes = shutil.disk_usage(dest_dir).total
+    if disk_total_bytes is not None:
+        disk_cap_gib = (disk_total_bytes / (1024 ** 3)) - data_reserve_gib
+        return min(budget_gib, disk_cap_gib), disk_cap_gib
+    return budget_gib, None
+
+
+def check_budget_preflight(
+    dest_dir: Path,
+    parts: list[int],
+    budget_gib: float,
+    index_mode: str,
+    disk_total_bytes: int | None = None,
+    data_reserve_gib: float = DATA_RESERVATION_GIB,
+) -> tuple[bool, str]:
+    """Estimate projected GiB across `parts` and verify against the effective cap."""
+    effective_cap_gib, disk_cap_gib = _compute_effective_cap_gib(
+        dest_dir, budget_gib, disk_total_bytes, data_reserve_gib
+    )
+    lines: list[str] = ["Preflight budget check:"]
+    projected_total_gib = 0.0
+    for pnum in parts:
+        part_mode = resolve_part_index_mode(pnum, index_mode)
+        table = PART_ESTIMATED_GIB_HYBRID if part_mode != "full" else PART_ESTIMATED_GIB_COMPACT
+        est_gib = table.get(pnum, 55.0 if pnum == 9 else 0.0)
+        projected_total_gib += est_gib
+        lines.append(f"  - Part {pnum} (index={part_mode}): {est_gib:.2f} GiB")
+
+    ok = projected_total_gib <= effective_cap_gib
+    status = "PASS" if ok else "FAIL (over budget)"
+    cap_note = (
+        f"effective_cap={effective_cap_gib:.2f} GiB "
+        f"(budget={budget_gib:.2f} GiB"
+        + (f", disk_minus_reserve={disk_cap_gib:.2f} GiB" if disk_cap_gib is not None else "")
+        + ")"
+    )
+    lines.append(f"  Projected total: {projected_total_gib:.2f} GiB | {cap_note} -> {status}")
+    return ok, "\n".join(lines)
+
+
+def check_budget_final(
+    dest_dir: Path,
+    budget_gib: float,
+    disk_total_bytes: int | None = None,
+    data_reserve_gib: float = DATA_RESERVATION_GIB,
+) -> tuple[bool, str]:
+    """Measure actual bytes in `dest_dir/packs` and `dest_dir/models` against effective cap."""
+    effective_cap_gib, disk_cap_gib = _compute_effective_cap_gib(
+        dest_dir, budget_gib, disk_total_bytes, data_reserve_gib
+    )
+    packs_bytes = dir_size_bytes(dest_dir / "packs")
+    models_bytes = dir_size_bytes(dest_dir / "models")
+    total_bytes = packs_bytes + models_bytes
+    actual_gib = total_bytes / (1024 ** 3)
+    ok = actual_gib <= effective_cap_gib
+    status = "PASS" if ok else "FAIL (over budget)"
+    cap_note = (
+        f"effective_cap={effective_cap_gib:.2f} GiB "
+        f"(budget={budget_gib:.2f} GiB"
+        + (f", disk_minus_reserve={disk_cap_gib:.2f} GiB" if disk_cap_gib is not None else "")
+        + ")"
+    )
+    report = "\n".join(
+        [
+            "Final budget check:",
+            f"  - packs/:  {packs_bytes / (1024 ** 3):.2f} GiB ({fmt_bytes(packs_bytes)})",
+            f"  - models/: {models_bytes / (1024 ** 3):.2f} GiB ({fmt_bytes(models_bytes)})",
+            f"  Actual total: {actual_gib:.2f} GiB | {cap_note} -> {status}",
+        ]
+    )
+    return ok, report
+
+
 def find_7z_extractor() -> tuple[str, str] | None:
     """Returns `(kind, binary_path)` for extracting `.7z` archives."""
     for candidate in ("7z", "7zz", "7za"):
@@ -323,6 +447,10 @@ class PipelineContext:
         self.media_tier: str = args.media_tier
         self.zstd_level: int = args.zstd_level
         self.compression_profile: str = args.compression_profile
+        self.index_mode: str = args.index_mode
+        self.budget_gib: float | None = args.budget_gib
+        self.skip_budget_check: bool = bool(args.skip_budget_check)
+        self.current_part: int | None = None
         self.lang: str = args.lang.strip().lower()
         self.country: str | None = args.country.strip().upper() if args.country else None
         self.profile: str = args.profile
@@ -497,11 +625,14 @@ class PipelineContext:
         language: str = "en",
         media_tier: str | None = None,
         extra_args: list[str] | None = None,
+        part_num: int | None = None,
     ) -> None:
         """Builds a `.perg` pack in scratch, verifies BLAKE3 integrity, and installs atomically."""
         if self.download_only:
             return
         tier = media_tier or self.media_tier
+        effective_part = part_num if part_num is not None else (self.current_part or 0)
+        part_index_mode = resolve_part_index_mode(effective_part, self.index_mode)
         final_perg = self.pack_path(pack_id)
 
         if self.dry_run:
@@ -546,12 +677,14 @@ class PipelineContext:
         ]
         for tax in taxonomies:
             cmd.extend(["--taxonomy", tax])
+        if part_index_mode != "full":
+            cmd.extend(["--index-mode", part_index_mode])
         if extra_args:
             cmd.extend(extra_args)
 
         log(
             f"  [Build] {pack_id}.perg ({builder}, profile={self.compression_profile}, "
-            f"level={self.zstd_level}, tier={tier})..."
+            f"level={self.zstd_level}, tier={tier}, index={part_index_mode})..."
         )
         subprocess.run(cmd, check=True)
 
@@ -1560,10 +1693,14 @@ def build_kiwix_zim_pack(
         ]
         for tax in taxonomies:
             cmd.extend(["--taxonomy", tax])
+        part_index_mode = resolve_part_index_mode(ctx.current_part or 0, ctx.index_mode)
+        if part_index_mode != "full":
+            cmd.extend(["--index-mode", part_index_mode])
 
         log(
             f"  [Build ZIM Sharded] {zim_name} -> {pack_id}-*.perg "
-            f"(profile={ctx.compression_profile}, tier={tier}, shard_docs={shard_docs:,}, level={ctx.zstd_level})..."
+            f"(profile={ctx.compression_profile}, tier={tier}, shard_docs={shard_docs:,}, "
+            f"level={ctx.zstd_level}, index={part_index_mode})..."
         )
         subprocess.run(cmd, check=True)
 
@@ -4605,6 +4742,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--index-mode",
+        default=None,
+        choices=["auto", "full", "keywords", "metadata"],
+        help=(
+            "FTS5 indexing mode passed to pergamon build: 'auto' (hybrid per-part assignment: "
+            "Parts 1-4=full, Part 6=metadata, Part 7=keywords; default for --preset 256gb), "
+            "'full' (default otherwise), 'keywords', or 'metadata'."
+        ),
+    )
+    p.add_argument(
+        "--budget-gib",
+        type=float,
+        default=None,
+        metavar="GIB",
+        help=(
+            f"Optional disk budget ceiling in GiB for preflight and final size gates "
+            f"(auto-defaults to {DEFAULT_256GB_BUDGET_GIB:.1f} GiB when --preset 256gb)."
+        ),
+    )
+    p.add_argument(
+        "--skip-budget-check",
+        action="store_true",
+        help="Skip preflight and final --budget-gib size gates.",
+    )
+    p.add_argument(
         "--video-codec",
         default="h264",
         choices=["h264", "av1"],
@@ -4704,6 +4866,36 @@ PART_RUNNERS = {
 }
 
 
+def resolve_preset_defaults(args: argparse.Namespace) -> argparse.Namespace:
+    """Apply preset defaults only where the caller did not pass an explicit flag."""
+    if args.preset == "256gb":
+        if not args.part:
+            args.part = "1-8"
+        if args.compression_profile is None:
+            args.compression_profile = "compact"
+        if args.keeper_models is None:
+            args.keeper_models = "compact"
+        if args.wiki_source is None:
+            args.wiki_source = "xml"
+        if args.index_mode is None:
+            args.index_mode = "auto"
+        if args.budget_gib is None:
+            args.budget_gib = DEFAULT_256GB_BUDGET_GIB
+    elif args.preset == "stronghold":
+        if not args.part:
+            args.part = "1-8"
+
+    if args.compression_profile is None:
+        args.compression_profile = "fast"
+    if args.keeper_models is None:
+        args.keeper_models = "standard"
+    if args.wiki_source is None:
+        args.wiki_source = "maxi"
+    if args.index_mode is None:
+        args.index_mode = "full"
+    return args
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
@@ -4716,26 +4908,7 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: --download-only and --process-only are mutually exclusive.", file=sys.stderr)
         return 2
 
-    # Apply preset defaults only where the caller did not pass an explicit flag.
-    if args.preset == "256gb":
-        if not args.part:
-            args.part = "1-8"
-        if args.compression_profile is None:
-            args.compression_profile = "compact"
-        if args.keeper_models is None:
-            args.keeper_models = "compact"
-        if args.wiki_source is None:
-            args.wiki_source = "xml"
-    elif args.preset == "stronghold":
-        if not args.part:
-            args.part = "1-8"
-
-    if args.compression_profile is None:
-        args.compression_profile = "fast"
-    if args.keeper_models is None:
-        args.keeper_models = "standard"
-    if args.wiki_source is None:
-        args.wiki_source = "maxi"
+    resolve_preset_defaults(args)
 
     try:
         ctx = PipelineContext(args)
@@ -4766,6 +4939,18 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    if ctx.budget_gib is not None and not ctx.skip_budget_check:
+        ok, report = check_budget_preflight(
+            ctx.dest_dir,
+            selected_parts,
+            ctx.budget_gib,
+            ctx.index_mode,
+        )
+        print(report)
+        if not ok:
+            print("ERROR: Preflight budget check failed.", file=sys.stderr)
+            return 1
+
     ctx.ensure_dirs()
     t0 = time.time()
     mode_label = (
@@ -4791,9 +4976,20 @@ def main(argv: list[str] | None = None) -> int:
 
     for pnum in selected_parts:
         part_start = time.time()
-        PART_RUNNERS[pnum](ctx)
+        ctx.current_part = pnum
+        try:
+            PART_RUNNERS[pnum](ctx)
+        finally:
+            ctx.current_part = None
         elapsed = time.time() - part_start
         log(f"Finished Part {pnum} in {elapsed / 60.0:.1f} min.")
+
+    if ctx.budget_gib is not None and not ctx.skip_budget_check and not ctx.dry_run and not ctx.download_only:
+        ok, report = check_budget_final(ctx.dest_dir, ctx.budget_gib)
+        print(report)
+        if not ok:
+            print("ERROR: Final budget check failed.", file=sys.stderr)
+            return 1
 
     total_elapsed = time.time() - t0
     log(f"All requested part(s) ({', '.join(map(str, selected_parts))}) completed in {total_elapsed / 60.0:.1f} min.")

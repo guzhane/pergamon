@@ -9,6 +9,7 @@ ConditionPathIsMountPoint=/mnt/pergamon
 Type=simple
 User=pergamon
 Group=pergamon
+ExecStartPre=+/bin/sh -c 'mountpoint -q /mnt/pergamon && /usr/bin/install -d -m 0755 -o root -g pergamon /mnt/pergamon/packs /mnt/pergamon/models && /usr/bin/install -d -m 0755 -o pergamon -g pergamon /mnt/pergamon/data && chown -R pergamon:pergamon /mnt/pergamon/data'
 ExecStart=/usr/local/bin/pergamon serve --config /etc/pergamon/pergamon.toml
 Restart=on-failure
 RestartSec=5

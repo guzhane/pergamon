@@ -1,0 +1,24 @@
+[Unit]
+Description=Pergamon Library Keeper (Local llama-server Sidecar)
+After=pergamon-data-mount.service pergamon-first-boot.service
+Requires=pergamon-data-mount.service
+Wants=pergamon-first-boot.service
+ConditionPathIsMountPoint=/mnt/pergamon
+
+[Service]
+Type=simple
+User=pergamon
+Group=pergamon
+EnvironmentFile=-/etc/pergamon/appliance.env
+ExecStart=/usr/local/libexec/pergamon/keeper-start.sh
+Restart=on-failure
+RestartSec=5
+SuccessExitStatus=0
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=-/mnt/pergamon/models
+
+[Install]
+WantedBy=multi-user.target

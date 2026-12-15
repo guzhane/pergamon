@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use pergamon_core::error::Result;
 use pergamon_core::pack::types::{
-    BlobEncoding, CompressionProfile, ContentFormat, DocType, DocumentInput, FtsDetail, MediaTier,
-    PackMeta,
+    BlobEncoding, CompressionProfile, ContentFormat, DocType, DocumentInput, FtsDetail, IndexMode,
+    MediaTier, PackMeta,
 };
 use pergamon_core::pack::writer::{PackWriter, SolidBlockConfig};
 use pergamon_core::taxonomy::classify_taxonomy;
@@ -48,6 +48,13 @@ impl BuildOptions {
     #[must_use]
     pub fn with_fts_detail(mut self, detail: FtsDetail) -> Self {
         self.solid_block.fts_detail = detail;
+        self
+    }
+
+    /// Overrides the hybrid FTS5 indexing mode on `solid_block`.
+    #[must_use]
+    pub fn with_index_mode(mut self, mode: IndexMode) -> Self {
+        self.solid_block.index_mode = mode;
         self
     }
 }
@@ -1422,10 +1429,15 @@ mod tests {
 
         let archive_none = BuildOptions::default()
             .with_compression_profile(CompressionProfile::Archive)
-            .with_fts_detail(FtsDetail::None);
+            .with_fts_detail(FtsDetail::None)
+            .with_index_mode(IndexMode::Metadata);
         let mut expected = SolidBlockConfig::from_profile(CompressionProfile::Archive);
         expected.fts_detail = FtsDetail::None;
+        expected.index_mode = IndexMode::Metadata;
         assert_eq!(archive_none.solid_block, expected);
+
+        let kw = BuildOptions::default().with_index_mode(IndexMode::Keywords);
+        assert_eq!(kw.solid_block.index_mode, IndexMode::Keywords);
     }
 
     #[test]

@@ -1,0 +1,36 @@
+# Pergamon Live USB — Minimal Debian 12 (Bookworm) minbase package list.
+#
+# Intentionally omitted (see docs/LIVE_USB.md §3 & §6.3):
+#   hostapd, dnsmasq, iw, network-manager, openssh-server, chromium,
+#   and non-free Wi-Fi firmware (firmware-iwlwifi, firmware-realtek, etc.).
+
+# Kernel & live boot
+linux-image-amd64
+live-boot
+systemd-sysv
+
+# UEFI (Secure Boot) + Legacy BIOS bootloaders
+shim-signed
+grub-efi-amd64-signed
+grub-pc-bin
+
+# Networking (passive wired Ethernet DHCP + mDNS)
+systemd-resolved
+avahi-daemon
+ca-certificates
+
+# Kiosk display (Wayland compositor + WPE WebKit + minimal GStreamer)
+cage
+cog
+gstreamer1.0-plugins-base
+gstreamer1.0-plugins-good
+gstreamer1.0-libav
+
+# Storage, compression & runtime utilities
+sqlite3
+zstd
+xz-utils
+curl
+e2fsprogs
+dosfstools
+gdisk

@@ -91,3 +91,36 @@ jobs:
             assert.deepStrictEqual(fallback, catalogJson);
             console.log("FALLBACK_CATALOG parity OK");
           '
+
+  live-usb-and-scripts:
+    name: live-usb-and-scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check shell script syntax
+        run: |
+          bash -n \
+            deploy/appliance/setup-appliance.sh \
+            deploy/appliance/kiosk-launch.sh \
+            deploy/live/build-live-image.sh \
+            deploy/live/build-llama-server.sh \
+            deploy/live/test_live_config.sh \
+            deploy/live/assets/run.sh \
+            scripts/test_appliance.sh \
+            scripts/pergamon-flash \
+            scripts/test_pergamon_flash.sh
+
+      - name: Run appliance tests
+        run: bash scripts/test_appliance.sh
+
+      - name: Run live config tests
+        run: bash deploy/live/test_live_config.sh
+
+      - name: Run pergamon-flash tests
+        run: bash scripts/test_pergamon_flash.sh
+
+      - name: Compile and test Python corpus pipeline scripts
+        run: |
+          python3 -m py_compile scripts/corpus_pipeline.py scripts/test_corpus_pipeline_live.py
+          python3 -m unittest -v scripts/test_corpus_pipeline_live.py

@@ -285,6 +285,45 @@ impl FromStr for FtsDetail {
     }
 }
 
+/// Hybrid FTS5 indexing mode controlling how much of each document body is indexed in `fts_documents`.
+///
+/// Full document bodies are always stored unmodified in `solid_blocks`; only the `fts_documents.body_text`
+/// text is reduced when using [`IndexMode::Keywords`] or [`IndexMode::Metadata`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IndexMode {
+    #[default]
+    Full,
+    Keywords,
+    Metadata,
+}
+
+impl fmt::Display for IndexMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::Full => "full",
+            Self::Keywords => "keywords",
+            Self::Metadata => "metadata",
+        };
+        f.write_str(s)
+    }
+}
+
+impl FromStr for IndexMode {
+    type Err = PergamonError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "full" => Ok(Self::Full),
+            "keywords" => Ok(Self::Keywords),
+            "metadata" => Ok(Self::Metadata),
+            _ => Err(PergamonError::InvalidPack(format!(
+                "unknown index_mode '{s}'"
+            ))),
+        }
+    }
+}
+
 /// Preset compression profile balancing build speed, read latency, and `.perg` size.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -586,6 +625,32 @@ mod tests {
         }
         assert!(matches!(
             FtsDetail::from_str("partial"),
+            Err(PergamonError::InvalidPack(_))
+        ));
+    }
+
+    #[test]
+    fn index_mode_default_display_from_str_and_serde_roundtrip() {
+        assert_eq!(IndexMode::default(), IndexMode::Full);
+        for (mode, text) in [
+            (IndexMode::Full, "full"),
+            (IndexMode::Keywords, "keywords"),
+            (IndexMode::Metadata, "metadata"),
+        ] {
+            assert_eq!(mode.to_string(), text);
+            assert_eq!(IndexMode::from_str(text).expect("parse"), mode);
+            assert_eq!(
+                IndexMode::from_str(&format!("  {}  ", text.to_uppercase()))
+                    .expect("parse case-insensitive"),
+                mode
+            );
+            let json = serde_json::to_string(&mode).expect("serialize");
+            assert_eq!(json, format!("\"{text}\""));
+            let back: IndexMode = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(back, mode);
+        }
+        assert!(matches!(
+            IndexMode::from_str("semantic"),
             Err(PergamonError::InvalidPack(_))
         ));
     }
