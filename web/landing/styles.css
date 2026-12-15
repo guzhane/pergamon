@@ -1,0 +1,379 @@
+/* ==========================================================================
+   Pergamon Landing — Page-Specific Styles
+   Consumes ../design-system/tokens.css and ../design-system/components.css.
+   ========================================================================== */
+
+/* --------------------------------------------------------------------------
+   1. Compact Hero & Bayer-Dithered Acropolis Library Scene
+   -------------------------------------------------------------------------- */
+.hero {
+  position: relative;
+  overflow: hidden;
+  border-bottom: 0;
+}
+
+.hero-head-wrap {
+  position: relative;
+  z-index: 3;
+}
+
+.hero-inner {
+  position: relative;
+  z-index: 2;
+  padding-top: 32px;
+  padding-bottom: 248px;
+}
+
+.hero-copy {
+  display: grid;
+  gap: 20px;
+  justify-items: start;
+  max-width: 720px;
+  text-align: left;
+}
+
+.hero-lead {
+  max-width: 540px;
+  color: var(--fg-muted);
+  font-size: var(--text-body);
+}
+
+.hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 20px;
+  margin-top: 4px;
+}
+
+.hero-spec {
+  color: var(--fg-soft);
+  font-size: var(--text-xs);
+  letter-spacing: 0.02em;
+}
+
+.hero-scene {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+@media (min-width: 900px) {
+  .hero-inner {
+    padding-top: 48px;
+    padding-bottom: 196px;
+  }
+}
+
+/* Tagline Reveal Band */
+.tagline-band {
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  padding-block: 80px;
+}
+
+.tagline-inner {
+  display: grid;
+}
+
+.tagline-statement {
+  max-width: 720px;
+  font-size: var(--text-h2);
+  line-height: var(--leading-heading);
+  letter-spacing: var(--tracking-h2);
+  color: var(--fg-soft);
+}
+
+@media (min-width: 900px) {
+  .tagline-band {
+    padding-block: 112px;
+  }
+}
+
+.reveal-word {
+  color: var(--fg-soft);
+  opacity: 1;
+  transition: color var(--dur-med) var(--ease), opacity var(--dur-med) var(--ease);
+}
+
+html.js .reveal-word {
+  opacity: 0.3;
+}
+
+html.js .reveal-word.is-lit {
+  color: var(--fg);
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html.js .reveal-word {
+    color: var(--fg);
+    opacity: 1;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   2. Illustrated Pillars (#why), Interactive Setup (#setup) & Closing CTA
+   -------------------------------------------------------------------------- */
+.band-intro {
+  display: grid;
+  gap: 20px;
+}
+
+.band-lead {
+  color: var(--fg-muted);
+  font-size: var(--text-body);
+}
+
+.why-wrap {
+  display: grid;
+  gap: 40px;
+}
+
+.why-head {
+  display: grid;
+  gap: 12px;
+  max-width: 600px;
+}
+
+.pillar-grid {
+  gap: 32px;
+}
+
+.pillar-item {
+  display: grid;
+  align-content: start;
+  gap: 12px;
+}
+
+.pillar-frame {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background-color: var(--vellum);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  margin-bottom: 4px;
+}
+
+.pillar-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+.pillar-title {
+  font-size: var(--text-h3);
+  font-weight: var(--weight-regular);
+  line-height: var(--leading-heading);
+  letter-spacing: var(--tracking-h3);
+}
+
+.pillar-body {
+  color: var(--fg-muted);
+  font-size: var(--text-sm);
+}
+
+/* Interactive 3-Step Setup */
+.setup-split {
+  align-items: center;
+}
+
+.step-tabs {
+  display: grid;
+  border-top: 1px solid var(--border);
+}
+
+.step-tab {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 16px;
+  width: 100%;
+  padding: 18px 16px;
+  text-align: left;
+  background-color: transparent;
+  color: var(--fg);
+  border: 0;
+  border-left: 2px solid transparent;
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+}
+
+.step-tab:hover {
+  background-color: var(--paper-2);
+}
+
+.step-tab.is-active {
+  background-color: var(--vellum);
+  border-left-color: var(--accent);
+}
+
+.step-num {
+  color: var(--fg-soft);
+  font-size: var(--text-sm);
+  padding-top: 2px;
+}
+
+.step-tab.is-active .step-num {
+  color: var(--accent);
+}
+
+.step-content {
+  display: grid;
+  gap: 4px;
+}
+
+.step-title {
+  font-size: var(--text-body);
+  font-weight: var(--weight-medium);
+  line-height: var(--leading-tight);
+}
+
+.step-desc {
+  color: var(--fg-muted);
+  font-size: var(--text-sm);
+}
+
+.setup-terminal {
+  display: grid;
+  gap: 0;
+  background-color: var(--vellum);
+  border: 1px solid var(--border);
+}
+
+.setup-terminal-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  background-color: var(--forest);
+  color: var(--paper);
+  font-size: var(--text-xs);
+}
+
+.setup-terminal-bar .cmd-status {
+  color: var(--parchment-glow);
+}
+
+.setup-terminal .cmd-bar {
+  border-left: 0;
+  border-right: 0;
+  border-top: 0;
+  background-color: var(--paper-2);
+}
+
+.setup-output {
+  margin: 0;
+  padding: 20px;
+  font-size: var(--text-xs);
+  line-height: 1.7;
+  color: var(--fg-muted);
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.faq-split {
+  align-items: start;
+}
+
+.faq-list {
+  display: grid;
+}
+
+/* Continuous Dark Forest Closing Band & Footer */
+.closing-forest {
+  position: relative;
+  overflow: hidden;
+  background-color: var(--forest);
+}
+
+.cta-horizon {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+.cta-band {
+  position: relative;
+  z-index: 2;
+  background-color: transparent;
+  padding-bottom: 56px;
+}
+
+.cta-inner {
+  position: relative;
+  z-index: 2;
+}
+
+.cta-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 24px;
+}
+
+.forest-footer {
+  position: relative;
+  z-index: 2;
+  padding-block: 48px 56px;
+}
+
+.forest-footer-inner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 32px;
+}
+
+.forest-footer-brand {
+  display: grid;
+  gap: 12px;
+}
+
+.footer-logo-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 16px;
+  color: var(--paper);
+  text-decoration: none;
+}
+
+.footer-logo-mark {
+  width: 56px;
+  height: 56px;
+  flex-shrink: 0;
+}
+
+.footer-logo-wordmark {
+  font-size: clamp(28px, 24px + 1vw, 36px);
+  line-height: 1;
+  font-weight: var(--weight-medium);
+  letter-spacing: -0.03em;
+}
+
+.footer-meta {
+  color: var(--fg-soft);
+  font-size: var(--text-xs);
+}
+
+.forest-footer-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 24px;
+  font-size: var(--text-sm);
+}

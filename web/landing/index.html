@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Pergamon: Offline knowledge on one drive</title>
+  <meta name="description" content="Put everything worth keeping on one drive. An open source offline library verified with BLAKE3, running under 64 MB of RAM on a Raspberry Pi or thumb drive.">
+  <meta property="og:title" content="Pergamon: Offline knowledge on one drive">
+  <meta property="og:description" content="An open source offline library built to preserve practical human knowledge on a single drive, readable without the internet.">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Pergamon">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Crect width='120' height='120' rx='24' fill='%23181818'/%3E%3Cpath fill='%23FFFFFF' fill-rule='evenodd' d='M 16 8 H 60 A 40 40 0 0 1 76 84.66 V 46.5 H 44 V 100 L 32 112 H 16 Z M 36 24 H 84 V 32 H 36 Z M 39 36 H 81 L 76 42.5 H 44 Z'/%3E%3Cpath fill='%23FFFFFF' d='M 50 93 L 50 55.5 A 3.5 3.5 0 0 1 57 55.5 L 57 87.5 Z M 63 85 L 63 55.5 A 3.5 3.5 0 0 1 70 55.5 L 70 85 Z'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500&family=Geist+Mono:wght@400;500&display=swap">
+  <script>document.documentElement.classList.add('js');</script>
+  <link rel="stylesheet" href="../design-system/tokens.css">
+  <link rel="stylesheet" href="../design-system/components.css">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <main id="main">
+    <section class="hero band-inverse" id="top">
+      <canvas class="ascii-canvas hero-scene" id="ascii-world" aria-hidden="true"></canvas>
+
+      <div class="wrap hero-head-wrap">
+        <header class="site-head">
+          <a class="head-brand" href="index.html">
+            <svg width="24" height="24" viewBox="0 0 120 120" fill="none" aria-hidden="true">
+              <path fill="currentColor" fill-rule="evenodd" d="M 16 8 H 60 A 40 40 0 0 1 76 84.66 V 46.5 H 44 V 100 L 32 112 H 16 Z M 36 24 H 84 V 32 H 36 Z M 39 36 H 81 L 76 42.5 H 44 Z"/>
+              <path fill="currentColor" d="M 50 93 L 50 55.5 A 3.5 3.5 0 0 1 57 55.5 L 57 87.5 Z M 63 85 L 63 55.5 A 3.5 3.5 0 0 1 70 55.5 L 70 85 Z"/>
+            </svg>
+            <span>Pergamon</span>
+          </a>
+
+          <nav class="head-nav" aria-label="Primary">
+            <a class="head-link" href="#why">Why</a>
+            <a class="head-link" href="#setup">Setup</a>
+            <a class="head-link" href="#faq">FAQ</a>
+            <!-- Swap for final repository URL when ready -->
+            <a class="head-link" href="https://github.com/pergamon-library/pergamon" target="_blank" rel="noopener noreferrer">GitHub</a>
+            <a class="btn btn-sm btn-primary" href="../build-your-ark/index.html">Build your ark</a>
+          </nav>
+
+          <button type="button" class="menu-trigger" id="menu-trigger" aria-expanded="false" aria-controls="menu-drawer">
+            Menu
+          </button>
+        </header>
+
+        <nav class="menu-drawer" id="menu-drawer" aria-label="Mobile" hidden>
+          <a class="head-link" href="#why">Why</a>
+          <a class="head-link" href="#setup">Setup</a>
+          <a class="head-link" href="#faq">FAQ</a>
+          <!-- Swap for final repository URL when ready -->
+          <a class="head-link" href="https://github.com/pergamon-library/pergamon" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a class="btn btn-primary" href="../build-your-ark/index.html">Build your ark</a>
+        </nav>
+      </div>
+
+      <div class="wrap hero-inner">
+        <div class="hero-copy">
+          <h1>Human knowledge,<br>kept on one drive.</h1>
+          <p class="hero-lead">Put medicine, agriculture, engineering, Wikipedia, and maps on a single thumb drive. Plug it into a Raspberry Pi and forget about it until you need it.</p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="../build-your-ark/index.html">Build your ark</a>
+            <a class="text-link" href="#setup">Read setup</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="why" class="band band-paper">
+      <div class="wrap why-wrap">
+        <div class="why-head">
+          <h2>Built to sit quietly until needed</h2>
+          <p class="band-lead">One portable archive with no accounts, no cloud, and no moving parts.</p>
+        </div>
+
+        <div class="grid-3 pillar-grid">
+          <article class="pillar-item">
+            <div class="pillar-frame">
+              <canvas class="ascii-canvas pillar-canvas" data-art="drive" aria-hidden="true"></canvas>
+            </div>
+            <h3 class="pillar-title">One drive, ten pillars</h3>
+            <p class="pillar-body">Medicine, water, agriculture, engineering, Wikipedia, and offline maps compressed into portable .perg packs on a single thumb drive.</p>
+          </article>
+
+          <article class="pillar-item">
+            <div class="pillar-frame">
+              <canvas class="ascii-canvas pillar-canvas" data-art="pi" aria-hidden="true"></canvas>
+            </div>
+            <h3 class="pillar-title">Runs on a Pi, zero internet</h3>
+            <p class="pillar-body">Serves full text search and clean HTML in under 64 MB of RAM on a Raspberry Pi Zero 2W or Pi 3. Any phone or laptop on your local network can read it.</p>
+          </article>
+
+          <article class="pillar-item">
+            <div class="pillar-frame">
+              <canvas class="ascii-canvas pillar-canvas" data-art="vault" aria-hidden="true"></canvas>
+            </div>
+            <h3 class="pillar-title">Verified for 50 years</h3>
+            <p class="pillar-body">Every block is hashed with BLAKE3 to catch silent bit rot, and any archive exports back to a plain SQLite database readable by standard tools.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="band band-vellum tagline-band" aria-label="Core idea">
+      <div class="wrap tagline-inner">
+        <p class="tagline-statement" id="tagline-reveal">
+          <span class="reveal-word">Put</span>
+          <span class="reveal-word">everything</span>
+          <span class="reveal-word">worth</span>
+          <span class="reveal-word">keeping</span>
+          <span class="reveal-word">on</span>
+          <span class="reveal-word">one</span>
+          <span class="reveal-word">drive.</span><br>
+          <span class="reveal-word">Forget</span>
+          <span class="reveal-word">about</span>
+          <span class="reveal-word">it</span>
+          <span class="reveal-word">until</span>
+          <span class="reveal-word">the</span>
+          <span class="reveal-word">day</span>
+          <span class="reveal-word">you</span>
+          <span class="reveal-word">need</span>
+          <span class="reveal-word">it.</span>
+        </p>
+      </div>
+    </section>
+
+    <section id="setup" class="band band-paper">
+      <div class="wrap split-5-7 setup-split">
+        <div class="band-intro">
+          <h2>Set it up in three steps</h2>
+          <p class="band-lead">Pick your packs in Build your ark, compile them locally, and plug the drive into a Pi.</p>
+
+          <div class="step-tabs" role="tablist" aria-label="Setup steps">
+            <button type="button" class="step-tab is-active" role="tab" aria-selected="true" data-step="0">
+              <span class="step-num mono">01</span>
+              <span class="step-content">
+                <span class="step-title">Build a pack</span>
+                <span class="step-desc">Compile local manuals, Markdown, HTML, or open dumps into a compressed .perg archive.</span>
+              </span>
+            </button>
+
+            <button type="button" class="step-tab" role="tab" aria-selected="false" data-step="1">
+              <span class="step-num mono">02</span>
+              <span class="step-content">
+                <span class="step-title">Verify integrity</span>
+                <span class="step-desc">Check every block for damage before sealing the drive.</span>
+              </span>
+            </button>
+
+            <button type="button" class="step-tab" role="tab" aria-selected="false" data-step="2">
+              <span class="step-num mono">03</span>
+              <span class="step-content">
+                <span class="step-title">Serve locally</span>
+                <span class="step-desc">Start the offline server on your Pi and open pergamon.local from any device nearby.</span>
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <div class="setup-terminal">
+          <div class="setup-terminal-bar">
+            <span class="mono" id="setup-step-label">01 / Build a pack</span>
+            <span class="cmd-status mono" id="setup-copy-status" role="status" aria-live="polite"></span>
+          </div>
+
+          <div class="cmd-bar">
+            <span class="cmd-prompt" aria-hidden="true">$</span>
+            <code class="cmd-code" id="setup-cmd">pergamon build folder --input ./manuals --output ./packs/manuals.perg --pack-id manuals</code>
+            <button type="button" class="cmd-copy" data-copy-target="setup-cmd">Copy</button>
+          </div>
+
+          <pre class="setup-output mono" id="setup-output">Scanning ./manuals ... 142 documents
+Indexing FTS5 metadata ... done
+Compressing solid blocks (Zstd) ... 68.4 MB -> 19.2 MB
+Wrote ./packs/manuals.perg (BLAKE3 sealed)</pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="faq" class="band band-vellum">
+      <div class="wrap split-4-8 faq-split">
+        <div class="band-intro">
+          <h2>Questions</h2>
+          <p class="band-lead">Plain answers about how Pergamon works today.</p>
+        </div>
+
+        <div class="faq-list">
+          <details class="disclosure">
+            <summary>
+              <span>What hardware do I need?</span>
+              <svg class="disclosure-chevron" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                <path d="m6 9 6 6 6-6"/>
+              </svg>
+            </summary>
+            <div class="disclosure-body">
+              <p>Any Linux or macOS machine works, including a Raspberry Pi Zero 2W or Pi 3. Everything fits on a single thumb drive or SD card.</p>
+            </div>
+          </details>
+
+          <details class="disclosure">
+            <summary>
+              <span>Are official .perg mirrors live yet?</span>
+              <svg class="disclosure-chevron" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                <path d="m6 9 6 6 6-6"/>
+              </svg>
+            </summary>
+            <div class="disclosure-body">
+              <p>Not yet. Build your ark ships with a preview catalog today, and you can build your own packs directly from open dumps using the CLI.</p>
+            </div>
+          </details>
+
+          <details class="disclosure">
+            <summary>
+              <span>Why .perg instead of a folder of PDFs?</span>
+              <svg class="disclosure-chevron" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                <path d="m6 9 6 6 6-6"/>
+              </svg>
+            </summary>
+            <div class="disclosure-body">
+              <p>Raw folders are slow to search on low power hardware and give no warning when files silently corrupt. A .perg archive stays indexed, compressed, and verifiable.</p>
+            </div>
+          </details>
+
+          <details class="disclosure">
+            <summary>
+              <span>Who builds Pergamon and what is the license?</span>
+              <svg class="disclosure-chevron" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                <path d="m6 9 6 6 6-6"/>
+              </svg>
+            </summary>
+            <div class="disclosure-body">
+              <p>Pergamon is an independent passion project built by one person under the AGPL v3 license. No accounts, no telemetry, and no internet required.</p>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <div class="closing-forest band-inverse">
+      <canvas class="ascii-canvas cta-horizon" id="cta-horizon" aria-hidden="true"></canvas>
+
+      <section class="band cta-band">
+        <div class="wrap split-5-7 cta-inner">
+          <h2>Start with one drive</h2>
+          <div class="band-intro">
+            <p class="band-lead">Configure your archive in Build your ark and assemble it locally.</p>
+            <div class="cta-actions">
+              <a class="btn btn-primary" href="../build-your-ark/index.html">Build your ark</a>
+              <!-- Swap for final repository URL when ready -->
+              <a class="text-link" href="https://github.com/pergamon-library/pergamon" target="_blank" rel="noopener noreferrer">GitHub</a>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <footer class="forest-footer">
+        <div class="wrap forest-footer-inner">
+          <div class="forest-footer-brand">
+            <a class="footer-logo-link" href="#top" aria-label="Back to top">
+              <svg class="footer-logo-mark" width="56" height="56" viewBox="0 0 120 120" fill="none" aria-hidden="true">
+                <path fill="currentColor" fill-rule="evenodd" d="M 16 8 H 60 A 40 40 0 0 1 76 84.66 V 46.5 H 44 V 100 L 32 112 H 16 Z M 36 24 H 84 V 32 H 36 Z M 39 36 H 81 L 76 42.5 H 44 Z"/>
+                <path fill="currentColor" d="M 50 93 L 50 55.5 A 3.5 3.5 0 0 1 57 55.5 L 57 87.5 Z M 63 85 L 63 55.5 A 3.5 3.5 0 0 1 70 55.5 L 70 85 Z"/>
+              </svg>
+              <span class="footer-logo-wordmark">Pergamon</span>
+            </a>
+            <p class="footer-meta mono">Open source · AGPL v3</p>
+          </div>
+
+          <nav class="forest-footer-links" aria-label="Footer">
+            <a class="text-link" href="../build-your-ark/index.html">Build your ark</a>
+            <!-- Swap for final repository URL when ready -->
+            <a class="text-link" href="https://github.com/pergamon-library/pergamon" target="_blank" rel="noopener noreferrer">GitHub</a>
+            <a class="text-link" href="privacy.html">Privacy</a>
+            <a class="text-link" href="terms.html">Terms</a>
+          </nav>
+        </div>
+      </footer>
+    </div>
+  </main>
+
+  <script src="app.js" defer></script>
+</body>
+</html>
