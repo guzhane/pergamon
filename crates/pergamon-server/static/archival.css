@@ -1943,6 +1943,67 @@ body.theme-eink .wiki-diff-removed {
     line-height: 0;
     overflow: hidden;
   }
+  .maps-svg-wrap.has-gl-map {
+    height: clamp(480px, 68vh, 680px);
+  }
+  .maps-svg-wrap.has-gl-map .maps-svg {
+    display: none;
+  }
+  .maps-controls .btn[hidden] {
+    display: none;
+  }
+  .maps-disclosure {
+    margin: 0;
+  }
+  .maps-disclosure-summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    cursor: pointer;
+    list-style: none;
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--ink-secondary);
+    padding: 4px 0;
+    user-select: none;
+  }
+  .maps-disclosure-summary::-webkit-details-marker {
+    display: none;
+  }
+  .maps-disclosure-summary::after {
+    content: "+";
+    font-family: var(--font-mono);
+    font-size: 0.9rem;
+    color: var(--ink-muted);
+  }
+  .maps-disclosure[open] > .maps-disclosure-summary::after {
+    content: "\2212";
+  }
+  .maps-disclosure-summary:hover {
+    color: var(--ink);
+  }
+  .maps-disclosure-body {
+    margin-top: 10px;
+  }
+  .maps-places-disclosure {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--surface);
+    padding: 10px 14px;
+  }
+  .maps-places-disclosure > .maps-disclosure-summary {
+    padding: 2px 0;
+    font-size: 0.85rem;
+  }
+  .maps-canvas .maplibregl-ctrl-attrib {
+    font-size: 10px;
+    background: rgba(255, 253, 250, 0.78);
+    color: var(--ink-muted);
+  }
+  body.theme-dark .maps-canvas .maplibregl-ctrl-attrib {
+    background: rgba(22, 20, 18, 0.78);
+    color: var(--ink-muted);
+  }
   .maps-svg {
     display: block;
     width: 100%;
@@ -2066,18 +2127,6 @@ body.theme-eink .wiki-diff-removed {
     fill: var(--ink);
     font-family: var(--font-mono);
     font-size: 10px;
-  }
-  .maps-footer-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-    padding: 8px 14px;
-    border-top: 1px solid var(--border);
-    background: var(--surface);
-    font-size: 0.75rem;
-    color: var(--ink-muted);
   }
   .map-archive-card {
     padding: 10px 11px;

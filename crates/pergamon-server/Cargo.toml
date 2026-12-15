@@ -20,4 +20,6 @@ tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 blake3.workspace = true
+flate2.workspace = true
+image-webp.workspace = true
 pulldown-cmark.workspace = true

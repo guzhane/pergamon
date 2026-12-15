@@ -53,12 +53,43 @@ const SVG_PLOT_Y: f64 = 24.0;
 const SVG_PLOT_W: f64 = 720.0;
 const SVG_PLOT_H: f64 = 396.0;
 
+/// Content-Security-Policy for `/maps`: strictly `'self'`-only (zero external origins),
+/// with `blob:` workers/images allowed for offline MapLibre GL JS & `maplibre-contour`.
+const MAPS_HTML_CSP: &str = "default-src 'self'; img-src 'self' data: blob:; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; worker-src 'self' blob:; child-src 'self' blob:; font-src 'self'; connect-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'";
+
+const MAPLIBRE_GL_JS: &[u8] = include_bytes!("../static/vendor/maps/maplibre-gl.js");
+const MAPLIBRE_GL_CSS: &[u8] = include_bytes!("../static/vendor/maps/maplibre-gl.css");
+const PMTILES_JS: &[u8] = include_bytes!("../static/vendor/maps/pmtiles.js");
+const MAPLIBRE_CONTOUR_JS: &[u8] = include_bytes!("../static/vendor/maps/maplibre-contour.js");
+const OL_JS: &[u8] = include_bytes!("../static/vendor/maps/ol.js");
+const OL_CSS: &[u8] = include_bytes!("../static/vendor/maps/ol.css");
+const GLYPH_NOTO_REG_0_255: &[u8] =
+    include_bytes!("../static/vendor/maps/glyphs/Noto Sans Regular/0-255.pbf");
+const GLYPH_NOTO_REG_256_511: &[u8] =
+    include_bytes!("../static/vendor/maps/glyphs/Noto Sans Regular/256-511.pbf");
+const GLYPH_NOTO_MED_0_255: &[u8] =
+    include_bytes!("../static/vendor/maps/glyphs/Noto Sans Medium/0-255.pbf");
+const GLYPH_NOTO_MED_256_511: &[u8] =
+    include_bytes!("../static/vendor/maps/glyphs/Noto Sans Medium/256-511.pbf");
+
 /// Returns the sub-router for offline maps, gazetteer search, and PMTiles Range serving.
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/maps", get(maps_handler))
         .route("/maps/tiles/{map_id}", get(maps_tile_handler))
+        .route("/maps/tiles/{map_id}/{z}/{x}/{y}", get(maps_zxy_tile_handler))
+        .route("/maps/elev/{map_id}/{z}/{x}/{y}", get(maps_elev_grid_handler))
         .route("/maps/api/places", get(maps_api_places_handler))
+        .route("/maps/assets/maplibre-gl.js", get(asset_maplibre_js))
+        .route("/maps/assets/maplibre-gl.css", get(asset_maplibre_css))
+        .route("/maps/assets/pmtiles.js", get(asset_pmtiles_js))
+        .route("/maps/assets/maplibre-contour.js", get(asset_contour_js))
+        .route("/maps/assets/ol.js", get(asset_ol_js))
+        .route("/maps/assets/ol.css", get(asset_ol_css))
+        .route(
+            "/maps/assets/glyphs/{fontstack}/{range}",
+            get(asset_glyph_pbf),
+        )
 }
 
 /// Parsed metadata from a 127-byte PMTiles v3 binary header.
@@ -635,15 +666,12 @@ struct MapArchiveView {
     tile_url: String,
     size_human: String,
     tile_type_label: String,
-    compression_label: String,
     min_zoom: u8,
     max_zoom: u8,
     min_lon: String,
     min_lat: String,
     max_lon: String,
     max_lat: String,
-    addressed_tiles_count: u64,
-    bounds_label: String,
     center_href: String,
 }
 
@@ -695,7 +723,6 @@ struct MapsTemplate {
     view_max_lon: String,
     view_min_lat: String,
     view_max_lat: String,
-    viewport_bounds_label: String,
     center_svg_x: String,
     center_svg_y: String,
     center_cross_x1: String,
@@ -835,25 +862,28 @@ async fn maps_handler(
                 tile_url: m.tile_url.clone(),
                 size_human: m.size_human.clone(),
                 tile_type_label: m.tile_type_label.clone(),
-                compression_label: m.compression_label.clone(),
                 min_zoom: m.header.min_zoom,
                 max_zoom: m.header.max_zoom,
                 min_lon: format!("{:.6}", m.header.min_lon),
                 min_lat: format!("{:.6}", m.header.min_lat),
                 max_lon: format!("{:.6}", m.header.max_lon),
                 max_lat: format!("{:.6}", m.header.max_lat),
-                addressed_tiles_count: m.header.addressed_tiles_count,
-                bounds_label: format!(
-                    "{:.2}, {:.2} to {:.2}, {:.2}",
-                    m.header.min_lat, m.header.min_lon, m.header.max_lat, m.header.max_lon
-                ),
-                center_href: build_maps_href(
-                    m.header.center_lat,
-                    m.header.center_lon,
-                    m.header.center_zoom.min(18),
-                    q_ref,
-                    None,
-                ),
+                center_href: {
+                    let lat_span = (m.header.max_lat - m.header.min_lat).abs();
+                    let lon_span = (m.header.max_lon - m.header.min_lon).abs();
+                    let fit_zoom = (360.0 / lon_span.max(lat_span * 1.6).max(0.05))
+                        .log2()
+                        .round()
+                        .clamp(1.0, 14.0) as u8;
+                    let target_zoom = if m.header.center_zoom > m.header.min_zoom {
+                        m.header.center_zoom.min(18)
+                    } else {
+                        fit_zoom.clamp(m.header.min_zoom, m.header.max_zoom.min(18))
+                    };
+                    let center_lat = (m.header.min_lat + m.header.max_lat) / 2.0;
+                    let center_lon = (m.header.min_lon + m.header.max_lon) / 2.0;
+                    build_maps_href(center_lat, center_lon, target_zoom, q_ref, None)
+                },
             })
             .collect();
 
@@ -871,10 +901,6 @@ async fn maps_handler(
             view_max_lon: format!("{:.6}", viewport.max_lon),
             view_min_lat: format!("{:.6}", viewport.min_lat),
             view_max_lat: format!("{:.6}", viewport.max_lat),
-            viewport_bounds_label: format!(
-                "{:.3}, {:.3} → {:.3}, {:.3}",
-                viewport.min_lat, viewport.min_lon, viewport.max_lat, viewport.max_lon
-            ),
             center_svg_x: format!("{center_x:.1}"),
             center_svg_y: format!("{center_y:.1}"),
             center_cross_x1: format!("{:.1}", center_x - 16.0),
@@ -902,7 +928,12 @@ async fn maps_handler(
     .await;
 
     match tmpl_res {
-        Ok(Ok(html)) => (StatusCode::OK, Html(html)).into_response(),
+        Ok(Ok(html)) => (
+            StatusCode::OK,
+            [(header::CONTENT_SECURITY_POLICY, MAPS_HTML_CSP)],
+            Html(html),
+        )
+            .into_response(),
         Ok(Err(err)) => {
             tracing::error!(error = %err, "maps template render failed");
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
@@ -974,6 +1005,400 @@ async fn maps_tile_handler(
     };
 
     media_routes::stream_file_range(&path, "application/vnd.pmtiles", range_header).await
+}
+
+async fn asset_maplibre_js() -> Response {
+    static_map_asset(MAPLIBRE_GL_JS, "application/javascript; charset=utf-8")
+}
+
+async fn asset_maplibre_css() -> Response {
+    static_map_asset(MAPLIBRE_GL_CSS, "text/css; charset=utf-8")
+}
+
+async fn asset_pmtiles_js() -> Response {
+    static_map_asset(PMTILES_JS, "application/javascript; charset=utf-8")
+}
+
+async fn asset_contour_js() -> Response {
+    static_map_asset(MAPLIBRE_CONTOUR_JS, "application/javascript; charset=utf-8")
+}
+
+async fn asset_ol_js() -> Response {
+    static_map_asset(OL_JS, "application/javascript; charset=utf-8")
+}
+
+async fn asset_ol_css() -> Response {
+    static_map_asset(OL_CSS, "text/css; charset=utf-8")
+}
+
+async fn asset_glyph_pbf(AxumPath((fontstack, range)): AxumPath<(String, String)>) -> Response {
+    let is_medium = fontstack.to_ascii_lowercase().contains("medium")
+        || fontstack.to_ascii_lowercase().contains("bold");
+    let bytes: &'static [u8] = match (is_medium, range.as_str()) {
+        (false, "0-255.pbf") => GLYPH_NOTO_REG_0_255,
+        (false, "256-511.pbf") => GLYPH_NOTO_REG_256_511,
+        (true, "0-255.pbf") => GLYPH_NOTO_MED_0_255,
+        (true, "256-511.pbf") => GLYPH_NOTO_MED_256_511,
+        // Return an empty valid protobuf for unbundled Unicode blocks so MapLibre never errors offline.
+        _ => &[],
+    };
+    static_map_asset(bytes, "application/x-protobuf")
+}
+
+fn static_map_asset(bytes: &'static [u8], content_type: &'static str) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+/// Serves an individual `(z, x, y)` tile directly from a validated PMTiles v3 archive.
+/// Used by offline Web Workers (such as `maplibre-contour`) that request standard ZXY tile URLs.
+async fn maps_zxy_tile_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath((map_id, z, x, y)): AxumPath<(String, u8, u64, u64)>,
+) -> Response {
+    if !is_valid_map_id(&map_id) || z > 24 {
+        return (StatusCode::BAD_REQUEST, "Invalid tile coordinates").into_response();
+    }
+    let Some(path) = resolve_map_file_path_async(state.registry.packs_dir(), &map_id).await else {
+        return (StatusCode::NOT_FOUND, "Map archive not found").into_response();
+    };
+
+    let res = tokio::task::spawn_blocking(move || read_pmtiles_zxy_tile(&path, z, x, y)).await;
+    match res {
+        Ok(Ok(Some((bytes, content_type, is_gzip)))) => {
+            let mut builder = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::CACHE_CONTROL, "public, max-age=86400");
+            if is_gzip {
+                builder = builder.header(header::CONTENT_ENCODING, "gzip");
+            }
+            builder
+                .body(axum::body::Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Ok(Ok(None)) => StatusCode::NOT_FOUND.into_response(),
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "PMTiles ZXY tile read failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "blocking PMTiles ZXY tile task failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// Decodes a Terrarium WebP DEM tile server-side into a compact 65x65 little-endian `i16`
+/// elevation grid (meters). Decoding in Rust guarantees bit-exact elevation values immune to
+/// browser `<canvas>` fingerprinting noise (`getImageData` RGB perturbation).
+async fn maps_elev_grid_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath((map_id, z, x, y)): AxumPath<(String, u8, u64, u64)>,
+) -> Response {
+    if !is_valid_map_id(&map_id) || z > 24 {
+        return (StatusCode::BAD_REQUEST, "Invalid tile coordinates").into_response();
+    }
+    let Some(path) = resolve_map_file_path_async(state.registry.packs_dir(), &map_id).await else {
+        return (StatusCode::NOT_FOUND, "Map archive not found").into_response();
+    };
+
+    let res = tokio::task::spawn_blocking(move || decode_terrarium_elev_grid(&path, z, x, y)).await;
+    match res {
+        Ok(Ok(Some(grid_bytes))) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::CACHE_CONTROL, "public, max-age=86400")
+            .body(axum::body::Body::from(grid_bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Ok(Ok(None)) => StatusCode::NOT_FOUND.into_response(),
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "Terrarium elevation grid decode failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "blocking elevation grid task failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+fn decode_terrarium_elev_grid(
+    path: &Path,
+    z: u8,
+    x: u64,
+    y: u64,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let Some((raw_bytes, content_type, is_gzip)) = read_pmtiles_zxy_tile(path, z, x, y)? else {
+        return Ok(None);
+    };
+    if content_type != "image/webp" {
+        return Ok(None);
+    }
+    let webp_bytes = if is_gzip {
+        let mut dec = flate2::read::GzDecoder::new(&raw_bytes[..]);
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out)?;
+        out
+    } else {
+        raw_bytes
+    };
+
+    let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(&webp_bytes))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    let (w_u32, h_u32) = decoder.dimensions();
+    let w = w_u32 as usize;
+    let h = h_u32 as usize;
+    if w < 2 || h < 2 || w > 2048 || h > 2048 {
+        return Ok(None);
+    }
+    let bpp = if decoder.has_alpha() { 4usize } else { 3usize };
+    let mut pixels = vec![0u8; w * h * bpp];
+    decoder
+        .read_image(&mut pixels)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+
+    const G: usize = 64;
+    const SIDE: usize = G + 1;
+    let mut raw_grid = [0.0f32; SIDE * SIDE];
+    for gy in 0..SIDE {
+        let sy = (gy * (h - 1) + G / 2) / G;
+        let row = sy * w;
+        for gx in 0..SIDE {
+            let sx = (gx * (w - 1) + G / 2) / G;
+            let p = (row + sx) * bpp;
+            let elev = f32::from(pixels[p]) * 256.0
+                + f32::from(pixels[p + 1])
+                + f32::from(pixels[p + 2]) / 256.0
+                - 32768.0;
+            raw_grid[gy * SIDE + gx] = elev;
+        }
+    }
+
+    // Gentle 3x3 Gaussian smoothing on interior cells (preserve exact border cells so tile seams align).
+    let mut out = Vec::with_capacity(SIDE * SIDE * 2);
+    for gy in 0..SIDE {
+        for gx in 0..SIDE {
+            let idx = gy * SIDE + gx;
+            let val = if gy == 0 || gy == G || gx == 0 || gx == G || raw_grid[idx] <= 0.5 {
+                raw_grid[idx]
+            } else {
+                let s = raw_grid[idx - SIDE - 1]
+                    + 2.0 * raw_grid[idx - SIDE]
+                    + raw_grid[idx - SIDE + 1]
+                    + 2.0 * raw_grid[idx - 1]
+                    + 4.0 * raw_grid[idx]
+                    + 2.0 * raw_grid[idx + 1]
+                    + raw_grid[idx + SIDE - 1]
+                    + 2.0 * raw_grid[idx + SIDE]
+                    + raw_grid[idx + SIDE + 1];
+                s / 16.0
+            };
+            let meters = val.round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+            out.extend_from_slice(&meters.to_le_bytes());
+        }
+    }
+    Ok(Some(out))
+}
+
+struct PmtilesDirEntry {
+    tile_id: u64,
+    offset: u64,
+    length: u32,
+    run_length: u32,
+}
+
+fn read_pmtiles_zxy_tile(
+    path: &Path,
+    z: u8,
+    x: u64,
+    y: u64,
+) -> std::io::Result<Option<(Vec<u8>, &'static str, bool)>> {
+    use std::io::{Seek as _, SeekFrom};
+
+    let mut file = File::open(path)?;
+    let mut hdr = [0u8; PMTILES_V3_HEADER_LEN];
+    file.read_exact(&mut hdr)?;
+    if &hdr[0..7] != PMTILES_MAGIC || hdr[7] != PMTILES_SPEC_VERSION_3 {
+        return Ok(None);
+    }
+
+    let root_dir_offset = read_u64_le(&hdr, 8);
+    let root_dir_len = read_u64_le(&hdr, 16);
+    let leaf_dirs_offset = read_u64_le(&hdr, 40);
+    let tile_data_offset = read_u64_le(&hdr, 56);
+    let internal_comp = hdr[97];
+    let tile_comp = hdr[98];
+    let tile_type = hdr[99];
+
+    let max_idx = 1u64 << z;
+    if x >= max_idx || y >= max_idx {
+        return Ok(None);
+    }
+    let tile_id = pmtiles_zxy_to_id(z, x, y);
+
+    let mut dir_off = root_dir_offset;
+    let mut dir_len = root_dir_len;
+    let found = 'lookup: {
+        for _ in 0..3 {
+            if dir_len == 0 || dir_len > 16 * 1024 * 1024 {
+                break 'lookup None;
+            }
+            let mut raw = vec![0u8; dir_len as usize];
+            file.seek(SeekFrom::Start(dir_off))?;
+            file.read_exact(&mut raw)?;
+            let dir_bytes = match internal_comp {
+                1 => raw,
+                2 => {
+                    let mut dec = flate2::read::GzDecoder::new(&raw[..]);
+                    let mut out = Vec::new();
+                    dec.read_to_end(&mut out)?;
+                    out
+                }
+                _ => break 'lookup None,
+            };
+            let entries = decode_pmtiles_dir(&dir_bytes);
+            let Some(entry) = find_pmtiles_entry(&entries, tile_id) else {
+                break 'lookup None;
+            };
+            if entry.run_length == 0 {
+                dir_off = leaf_dirs_offset.saturating_add(entry.offset);
+                dir_len = u64::from(entry.length);
+            } else {
+                break 'lookup Some((entry.offset, entry.length));
+            }
+        }
+        None
+    };
+
+    let Some((off, len)) = found else {
+        return Ok(None);
+    };
+    if len == 0 || len > 16 * 1024 * 1024 {
+        return Ok(None);
+    }
+
+    let mut tile_bytes = vec![0u8; len as usize];
+    file.seek(SeekFrom::Start(tile_data_offset.saturating_add(off)))?;
+    file.read_exact(&mut tile_bytes)?;
+
+    let content_type = match tile_type {
+        1 => "application/vnd.mapbox-vector-tile",
+        2 => "image/png",
+        3 => "image/jpeg",
+        4 => "image/webp",
+        5 => "image/avif",
+        _ => "application/octet-stream",
+    };
+    Ok(Some((tile_bytes, content_type, tile_comp == 2)))
+}
+
+fn read_varint(bytes: &[u8], pos: &mut usize) -> u64 {
+    let mut res = 0u64;
+    let mut shift = 0u32;
+    while *pos < bytes.len() && shift < 64 {
+        let b = bytes[*pos];
+        *pos += 1;
+        res |= u64::from(b & 0x7f) << shift;
+        if (b & 0x80) == 0 {
+            break;
+        }
+        shift += 7;
+    }
+    res
+}
+
+fn decode_pmtiles_dir(bytes: &[u8]) -> Vec<PmtilesDirEntry> {
+    let mut pos = 0usize;
+    let n = read_varint(bytes, &mut pos) as usize;
+    if n == 0 || n > 200_000 {
+        return Vec::new();
+    }
+    let mut entries = Vec::with_capacity(n);
+    let mut last_id = 0u64;
+    for _ in 0..n {
+        last_id = last_id.wrapping_add(read_varint(bytes, &mut pos));
+        entries.push(PmtilesDirEntry {
+            tile_id: last_id,
+            offset: 0,
+            length: 0,
+            run_length: 0,
+        });
+    }
+    for e in &mut entries {
+        e.run_length = read_varint(bytes, &mut pos) as u32;
+    }
+    for e in &mut entries {
+        e.length = read_varint(bytes, &mut pos) as u32;
+    }
+    for i in 0..n {
+        let tmp = read_varint(bytes, &mut pos);
+        if i > 0 && tmp == 0 {
+            entries[i].offset = entries[i - 1]
+                .offset
+                .saturating_add(u64::from(entries[i - 1].length));
+        } else {
+            entries[i].offset = tmp.saturating_sub(1);
+        }
+    }
+    entries
+}
+
+fn find_pmtiles_entry(entries: &[PmtilesDirEntry], tile_id: u64) -> Option<&PmtilesDirEntry> {
+    let mut m = 0isize;
+    let mut n = entries.len() as isize - 1;
+    while m <= n {
+        let k = (m + n) >> 1;
+        let e = &entries[k as usize];
+        if tile_id < e.tile_id {
+            n = k - 1;
+        } else if tile_id > e.tile_id {
+            m = k + 1;
+        } else {
+            return Some(e);
+        }
+    }
+    if n >= 0 {
+        let cand = &entries[n as usize];
+        if cand.run_length == 0 || tile_id.saturating_sub(cand.tile_id) < u64::from(cand.run_length)
+        {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn pmtiles_zxy_to_id(z: u8, x: u64, y: u64) -> u64 {
+    if z == 0 {
+        return 0;
+    }
+    let base = ((1u64 << (2 * u32::from(z))) - 1) / 3;
+    let n = 1u64 << z;
+    let mut tx = x;
+    let mut ty = y;
+    let mut d = 0u64;
+    let mut s = n >> 1;
+    while s > 0 {
+        let rx = u64::from((tx & s) > 0);
+        let ry = u64::from((ty & s) > 0);
+        d += s * s * ((3 * rx) ^ ry);
+        if ry == 0 {
+            if rx == 1 {
+                tx = n - 1 - tx;
+                ty = n - 1 - ty;
+            }
+            std::mem::swap(&mut tx, &mut ty);
+        }
+        s >>= 1;
+    }
+    base + d
 }
 
 // ============================================================================

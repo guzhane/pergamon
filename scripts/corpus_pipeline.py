@@ -3895,6 +3895,56 @@ def _build_world_maps_and_gazetteer(ctx: PipelineContext) -> None:
             os.replace(tmp_dest, reg_map)
             log(f"  [Installed] {reg_map} ({fmt_bytes(reg_map.stat().st_size)})")
 
+        # Companion regional Copernicus 30m Terrarium DEM (zoom 0-12) for offline contour lines.
+        reg_terrain_cache = maps_cache / "regional-terrain.pmtiles"
+        reg_terrain_map = ctx.packs_dir / "regional-terrain.perg-map"
+        if not ctx.download_only and not ctx.dry_run and reg_terrain_map.is_file() and reg_terrain_map.stat().st_size >= 127:
+            log(f"  [Skip] {reg_terrain_map.name} already exists ({fmt_bytes(reg_terrain_map.stat().st_size)}).")
+            return
+        if ctx.dry_run:
+            if ctx.process_only:
+                st = "PRESENT" if reg_terrain_cache.is_file() else "MISSING"
+                log(f"  [Dry-Run Cache {st}] Regional terrain DEM: {reg_terrain_cache} -> {reg_terrain_map}")
+            else:
+                log(f"  [Dry-Run] pmtiles extract Mapterhorn --bbox={ctx.map_bbox} --maxzoom=12 -> {reg_terrain_cache}")
+            return
+
+        if not (reg_terrain_cache.is_file() and reg_terrain_cache.stat().st_size >= 127):
+            if not ctx.process_only:
+                maps_cache.mkdir(parents=True, exist_ok=True)
+                try:
+                    with tempfile.TemporaryDirectory(prefix="perg-pmtiles-terrain-") as tmp_dir:
+                        pmtiles_bin = _ensure_go_pmtiles_binary(ctx, Path(tmp_dir))
+                        tmp_ter = Path(tmp_dir) / "regional-terrain.pmtiles"
+                        log(f"  [Maps] Extracting zoom 0-12 regional elevation DEM (--bbox={ctx.map_bbox})...")
+                        subprocess.run(
+                            [
+                                str(pmtiles_bin),
+                                "extract",
+                                "https://download.mapterhorn.com/planet.pmtiles",
+                                str(tmp_ter),
+                                f"--bbox={ctx.map_bbox}",
+                                "--maxzoom=12",
+                            ],
+                            check=True,
+                        )
+                        tmp_cache = maps_cache / ".tmp-regional-terrain.pmtiles"
+                        shutil.move(str(tmp_ter), str(tmp_cache))
+                        os.replace(tmp_cache, reg_terrain_cache)
+                        log(f"  [Cached Terrain] {reg_terrain_cache} ({fmt_bytes(reg_terrain_cache.stat().st_size)})")
+                except Exception as exc:
+                    log(f"  [Warn] Regional terrain DEM extract skipped ({exc}); vector basemap remains intact.")
+
+        if not ctx.download_only and reg_terrain_cache.is_file() and reg_terrain_cache.stat().st_size >= 127:
+            ctx.packs_dir.mkdir(parents=True, exist_ok=True)
+            tmp_dest = ctx.packs_dir / ".tmp-regional-terrain.perg-map"
+            if ctx.keep_raw:
+                shutil.copy2(str(reg_terrain_cache), str(tmp_dest))
+            else:
+                shutil.move(str(reg_terrain_cache), str(tmp_dest))
+            os.replace(tmp_dest, reg_terrain_map)
+            log(f"  [Installed] {reg_terrain_map} ({fmt_bytes(reg_terrain_map.stat().st_size)})")
+
 
 def _latest_protomaps_planet_url(ctx: PipelineContext) -> str:
     builds = http_get_json("https://build-metadata.protomaps.dev/builds.json", timeout=20, ctx=ctx)
