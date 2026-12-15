@@ -1,8 +1,6 @@
 {% extends "base.html" %}
 
 {% block title %}Local Profiles · Pergamon{% endblock %}
-{% block nav_keeper %}{% if keeper_available %}<a class="nav-btn" href="/keeper">Keeper</a>{% endif %}{% endblock %}
-{% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 
 {% block content %}
 <div class="wrap">
@@ -52,7 +50,7 @@
     <section class="card" aria-labelledby="existing-profiles-heading">
       <div class="section-label" id="existing-profiles-heading">Existing Local Profiles</div>
       {% if profiles.is_empty() %}
-      <p class="empty-state" style="padding: 8px 0;">No local profiles yet. Create one to keep personal reading state on this device.</p>
+      <p class="empty-state empty-state-compact">No local profiles yet. Create one to keep personal reading state on this device.</p>
       {% else %}
       {% for p in profiles %}
       <div class="profile-row">

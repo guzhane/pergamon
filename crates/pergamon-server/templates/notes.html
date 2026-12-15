@@ -1,8 +1,6 @@
 {% extends "base.html" %}
 
 {% block title %}Highlights &amp; Notes · Pergamon{% endblock %}
-{% block nav_keeper %}{% if keeper_available %}<a class="nav-btn" href="/keeper">Keeper</a>{% endif %}{% endblock %}
-{% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 
 {% block content %}
 <div class="wrap wrap-text">
@@ -14,18 +12,11 @@
   </div>
 
   {% if !is_signed_in %}
-  <div class="card profile-status-card">
-    <div class="section-label">Sign In Required</div>
-    <div class="profile-status-row">
-      <div>
-        <div class="profile-active-name">Anonymous / Open Reading</div>
-        <p class="page-sub">Highlights and margin notes are stored per local profile on this device. Sign in or create a profile to view and save personal notes.</p>
-      </div>
-      <a class="btn btn-primary" href="/profiles">Sign In or Create Profile</a>
-    </div>
-  </div>
+    {% let signin_prompt_title = "Sign in to view your highlights & margin notes" %}
+    {% let signin_prompt_desc = "Highlights and margin notes are stored per local profile on this device. Sign in or create a profile to view and save personal notes." %}
+    {% include "_signin_prompt.html" %}
   {% else %}
-  <form class="hero-search" action="/notes" method="get" role="search" style="margin-bottom: 24px;">
+  <form class="hero-search mb-xl" action="/notes" method="get" role="search">
     <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
       <circle cx="9" cy="9" r="6"/><path d="M13.5 13.5L17.5 17.5"/>
     </svg>
@@ -40,9 +31,9 @@
   {% if annotations.is_empty() %}
   <div class="card">
     {% if query.is_empty() %}
-    <p class="empty-state" style="padding: 8px 0;">You have no highlights or margin notes yet. Open any document in the library to highlight passages or add notes.</p>
+    <p class="empty-state empty-state-compact">You have no highlights or margin notes yet. Open any document in the library to highlight passages or add notes.</p>
     {% else %}
-    <p class="empty-state" style="padding: 8px 0;">No highlights or notes matched &ldquo;{{ query }}&rdquo;.</p>
+    <p class="empty-state empty-state-compact">No highlights or notes matched &ldquo;{{ query }}&rdquo;.</p>
     {% endif %}
   </div>
   {% else %}
@@ -72,28 +63,34 @@
       </h2>
 
       {% if !ann.text_quote.is_empty() %}
-      <div class="prose" style="margin: 8px 0;">
+      <div class="prose my-sm">
         <blockquote><mark class="hl hl-{{ ann.color }}">{{ ann.text_quote }}</mark></blockquote>
       </div>
       {% endif %}
 
       {% if !ann.note_body.is_empty() %}
-      <p class="catalog-excerpt" style="margin: 8px 0 12px;">{{ ann.note_body }}</p>
+      <p class="catalog-excerpt excerpt-note">{{ ann.note_body }}</p>
       {% endif %}
 
-      <div class="reader-top-actions" style="margin-top: 10px;">
+      <div class="reader-top-actions mt-sm">
         <a class="btn btn-sm" href="{{ ann.href }}">Open Document</a>
 
-        <form action="/notes/delete" method="post" style="display: inline;">
-          <input type="hidden" name="annotation_id" value="{{ ann.annotation_id }}">
-          <input type="hidden" name="redirect_to" value="/notes">
-          <button type="submit" class="btn btn-sm">Delete</button>
-        </form>
+        <details class="confirm-delete">
+          <summary class="btn btn-sm">Delete</summary>
+          <div class="confirm-delete-menu">
+            <span class="confirm-delete-text">Delete this note?</span>
+            <form action="/notes/delete" method="post" class="form-inline">
+              <input type="hidden" name="annotation_id" value="{{ ann.annotation_id }}">
+              <input type="hidden" name="redirect_to" value="/notes">
+              <button type="submit" class="btn btn-sm btn-danger">Confirm Delete</button>
+            </form>
+          </div>
+        </details>
       </div>
 
-      <details style="margin-top: 12px;">
+      <details class="mt-md">
         <summary class="btn btn-sm">Edit Note</summary>
-        <form action="/notes/edit" method="post" class="card profile-form" style="margin-top: 10px;">
+        <form action="/notes/edit" method="post" class="card profile-form mt-sm">
           <input type="hidden" name="annotation_id" value="{{ ann.annotation_id }}">
           <input type="hidden" name="redirect_to" value="/notes">
 
@@ -115,7 +112,7 @@
 
             <div class="form-field">
               <span class="form-label">Visibility</span>
-              <label style="display: inline-flex; align-items: center; gap: 8px; padding-top: 6px; font-size: 0.875rem;">
+              <label class="check-inline">
                 <input type="checkbox" name="is_public" value="1"{% if ann.is_public %} checked{% endif %}>
                 <span>Public (visible to other local profiles)</span>
               </label>

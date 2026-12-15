@@ -2,8 +2,6 @@
 
 {% block title %}{% if is_edit %}Edit: {{ title }}{% else %}New Field Note{% endif %} · Pergamon{% endblock %}
 {% block nav_wiki_current %}aria-current="page"{% endblock %}
-{% block nav_keeper %}{% if keeper_available %}<a class="nav-btn" href="/keeper">Keeper</a>{% endif %}{% endblock %}
-{% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 
 {% block content %}
 <div class="ws-shell">
@@ -55,7 +53,7 @@
       {% else %}
       <div class="form-field">
         <span class="form-label">URL Slug</span>
-        <div class="mono" style="font-size: 0.875rem; color: var(--ink-secondary);">/wiki/{{ slug }}</div>
+        <div class="mono slug-display">/wiki/{{ slug }}</div>
       </div>
       {% endif %}
 
@@ -67,7 +65,7 @@
 
       <div class="form-field">
         <label class="form-label" for="wiki-body">Content (Markdown)</label>
-        <textarea id="wiki-body" name="body_md" class="text-input mono" rows="16" maxlength="262144" style="line-height: 1.55; resize: vertical;" placeholder="# Overview&#10;&#10;Document steps, measurements, or checklists here...">{{ body_md }}</textarea>
+        <textarea id="wiki-body" name="body_md" class="text-input mono wiki-body-input" rows="16" maxlength="262144" placeholder="# Overview&#10;&#10;Document steps, measurements, or checklists here...">{{ body_md }}</textarea>
       </div>
 
       <div class="profile-grid">
@@ -83,7 +81,7 @@
         </div>
       </div>
 
-      <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+      <div class="form-actions-row">
         <button type="submit" class="btn btn-primary">{% if is_edit %}Save Revision{% else %}Publish Field Note{% endif %}</button>
         {% if is_edit %}
         <a class="btn" href="/wiki/{{ slug }}">Cancel</a>

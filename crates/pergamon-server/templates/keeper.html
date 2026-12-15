@@ -1,513 +1,10 @@
 {% extends "base.html" %}
 
 {% block title %}{% if !active_chat_id.is_empty() %}{{ active_chat_title }} · {% endif %}Library Keeper · Pergamon{% endblock %}
-{% block nav_keeper %}<a class="nav-btn" href="/keeper" aria-current="page">Keeper</a>{% endblock %}
-{% block menu_keeper %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endblock %}
+{% block nav_keeper_current %}aria-current="page"{% endblock %}
 
 {% block content %}
 <div class="keeper-page">
-  <style>
-    /* Layout comes from the shared workspace shell (.ws-shell / .ws-sidebar / .ws-main)
-       so Keeper matches Search, Maps, and the reader. Only chat-specific parts live here. */
-    .keeper-shell [hidden] {
-      display: none !important;
-    }
-    .keeper-ws-main {
-      display: flex;
-      flex-direction: column;
-      height: calc(100vh - 61px);
-      min-height: 560px;
-      padding-bottom: 28px;
-    }
-    .keeper-ws-main .page-head {
-      flex-wrap: nowrap;
-      align-items: center;
-    }
-    .keeper-ws-main .page-title {
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-    .keeper-sidebar-chats {
-      display: flex;
-      flex-direction: column;
-      flex: 1 1 auto;
-      min-height: 0;
-    }
-    .keeper-chat-list {
-      list-style: none;
-      margin: 0;
-      padding: 0;
-      display: flex;
-      flex-direction: column;
-      gap: 3px;
-      overflow-y: auto;
-      flex: 1 1 auto;
-      min-height: 0;
-    }
-    .keeper-chat-row {
-      display: flex;
-      align-items: center;
-      gap: 4px;
-      border-radius: var(--radius-sm);
-      border: 1px solid transparent;
-    }
-    .keeper-chat-row:hover,
-    .keeper-chat-row.is-active {
-      background: var(--surface);
-    }
-    .keeper-chat-row.is-active {
-      border-color: var(--border);
-    }
-    .keeper-chat-row.is-active .keeper-chat-link-title {
-      color: var(--accent);
-    }
-    .keeper-chat-link {
-      flex: 1 1 auto;
-      min-width: 0;
-      display: flex;
-      flex-direction: column;
-      gap: 2px;
-      padding: 6px 8px;
-      color: var(--ink-secondary);
-      text-decoration: none;
-    }
-    .keeper-chat-link-title {
-      font-size: 0.8125rem;
-      font-weight: 600;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .keeper-chat-link-meta {
-      font-size: 0.6875rem;
-      color: var(--ink-muted);
-      font-family: var(--font-mono);
-    }
-    .keeper-chat-del-form {
-      flex: 0 0 auto;
-      margin: 0;
-      padding-right: 4px;
-    }
-    .keeper-chat-del-btn {
-      appearance: none;
-      background: transparent;
-      border: none;
-      color: var(--ink-muted);
-      cursor: pointer;
-      font-size: 1rem;
-      line-height: 1;
-      padding: 6px 7px;
-      border-radius: var(--radius-sm);
-      opacity: 0.65;
-    }
-    .keeper-chat-row:hover .keeper-chat-del-btn,
-    .keeper-chat-row.is-active .keeper-chat-del-btn,
-    .keeper-chat-del-btn:focus {
-      opacity: 1;
-    }
-    .keeper-chat-del-btn:hover {
-      color: var(--emergency);
-      background: var(--emergency-soft);
-    }
-    .keeper-mobile-chats {
-      display: none;
-    }
-    .keeper-main {
-      display: flex;
-      flex-direction: column;
-      flex: 1 1 auto;
-      min-width: 0;
-      min-height: 0;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-md);
-      overflow: hidden;
-    }
-    .keeper-thread {
-      flex: 1 1 auto;
-      min-height: 0;
-      display: flex;
-      flex-direction: column;
-      gap: 18px;
-      padding: 20px 22px;
-      overflow-y: auto;
-      overflow-x: hidden;
-    }
-    .keeper-empty {
-      margin: auto;
-      max-width: 560px;
-      text-align: center;
-      padding: 20px 12px;
-    }
-    .keeper-empty-eyebrow {
-      display: inline-block;
-      margin-bottom: 10px;
-      padding: 3px 10px;
-      border-radius: 999px;
-      border: 1px solid var(--border-strong);
-      background: var(--surface-subtle);
-      color: var(--ink-muted);
-      font-family: var(--font-mono);
-      font-size: 0.72rem;
-      font-weight: 600;
-      letter-spacing: 0.06em;
-      text-transform: uppercase;
-    }
-    .keeper-empty h2 {
-      margin: 0 0 8px;
-      font-size: 1.45rem;
-      letter-spacing: -0.02em;
-    }
-    .keeper-empty p {
-      margin: 0 0 22px;
-      color: var(--ink-muted);
-      font-size: 0.94rem;
-      line-height: 1.6;
-    }
-    .keeper-prompts {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 10px;
-      text-align: left;
-    }
-    .keeper-prompt-chip {
-      appearance: none;
-      display: flex;
-      flex-direction: column;
-      gap: 3px;
-      padding: 12px 14px;
-      background: var(--surface-subtle);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-md);
-      color: var(--ink);
-      font-family: "Manrope", var(--font-sans);
-      font-size: 0.86rem;
-      line-height: 1.4;
-      cursor: pointer;
-      text-align: left;
-    }
-    .keeper-prompt-chip strong {
-      font-size: 0.88rem;
-      font-weight: 700;
-      color: var(--ink);
-    }
-    .keeper-prompt-chip span {
-      font-size: 0.78rem;
-      color: var(--ink-muted);
-    }
-    .keeper-prompt-chip:hover {
-      border-color: var(--accent);
-      background: var(--accent-soft);
-    }
-    .keeper-msg {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      max-width: 100%;
-      min-width: 0;
-    }
-    .keeper-msg-user {
-      align-items: flex-end;
-    }
-    .keeper-msg-user .keeper-bubble {
-      max-width: 78%;
-      padding: 10px 15px;
-      background: var(--accent-soft);
-      border: 1px solid var(--accent);
-      border-radius: 16px 16px 4px 16px;
-      color: var(--ink);
-      font-family: "Manrope", var(--font-sans);
-      font-size: 0.94rem;
-      white-space: pre-wrap;
-      overflow-wrap: anywhere;
-      line-height: 1.55;
-    }
-    .keeper-msg-assistant {
-      align-items: flex-start;
-    }
-    .keeper-assistant-head {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      font-size: 0.75rem;
-      color: var(--ink-muted);
-      font-family: var(--font-mono);
-      padding-left: 2px;
-    }
-    .keeper-assistant-card {
-      width: 100%;
-      min-width: 0;
-      padding: 15px 18px;
-      background: var(--surface-subtle);
-      border: 1px solid var(--border);
-      border-radius: 4px 16px 16px 16px;
-      overflow-wrap: anywhere;
-    }
-    .keeper-banner {
-      padding: 10px 14px;
-      margin-bottom: 14px;
-      background: var(--emergency-soft);
-      border: 1px solid var(--emergency-border);
-      border-left: 4px solid var(--emergency);
-      border-radius: var(--radius-sm);
-      color: var(--ink);
-      font-size: 0.85rem;
-      line-height: 1.5;
-    }
-    .keeper-banner p {
-      margin: 0;
-    }
-    .keeper-banner-head {
-      font-size: 0.7rem;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-      color: var(--emergency);
-      margin-bottom: 3px;
-    }
-    /* Match the crisp sans-serif chat UI instead of book-reading serif */
-    .keeper-answer-body {
-      font-family: "Manrope", var(--font-sans);
-      font-size: 0.95rem;
-      line-height: 1.65;
-      color: var(--ink);
-      max-width: none;
-    }
-    .keeper-answer-body > :first-child {
-      margin-top: 0;
-    }
-    .keeper-answer-body > :last-child {
-      margin-bottom: 0;
-    }
-    .keeper-answer-body p {
-      margin: 0 0 11px;
-    }
-    .keeper-answer-body h4 {
-      margin: 14px 0 6px;
-      font-size: 0.98rem;
-      font-weight: 700;
-      color: var(--ink);
-    }
-    .keeper-answer-body ul,
-    .keeper-answer-body ol {
-      margin: 6px 0 12px;
-      padding-left: 22px;
-    }
-    .keeper-answer-body li {
-      margin: 4px 0;
-    }
-    .keeper-answer-body code {
-      font-family: var(--font-mono);
-      font-size: 0.86em;
-      padding: 1px 5px;
-      border-radius: var(--radius-sm);
-      background: var(--surface);
-      border: 1px solid var(--border);
-    }
-    .keeper-answer-body pre {
-      margin: 10px 0 12px;
-      padding: 10px 12px;
-      border-radius: var(--radius-sm);
-      background: var(--surface);
-      border: 1px solid var(--border);
-      overflow-x: auto;
-    }
-    .keeper-answer-body pre code {
-      padding: 0;
-      border: none;
-      background: transparent;
-      font-size: 0.84rem;
-    }
-    .keeper-thinking {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      color: var(--ink-muted);
-      font-size: 0.9rem;
-    }
-    .keeper-thinking-dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: var(--accent);
-      animation: keeper-pulse 1.2s ease-in-out infinite;
-    }
-    @keyframes keeper-pulse {
-      0%, 100% { opacity: 0.3; transform: scale(0.85); }
-      50% { opacity: 1; transform: scale(1.1); }
-    }
-    html.theme-eink .keeper-thinking-dot {
-      animation: none;
-    }
-    .keeper-cite-ref {
-      display: inline-block;
-      padding: 0 5px;
-      margin: 0 1px;
-      border: 1px solid var(--border-strong);
-      border-radius: var(--radius-sm);
-      background: var(--surface);
-      color: var(--accent);
-      font-family: var(--font-mono);
-      font-size: 0.78rem;
-      font-weight: 600;
-      text-decoration: none;
-      vertical-align: baseline;
-    }
-    .keeper-cite-ref:hover {
-      background: var(--accent-soft);
-      border-color: var(--accent);
-    }
-    .keeper-sources-drawer {
-      margin-top: 12px;
-      padding-top: 10px;
-      border-top: 1px solid var(--border);
-    }
-    .keeper-sources-drawer summary {
-      cursor: pointer;
-      font-size: 0.8125rem;
-      font-weight: 600;
-      color: var(--ink-muted);
-      user-select: none;
-    }
-    .keeper-sources-drawer summary:hover {
-      color: var(--ink);
-    }
-    .keeper-cite-grid {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      margin-top: 10px;
-    }
-    .keeper-cite-card {
-      padding: 10px 12px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      font-size: 0.84rem;
-    }
-    .keeper-save-bar {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      flex-wrap: wrap;
-      margin-top: 12px;
-      padding-top: 10px;
-      border-top: 1px solid var(--border);
-    }
-    .keeper-save-bar[hidden] {
-      display: none;
-    }
-    .keeper-composer {
-      flex: 0 0 auto;
-      padding: 12px 18px 14px;
-      border-top: 1px solid var(--border);
-      background: var(--surface);
-    }
-    .keeper-composer-box {
-      display: flex;
-      gap: 10px;
-      align-items: flex-end;
-      padding: 8px 10px 8px 14px;
-      background: var(--surface-subtle);
-      border: 1px solid var(--border-strong);
-      border-radius: 14px;
-    }
-    .keeper-composer-box:focus-within {
-      border-color: var(--accent);
-      box-shadow: 0 0 0 2px var(--accent-soft);
-    }
-    .keeper-composer-box textarea {
-      flex: 1 1 auto;
-      min-width: 0;
-      border: none;
-      background: transparent;
-      color: var(--ink);
-      font-family: "Manrope", var(--font-sans);
-      font-size: 0.94rem;
-      line-height: 1.5;
-      padding: 4px 0;
-      resize: none;
-      min-height: 26px;
-      max-height: 160px;
-      outline: none;
-    }
-    .keeper-composer-box button[type="submit"] {
-      flex: 0 0 auto;
-      border-radius: 10px;
-      padding: 8px 16px;
-    }
-    .keeper-composer-foot {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      margin-top: 6px;
-      padding: 0 4px;
-      font-size: 0.75rem;
-      color: var(--ink-muted);
-    }
-    @media (max-width: 960px) {
-      .keeper-shell > .ws-sidebar {
-        display: none;
-      }
-      .keeper-ws-main {
-        height: auto;
-        min-height: 0;
-        padding-bottom: 20px;
-      }
-      .keeper-ws-main .page-head {
-        flex-wrap: wrap;
-      }
-      .keeper-mobile-chats {
-        display: block;
-        background: var(--surface);
-        border: 1px solid var(--border);
-        border-radius: var(--radius-md);
-        padding: 10px 12px;
-        margin-bottom: 14px;
-      }
-      .keeper-mobile-chats summary {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 8px;
-        cursor: pointer;
-        font-size: 0.875rem;
-        font-weight: 600;
-        color: var(--ink);
-        list-style: none;
-      }
-      .keeper-mobile-chats summary::-webkit-details-marker {
-        display: none;
-      }
-      .keeper-mobile-chats-body {
-        margin-top: 10px;
-        padding-top: 10px;
-        border-top: 1px solid var(--border);
-        display: flex;
-        flex-direction: column;
-        gap: 8px;
-      }
-      .keeper-main {
-        flex: none;
-        height: calc(100vh - 250px);
-        min-height: 460px;
-      }
-      .keeper-thread {
-        padding: 14px 12px;
-      }
-      .keeper-prompts {
-        grid-template-columns: 1fr;
-      }
-      .keeper-msg-user .keeper-bubble {
-        max-width: 90%;
-      }
-      .keeper-composer {
-        padding: 10px 12px;
-      }
-    }
-  </style>
 
   <div class="ws-shell keeper-shell" id="keeper-shell" data-signed-in="{% if is_signed_in %}1{% else %}0{% endif %}">
     <aside class="ws-sidebar" aria-label="Past Keeper Chats">
@@ -519,7 +16,7 @@
       <div class="sb-label">Past Chats</div>
       <ul class="keeper-chat-list" id="keeper-chat-list">
         {% if chats.is_empty() %}
-        <li class="form-hint" id="keeper-chat-list-empty" style="padding: 8px 4px;">No past chats yet. Ask a question to start one.</li>
+        <li class="form-hint keeper-chat-list-empty" id="keeper-chat-list-empty">No past chats yet. Ask a question to start one.</li>
         {% else %}
         {% for c in chats %}
         <li class="keeper-chat-row{% if c.is_active %} is-active{% endif %}" data-chat-id="{{ c.chat_id }}">
@@ -559,7 +56,7 @@
           {% if chats.is_empty() %}
           <span class="form-hint">No past chats yet.</span>
           {% else %}
-          <ul class="keeper-chat-list" style="max-height: 220px;">
+          <ul class="keeper-chat-list keeper-chat-list-compact">
             {% for c in chats %}
             <li class="keeper-chat-row{% if c.is_active %} is-active{% endif %}">
               <a class="keeper-chat-link" href="/keeper?chat={{ c.chat_id }}">
@@ -580,9 +77,9 @@
       <section class="keeper-main" aria-label="Library Keeper Conversation">
 
       {% if let Some(err) = error %}
-      <div class="form-alert" role="alert" id="keeper-error-alert" style="margin: 12px 18px 0;">{{ err }}</div>
+      <div class="form-alert keeper-error-inset" role="alert" id="keeper-error-alert">{{ err }}</div>
       {% else %}
-      <div class="form-alert" role="alert" id="keeper-error-alert" style="margin: 12px 18px 0;" hidden></div>
+      <div class="form-alert keeper-error-inset" role="alert" id="keeper-error-alert" hidden></div>
       {% endif %}
 
       <div class="keeper-thread" id="keeper-thread">
@@ -632,19 +129,19 @@
               <div class="keeper-cite-grid">
                 {% for p in m.passages %}
                 <div class="keeper-cite-card">
-                  <div class="catalog-meta" style="margin-bottom: 4px;">
+                  <div class="catalog-meta keeper-catalog-meta">
                     <span class="pill mono">[{{ p.index }}]</span>
                     <span>{{ p.pack_title }}</span>
                     {% if !p.slug.is_empty() %}<span>&middot;</span><span class="mono">{{ p.slug }}</span>{% endif %}
                   </div>
-                  <div style="font-weight: 600; margin-bottom: 4px;">
+                  <div class="keeper-passage-title">
                     {% if let Some(href) = p.safe_href %}
                     <a href="{{ href }}">{{ p.title }}</a>
                     {% else %}
                     {{ p.title }}
                     {% endif %}
                   </div>
-                  <p class="catalog-excerpt" style="margin: 0; font-size: 0.82rem;">{{ p.excerpt }}</p>
+                  <p class="catalog-excerpt keeper-passage-excerpt">{{ p.excerpt }}</p>
                 </div>
                 {% endfor %}
               </div>
@@ -652,7 +149,7 @@
             {% endif %}
 
             <div class="keeper-save-bar">
-              <form action="/keeper/save-wiki" method="post" style="display: inline;">
+              <form action="/keeper/save-wiki" method="post" class="form-inline">
                 <input type="hidden" name="question" value="{{ m.question_for_save }}">
                 <input type="hidden" name="answer" value="{{ m.content_raw }}">
                 <input type="hidden" name="citations_json" value="{{ m.citations_json }}">
@@ -660,7 +157,7 @@
                 <button type="submit" class="btn btn-sm">Save to Local Wiki</button>
               </form>
               {% if is_signed_in %}
-              <form action="/keeper/save-note" method="post" style="display: inline;">
+              <form action="/keeper/save-note" method="post" class="form-inline">
                 <input type="hidden" name="question" value="{{ m.question_for_save }}">
                 <input type="hidden" name="answer" value="{{ m.content_raw }}">
                 <input type="hidden" name="pack_id" value="{{ m.note_pack_id }}">

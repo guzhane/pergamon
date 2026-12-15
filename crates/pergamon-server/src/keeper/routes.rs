@@ -70,6 +70,7 @@ struct KeeperTemplate {
     chats: Vec<KeeperChatSidebarItem>,
     messages: Vec<KeeperMessageView>,
     error: Option<String>,
+    keeper_available: bool,
 }
 
 struct KeeperChatSidebarItem {
@@ -240,6 +241,7 @@ async fn keeper_get_handler(
             question,
             active_chat_id,
             active_chat_title,
+            keeper_available: true,
             chats: sidebar,
             messages,
             error: None,
@@ -287,6 +289,7 @@ async fn keeper_post_handler(
                 question,
                 active_chat_id,
                 active_chat_title,
+                keeper_available: true,
                 chats: sidebar,
                 messages,
                 error: Some("Please enter a question to ask the Library Keeper.".to_owned()),
@@ -377,6 +380,7 @@ async fn keeper_post_handler(
                     question: String::new(),
                     active_chat_id,
                     active_chat_title,
+                    keeper_available: true,
                     chats: sidebar,
                     messages,
                     error: None,
@@ -405,6 +409,7 @@ async fn keeper_post_handler(
                     question,
                     active_chat_id,
                     active_chat_title,
+                    keeper_available: true,
                     chats: sidebar,
                     messages,
                     error: Some(format!("Library Keeper could not answer right now: {err}")),

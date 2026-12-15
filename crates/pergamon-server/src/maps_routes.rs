@@ -2473,7 +2473,7 @@ mod tests {
         assert_eq!(multi_range_resp.body.len(), map_bytes.len());
 
         // 9. Verify progressive offline PMTiles canvas renderer markup & touch-action CSS exist.
-        assert!(html.contains("touch-action: manipulation;"));
+        assert!(crate::theme::ARCHIVAL_CSS.contains("touch-action: manipulation;"));
         assert!(html.contains("maps-canvas"));
 
         handle.abort();

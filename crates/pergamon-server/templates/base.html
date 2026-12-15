@@ -31,7 +31,7 @@
           <a class="nav-btn" href="/" {% block nav_library_current %}{% endblock %}>Library</a>
           <a class="nav-btn" href="/wiki" {% block nav_wiki_current %}{% endblock %}>Field Notes</a>
           <a class="nav-btn" href="/maps" {% block nav_maps_current %}{% endblock %}>Maps</a>
-          {% block nav_keeper %}{% endblock %}
+          {% if keeper_available %}<a class="nav-btn" href="/keeper" {% block nav_keeper_current %}{% endblock %}>Keeper</a>{% endif %}
         </nav>
 
         <details class="settings-wrap">
@@ -47,7 +47,7 @@
               <a class="dropdown-item" href="/"><span>Library</span></a>
               <a class="dropdown-item" href="/wiki"><span>Field Notes</span></a>
               <a class="dropdown-item" href="/maps"><span>Maps</span></a>
-              {% block menu_keeper %}{% endblock %}
+              {% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}
               <hr class="dropdown-divider">
             </div>
             <a class="dropdown-item" href="/bookmarks">

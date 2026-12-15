@@ -1,8 +1,6 @@
 {% extends "base.html" %}
 
 {% block title %}{{ upload.title }} · Local Upload · Pergamon{% endblock %}
-{% block nav_keeper %}{% if keeper_available %}<a class="nav-btn" href="/keeper">Keeper</a>{% endif %}{% endblock %}
-{% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 
 {% block content %}
 <div class="wrap wrap-narrow">
@@ -16,13 +14,19 @@
 
   <article class="reader-sheet">
     <div class="reader-top">
-      <span class="mono" style="font-size: 0.75rem; color: var(--ink-muted);">{{ upload.filename }} &middot; {{ size_human }}</span>
+      <span class="mono mono-xs">{{ upload.filename }} &middot; {{ size_human }}</span>
       <div class="reader-top-actions">
         <a class="btn btn-sm btn-primary" href="/uploads/{{ upload.upload_id }}/raw">Download Original</a>
         {% if can_delete %}
-        <form action="/uploads/{{ upload.upload_id }}/delete" method="post" style="display: inline;">
-          <button type="submit" class="btn btn-sm">Delete</button>
-        </form>
+        <details class="confirm-delete">
+          <summary class="btn btn-sm">Delete</summary>
+          <div class="confirm-delete-menu">
+            <span class="confirm-delete-text">Delete this upload?</span>
+            <form action="/uploads/{{ upload.upload_id }}/delete" method="post" class="form-inline">
+              <button type="submit" class="btn btn-sm btn-danger">Confirm Delete</button>
+            </form>
+          </div>
+        </details>
         {% endif %}
       </div>
     </div>
@@ -41,22 +45,22 @@
         <span class="pill">{{ tag }}</span>
         {% endfor %}
       </div>
-      <p class="mono muted" style="font-size: 0.75rem; margin-top: 10px; word-break: break-all;">
+      <p class="mono muted mono-hash">
         BLAKE3: {{ upload.blake3_hex }}
       </p>
     </header>
 
     {% if is_image %}
-    <figure style="margin: 20px 0;">
-      <img src="/uploads/{{ upload.upload_id }}/raw" alt="{{ upload.title }}" style="max-width: 100%; height: auto; border: 1px solid var(--border); border-radius: var(--radius-sm);">
-      <figcaption class="muted" style="font-size: 0.8125rem; margin-top: 8px;">{{ upload.filename }} &middot; {{ upload.mime_type }} &middot; {{ size_human }}</figcaption>
+    <figure class="media-figure">
+      <img src="/uploads/{{ upload.upload_id }}/raw" alt="{{ upload.title }}" class="media-img">
+      <figcaption class="muted media-caption">{{ upload.filename }} &middot; {{ upload.mime_type }} &middot; {{ size_human }}</figcaption>
     </figure>
     {% else if is_video %}
-    <figure style="margin: 20px 0;">
-      <video controls preload="metadata" src="/uploads/{{ upload.upload_id }}/raw" style="width: 100%; max-height: 70vh; border: 1px solid var(--border); border-radius: var(--radius-sm); background: #000;">
+    <figure class="media-figure">
+      <video controls preload="metadata" src="/uploads/{{ upload.upload_id }}/raw" class="media-video">
         Your browser does not support inline MP4 playback. <a href="/uploads/{{ upload.upload_id }}/raw">Download {{ upload.filename }}</a>.
       </video>
-      <figcaption class="muted" style="font-size: 0.8125rem; margin-top: 8px;">{{ upload.filename }} &middot; {{ upload.mime_type }} &middot; {{ size_human }}</figcaption>
+      <figcaption class="muted media-caption">{{ upload.filename }} &middot; {{ upload.mime_type }} &middot; {{ size_human }}</figcaption>
     </figure>
     {% else if has_body_html %}
     <div class="prose">{{ upload.body_html|safe }}</div>

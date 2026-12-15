@@ -353,11 +353,17 @@ mod tests {
             );
         }
         let video = include_str!("../templates/video.html");
-        assert!(video.contains("max-width: var(--page-max);"));
+        assert!(ARCHIVAL_CSS.contains(".video-shell"));
+        assert!(ARCHIVAL_CSS.contains("max-width: var(--page-max);"));
         for (name, template) in [
             ("keeper.html", include_str!("../templates/keeper.html")),
+            ("maps.html", include_str!("../templates/maps.html")),
             ("video.html", video),
         ] {
+            assert!(
+                !template.contains("<style"),
+                "{name} must not contain a page-local <style> block"
+            );
             for legacy in [
                 "max-width: 1080px",
                 "max-width: 1180px",

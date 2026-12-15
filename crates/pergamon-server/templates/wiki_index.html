@@ -2,8 +2,6 @@
 
 {% block title %}Field Notes &amp; Local Wiki · Pergamon{% endblock %}
 {% block nav_wiki_current %}aria-current="page"{% endblock %}
-{% block nav_keeper %}{% if keeper_available %}<a class="nav-btn" href="/keeper">Keeper</a>{% endif %}{% endblock %}
-{% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 
 {% block content %}
 <div class="ws-shell">
@@ -20,7 +18,7 @@
   {% if articles.is_empty() %}
   <div class="card">
     <div class="section-label">No Field Notes Yet</div>
-    <p class="empty-state" style="padding: 8px 0 16px;">Record local procedures, water sources, repair logs, or community updates. Anyone on this node can author notes even without signing in.</p>
+    <p class="empty-state empty-state-intro">Record local procedures, water sources, repair logs, or community updates. Anyone on this node can author notes even without signing in.</p>
     <a class="btn btn-primary" href="/wiki/new">Create First Field Note</a>
   </div>
   {% else %}
@@ -43,7 +41,7 @@
       <p class="catalog-excerpt">{{ a.summary }}</p>
       {% endif %}
       {% if !a.taxonomy.is_empty() %}
-      <div class="reader-meta" style="margin-top: 10px;">
+      <div class="reader-meta">
         {% for t in a.taxonomy %}
         <a class="pill" href="/topic/{{ t }}">{{ t }}</a>
         {% endfor %}

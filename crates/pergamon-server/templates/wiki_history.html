@@ -2,8 +2,6 @@
 
 {% block title %}History: {{ article.title }} · Field Notes · Pergamon{% endblock %}
 {% block nav_wiki_current %}aria-current="page"{% endblock %}
-{% block nav_keeper %}{% if keeper_available %}<a class="nav-btn" href="/keeper">Keeper</a>{% endif %}{% endblock %}
-{% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 
 {% block content %}
 <div class="ws-shell">
@@ -36,10 +34,10 @@
   </div>
   {% endif %}
 
-  <section class="card" style="margin-bottom: 22px;" aria-labelledby="diff-heading">
+  <section class="card mb-xl" aria-labelledby="diff-heading">
     <div class="section-label" id="diff-heading">{{ compare_label }}</div>
     {% if compare_diff.is_empty() %}
-    <p class="muted" style="font-size: 0.875rem;">No line differences between these revisions.</p>
+    <p class="muted muted-md">No line differences between these revisions.</p>
     {% else %}
     <div class="wiki-diff">
       {% for line in compare_diff %}
@@ -60,11 +58,11 @@
   <section class="card" aria-labelledby="timeline-heading">
     <div class="section-label" id="timeline-heading">Revision Timeline (Newest First)</div>
     {% for rev in revisions %}
-    <div style="padding: 14px 0; border-bottom: 1px solid var(--border);">
-      <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap;">
+    <div class="wiki-revision-row">
+      <div class="flex-between-wrap">
         <div>
-          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-            <span class="mono" style="font-weight: 600;">{{ rev.short_id }}</span>
+          <div class="flex-cluster">
+            <span class="mono mono-bold">{{ rev.short_id }}</span>
             {% if rev.is_current %}
             <span class="pill pill-ok">Current</span>
             {% endif %}
@@ -74,16 +72,16 @@
             {% if rev.is_compared %}
             <span class="pill">Comparing</span>
             {% endif %}
-            <span style="font-size: 0.875rem; font-weight: 500;">{{ rev.change_note }}</span>
+            <span class="revision-title">{{ rev.change_note }}</span>
           </div>
-          <div style="font-size: 0.8125rem; color: var(--ink-muted); margin-top: 4px;">
+          <div class="revision-meta">
             <span>By {{ rev.author_name }}</span>
             &middot;
             <span class="mono">{{ rev.created_at }}</span>
           </div>
         </div>
 
-        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+        <div class="flex-cluster">
           {% if !rev.is_current %}
           <a class="btn btn-sm" href="/wiki/{{ article.slug }}/history?compare={{ rev.rev_id }}">Compare vs Current</a>
           <form action="/wiki/{{ article.slug }}/restore/{{ rev.rev_id }}" method="post">

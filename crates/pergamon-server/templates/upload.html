@@ -1,8 +1,6 @@
 {% extends "base.html" %}
 
 {% block title %}Upload Local Files · Pergamon{% endblock %}
-{% block nav_keeper %}{% if keeper_available %}<a class="nav-btn" href="/keeper">Keeper</a>{% endif %}{% endblock %}
-{% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 {% block nav_upload_current %}aria-current="page"{% endblock %}
 
 {% block content %}
@@ -65,7 +63,7 @@
     <section class="card" aria-labelledby="uploaded-list-heading">
       <div class="section-label" id="uploaded-list-heading">Local Uploads ({{ uploads.len() }})</div>
       {% if uploads.is_empty() %}
-      <p class="empty-state" style="padding: 8px 0;">No files uploaded yet. Imported documents and media will appear here immediately.</p>
+      <p class="empty-state empty-state-compact">No files uploaded yet. Imported documents and media will appear here immediately.</p>
       {% else %}
       {% for item in uploads %}
       <div class="profile-row">

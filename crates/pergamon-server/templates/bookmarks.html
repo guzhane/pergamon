@@ -1,8 +1,6 @@
 {% extends "base.html" %}
 
 {% block title %}Bookmarks &amp; Reading Lists · Pergamon{% endblock %}
-{% block nav_keeper %}{% if keeper_available %}<a class="nav-btn" href="/keeper">Keeper</a>{% endif %}{% endblock %}
-{% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 
 {% block content %}
 <div class="wrap wrap-text">
@@ -60,7 +58,7 @@
       {% endif %}
 
       {% if bookmarks.is_empty() %}
-      <p class="empty-state" style="padding: 8px 0;">
+      <p class="empty-state empty-state-compact">
         {% if active_list.is_some() %}
         No bookmarks in this reading list yet.
         {% else %}
@@ -90,16 +88,9 @@
       {% endif %}
     </section>
   {% else %}
-    <section class="card profile-status-card" aria-labelledby="sign-in-prompt-heading">
-      <div class="section-label" id="sign-in-prompt-heading">Local Profile Required</div>
-      <div class="profile-status-row">
-        <div>
-          <div class="profile-active-name">Sign in to view your bookmarks &amp; reading progress</div>
-          <p class="page-sub">Bookmarks, custom reading lists, and continue-reading history are stored privately per local profile on this device.</p>
-        </div>
-        <a class="btn btn-primary" href="/profiles">Sign In or Create Profile</a>
-      </div>
-    </section>
+    {% let signin_prompt_title = "Sign in to view your bookmarks & reading progress" %}
+    {% let signin_prompt_desc = "Bookmarks, custom reading lists, and continue-reading history are stored privately per local profile on this device." %}
+    {% include "_signin_prompt.html" %}
   {% endif %}
 </div>
 {% endblock %}

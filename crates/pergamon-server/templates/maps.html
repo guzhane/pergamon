@@ -1,256 +1,9 @@
 {% extends "base.html" %}
 
 {% block title %}Offline Maps · Pergamon{% endblock %}
-{% block top_search_value %}{{ query }}{% endblock %}
 {% block nav_maps_current %}aria-current="page"{% endblock %}
-{% block nav_keeper %}{% if keeper_available %}<a class="nav-btn" href="/keeper">Keeper</a>{% endif %}{% endblock %}
-{% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 
 {% block content %}
-<style>
-  .maps-toolbar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-    padding: 10px 14px;
-    background: var(--surface-subtle);
-    border-bottom: 1px solid var(--border);
-    font-size: 0.8125rem;
-  }
-  .maps-coords-readout {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    flex-wrap: wrap;
-    font-family: var(--font-mono);
-    font-size: 0.78rem;
-    color: var(--ink-secondary);
-  }
-  .maps-controls {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    flex-wrap: wrap;
-  }
-  .maps-viewport-card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
-    overflow: hidden;
-    margin-bottom: 24px;
-  }
-  .maps-svg-wrap {
-    position: relative;
-    min-height: 260px;
-    background: var(--bg);
-    line-height: 0;
-    overflow: hidden;
-  }
-  .maps-svg {
-    display: block;
-    width: 100%;
-    height: auto;
-    max-height: 520px;
-    user-select: none;
-    touch-action: manipulation;
-  }
-  .maps-canvas {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    display: block;
-    cursor: grab;
-    user-select: none;
-    touch-action: none;
-    background: var(--bg);
-  }
-  .maps-canvas.is-dragging {
-    cursor: grabbing;
-  }
-  .maps-canvas[hidden] {
-    display: none;
-  }
-  .maps-svg .grat-line {
-    stroke: var(--border);
-    stroke-width: 1;
-    stroke-dasharray: 3 4;
-  }
-  .maps-svg .grat-label {
-    fill: var(--ink-muted);
-    font-family: var(--font-mono);
-    font-size: 10px;
-  }
-  .maps-svg .plot-frame {
-    fill: var(--surface);
-    stroke: var(--border-strong);
-    stroke-width: 1.2;
-  }
-  .maps-svg .archive-bbox {
-    fill: var(--accent-soft);
-    fill-opacity: 0.35;
-    stroke: var(--accent);
-    stroke-width: 1.25;
-    stroke-dasharray: 6 4;
-  }
-  .maps-svg .archive-label {
-    fill: var(--accent);
-    font-family: var(--font-mono);
-    font-size: 10px;
-    font-weight: 600;
-  }
-  .maps-svg .crosshair-line {
-    stroke: var(--ink-secondary);
-    stroke-width: 1.1;
-  }
-  .maps-svg .crosshair-ring {
-    fill: none;
-    stroke: var(--ink-secondary);
-    stroke-width: 1.1;
-    stroke-dasharray: 2 2;
-  }
-  .maps-svg .pin-link {
-    text-decoration: none;
-    cursor: pointer;
-  }
-  .maps-svg .pin-dot {
-    fill: var(--accent);
-    stroke: var(--surface);
-    stroke-width: 1.8;
-  }
-  .maps-svg .pin-dot.is-selected {
-    fill: var(--ink);
-    stroke: var(--accent);
-    stroke-width: 2.5;
-  }
-  .maps-svg .pin-halo {
-    fill: none;
-    stroke: var(--accent);
-    stroke-width: 1.5;
-  }
-  .maps-svg .pin-label {
-    fill: var(--ink);
-    font-family: var(--font-sans);
-    font-size: 11px;
-    font-weight: 600;
-    paint-order: stroke;
-    stroke: var(--surface);
-    stroke-width: 3px;
-    stroke-linejoin: round;
-  }
-  .maps-svg .compass-ring {
-    fill: var(--surface);
-    stroke: var(--border-strong);
-    stroke-width: 1.2;
-  }
-  .maps-svg .compass-north {
-    fill: var(--accent);
-  }
-  .maps-svg .compass-south {
-    fill: var(--ink-muted);
-  }
-  .maps-svg .compass-text {
-    fill: var(--ink);
-    font-family: var(--font-mono);
-    font-size: 9px;
-    font-weight: 700;
-  }
-  .maps-svg .scale-bar-bg {
-    fill: var(--surface);
-    fill-opacity: 0.9;
-    stroke: var(--border);
-    stroke-width: 1;
-  }
-  .maps-svg .scale-bar-line {
-    stroke: var(--ink);
-    stroke-width: 2;
-  }
-  .maps-svg .scale-bar-label {
-    fill: var(--ink);
-    font-family: var(--font-mono);
-    font-size: 10px;
-  }
-  .maps-footer-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-    padding: 8px 14px;
-    border-top: 1px solid var(--border);
-    background: var(--surface);
-    font-size: 0.75rem;
-    color: var(--ink-muted);
-  }
-  .map-archive-card {
-    padding: 10px 11px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: var(--surface);
-    margin-bottom: 10px;
-  }
-  .map-archive-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    flex-wrap: wrap;
-    margin-bottom: 6px;
-  }
-  .map-archive-id {
-    font-family: var(--font-mono);
-    font-size: 0.8125rem;
-    font-weight: 700;
-    color: var(--ink);
-    word-break: break-all;
-  }
-  .map-archive-meta {
-    font-family: var(--font-mono);
-    font-size: 0.72rem;
-    color: var(--ink-secondary);
-    line-height: 1.5;
-  }
-  .map-archive-actions {
-    margin-top: 8px;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
-  .coord-grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
-  }
-  .place-actions {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-    margin-top: 10px;
-  }
-  .place-item-selected {
-    background: var(--accent-soft);
-    padding-left: 12px;
-    padding-right: 12px;
-    border-left: 3px solid var(--accent);
-  }
-  body.theme-eink .maps-svg .archive-bbox {
-    fill: none;
-    stroke: #000000;
-    stroke-width: 1.5;
-  }
-  body.theme-eink .maps-svg .pin-dot {
-    fill: #000000;
-    stroke: #FFFFFF;
-  }
-  body.theme-eink .maps-svg .grat-line {
-    stroke: #000000;
-    stroke-opacity: 0.45;
-  }
-</style>
 
 <div class="ws-shell">
   <aside class="ws-sidebar" aria-label="Map Search and Archives">
@@ -259,9 +12,9 @@
     </div>
 
     <div class="sb-section">
-      <form action="/maps" method="get" class="profile-form" style="gap: 10px;">
+      <form action="/maps" method="get" class="profile-form maps-search-form">
         <div class="form-field">
-          <label class="sb-label" for="maps-search-q" style="margin-bottom: 2px;">Gazetteer Search</label>
+          <label class="sb-label maps-label-tight" for="maps-search-q">Gazetteer Search</label>
           <input
             id="maps-search-q"
             class="text-input"
@@ -272,7 +25,7 @@
             autocomplete="off"
           >
         </div>
-        <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+        <div class="maps-chip-row">
           <button type="submit" class="btn btn-primary btn-sm">Search Places</button>
           {% if !query.is_empty() %}
           <a class="btn btn-sm" href="/maps">Clear</a>
@@ -282,8 +35,8 @@
     </div>
 
     <div class="sb-section">
-      <form action="/maps" method="get" class="profile-form" style="gap: 8px;">
-        <span class="sb-label" style="margin-bottom: 0;">Jump to Coordinates</span>
+      <form action="/maps" method="get" class="profile-form maps-coords-form">
+        <span class="sb-label mb-0">Jump to Coordinates</span>
         {% if !query.is_empty() %}
         <input type="hidden" name="q" value="{{ query }}">
         {% endif %}

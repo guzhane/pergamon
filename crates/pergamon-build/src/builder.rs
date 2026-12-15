@@ -749,6 +749,122 @@ pub fn summarize_plain_text(plain: &str, max_chars: usize) -> Option<String> {
     Some(format!("{prefix}{ellipsis}"))
 }
 
+fn strip_heading_elements(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = String::with_capacity(html.len());
+    let mut pos = 0usize;
+    let mut copied = 0usize;
+
+    while let Some(rel_start) = lower[pos..].find("<h") {
+        let tag_start = pos + rel_start;
+        let Some(level_byte) = bytes.get(tag_start + 2).copied() else {
+            break;
+        };
+        if !(b'1'..=b'6').contains(&level_byte) {
+            pos = tag_start + 2;
+            continue;
+        }
+        let next_byte = bytes.get(tag_start + 3).copied();
+        if !matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
+            pos = tag_start + 3;
+            continue;
+        }
+
+        let Some(gt) = find_tag_end(html, tag_start) else {
+            break;
+        };
+        let open_end = gt + 1;
+        out.push_str(&html[copied..tag_start]);
+        out.push(' ');
+
+        if gt > tag_start && html.as_bytes()[gt - 1] == b'/' {
+            copied = open_end;
+            pos = open_end;
+            continue;
+        }
+
+        let close_prefix = format!("</h{}", char::from(level_byte));
+        let mut search_from = open_end;
+        let mut closed_end = None;
+        while let Some(rel_close) = lower[search_from..].find(&close_prefix) {
+            let close_start = search_from + rel_close;
+            let after_name = bytes.get(close_start + close_prefix.len()).copied();
+            if matches!(after_name, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r')) {
+                if let Some(close_gt) = find_tag_end(html, close_start) {
+                    closed_end = Some(close_gt + 1);
+                    break;
+                }
+            }
+            search_from = close_start + close_prefix.len();
+        }
+
+        let skip_to = closed_end.unwrap_or(open_end);
+        copied = skip_to;
+        pos = skip_to;
+    }
+
+    out.push_str(&html[copied..]);
+    out
+}
+
+fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut t_chars = text.char_indices();
+    for p_ch in prefix.chars() {
+        let (_, t_ch) = t_chars.next()?;
+        if !t_ch.to_lowercase().eq(p_ch.to_lowercase()) {
+            return None;
+        }
+    }
+    let rest_start = t_chars.next().map_or(text.len(), |(idx, _)| idx);
+    let rest = &text[rest_start..];
+    if let Some(next_ch) = rest.chars().next() {
+        if next_ch.is_alphanumeric() {
+            return None;
+        }
+    }
+    Some(rest)
+}
+
+fn strip_leading_title_prefix(plain: &str, title: &str) -> String {
+    let collapsed_plain = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed_title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed_plain.is_empty() || collapsed_title.is_empty() {
+        return collapsed_plain;
+    }
+
+    let mut current = collapsed_plain.as_str();
+    while let Some(rest) = strip_prefix_ignore_case(current, &collapsed_title) {
+        current = rest.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ':' | '-' | '—' | '–' | '·' | '|' | '.' | ',' | ';')
+        });
+    }
+    current.to_string()
+}
+
+/// Extracts a concise summary from HTML body prose, skipping `<h1>`–`<h6>` heading blocks
+/// and any repeated leading `title` prefix.
+///
+/// Falls back to full-HTML plain text (with leading `title` stripped) if removing headings
+/// leaves no body text.
+#[must_use]
+pub fn summarize_html_body(html: &str, title: &str, max_chars: usize) -> Option<String> {
+    if max_chars == 0 {
+        return None;
+    }
+
+    let body_without_headings = strip_heading_elements(html);
+    let body_plain = distill_html_with_data_images(&body_without_headings, false).plain_text;
+    let cleaned_body = strip_leading_title_prefix(&body_plain, title);
+    if !cleaned_body.is_empty() {
+        return summarize_plain_text(&cleaned_body, max_chars);
+    }
+
+    let full_plain = distill_html_with_data_images(html, false).plain_text;
+    let cleaned_full = strip_leading_title_prefix(&full_plain, title);
+    summarize_plain_text(&cleaned_full, max_chars)
+}
+
 /// Distills raw HTML, extracts TOC and summary, classifies taxonomy, and builds a [`DocumentInput`].
 #[allow(clippy::too_many_arguments)]
 #[must_use]
@@ -811,7 +927,7 @@ pub fn make_html_document_with_media_tier(
     } else {
         serde_json::to_string(&toc).ok()
     };
-    let summary = summarize_plain_text(&distilled.plain_text, 240);
+    let summary = summarize_html_body(&html, &title, 240);
 
     let mut taxonomy = Vec::new();
     for taxon in default_taxonomy {
@@ -1310,5 +1426,50 @@ mod tests {
         let mut expected = SolidBlockConfig::from_profile(CompressionProfile::Archive);
         expected.fts_detail = FtsDetail::None;
         assert_eq!(archive_none.solid_block, expected);
+    }
+
+    #[test]
+    fn summarize_html_body_skips_headings_and_leading_title() {
+        let html = r##"
+            <h1>Water Filtration Basics</h1>
+            <h2><span class="num">1.</span> <a href="#overview">Overview</a></h2>
+            <h3>Boiling &amp; Chemicals</h3>
+            <h6>Footnote Heading</h6>
+            <p>Clean water can be produced by boiling for one full minute.</p>
+        "##;
+        assert_eq!(
+            summarize_html_body(html, "Water Filtration Basics", 240),
+            Some("Clean water can be produced by boiling for one full minute.".to_string())
+        );
+
+        let repeated_title_in_body = r#"
+            <h1>Water Filtration</h1>
+            <p>water filtration: Boil water or use a ceramic filter.</p>
+        "#;
+        assert_eq!(
+            summarize_html_body(repeated_title_in_body, "Water Filtration", 240),
+            Some("Boil water or use a ceramic filter.".to_string())
+        );
+
+        let boundary_safe = "<p>Watering plants requires clean runoff.</p>";
+        assert_eq!(
+            summarize_html_body(boundary_safe, "Water", 240),
+            Some("Watering plants requires clean runoff.".to_string())
+        );
+    }
+
+    #[test]
+    fn summarize_html_body_falls_back_on_heading_only_documents() {
+        let only_matching_heading = "<h1>Water Filtration</h1>";
+        assert_eq!(
+            summarize_html_body(only_matching_heading, "Water Filtration", 240),
+            None
+        );
+
+        let only_other_headings = "<h1>Water Filtration</h1><h2>Emergency Field Reference</h2>";
+        assert_eq!(
+            summarize_html_body(only_other_headings, "Water Filtration", 240),
+            Some("Emergency Field Reference".to_string())
+        );
     }
 }

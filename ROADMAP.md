@@ -222,20 +222,20 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
   - Keeper, Maps, and Field Notes are visually the same kind of page: same sidebar, same title row, same outer width.
   - Renders cleanly in Archival Light, Night, and E-Ink themes; print output is unchanged.
 
-### `[ ]` PGM-311 — Shared Stylesheet for Keeper, Maps & Video Pages
+### `[x]` PGM-311 — Shared Stylesheet for Keeper, Maps & Video Pages
 - **Priority**: `P2` · **Size**: `M` · **Depends on**: `PGM-310`
 - **Scope**: Move the page-local `<style>` blocks in `keeper.html`, `maps.html`, and `video.html` into `archival.css` using the shared primitives, replace repeated inline `style=` attributes (Admin, wiki history, Notes) with classes, and render the Keeper nav link once from `base.html` instead of two copy-pasted blocks per template.
 - **Acceptance Criteria**:
   - No page template contains a `<style>` block; Keeper, Maps, and Video look unchanged in all three themes.
 
-### `[ ]` PGM-312 — Small-Screen & Safety Polish for Search, Reader & Destructive Actions
+### `[x]` PGM-312 — Small-Screen & Safety Polish for Search, Reader & Destructive Actions
 - **Priority**: `P2` · **Size**: `M` · **Depends on**: `PGM-310`
 - **Scope**: Collapse the search filter panel and the reader's table of contents on phones so results/content are on the first screen, add a zero-JS confirmation step before deleting an upload or a note, stop the Maps page writing its gazetteer query into the global library search box, give signed-out Bookmarks/Notes one shared prompt card, and replace the menu's gear icon with one that reads as "menu" on desktop.
 - **Acceptance Criteria**:
   - On a 390px screen the first search result and the article title are visible without scrolling.
   - Deleting an upload or note takes two deliberate actions and works with JS disabled.
 
-### `[ ]` PGM-313 — Clean List Excerpts
+### `[x]` PGM-313 — Clean List Excerpts
 - **Priority**: `P2` · **Size**: `S` · **Depends on**: `PGM-302`
 - **Scope**: Topic and search result excerpts currently repeat the document title and run headings together ("Water Filtration Basics Overview Clean water…"); generate excerpts from body text only, skipping the title and heading lines.
 - **Acceptance Criteria**:

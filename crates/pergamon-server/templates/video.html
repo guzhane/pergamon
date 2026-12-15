@@ -1,169 +1,14 @@
 {% extends "base.html" %}
 
 {% block title %}{{ title }} · Pergamon{% endblock %}
-{% block nav_keeper %}{% if keeper_available %}<a class="nav-btn" href="/keeper">Keeper</a>{% endif %}{% endblock %}
-{% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 
 {% block content %}
-<style>
-  .video-shell {
-    max-width: var(--page-max);
-    margin: 0 auto;
-    width: 100%;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) 360px;
-    min-height: calc(100vh - 61px);
-  }
-  .video-main {
-    min-width: 0;
-    padding: 28px 32px 72px;
-  }
-  .video-sheet {
-    max-width: none;
-  }
-  .video-stage {
-    margin: 18px 0 20px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
-    overflow: hidden;
-    background: #000000;
-  }
-  .video-stage video {
-    display: block;
-    width: 100%;
-    max-height: 70vh;
-    background: #000000;
-  }
-  .video-summary {
-    margin-top: 16px;
-    font-size: 0.9375rem;
-    color: var(--ink-secondary);
-    line-height: 1.65;
-  }
-  .video-sidebar {
-    background: var(--sidebar-bg);
-    border-left: 1px solid var(--border);
-    padding: 20px 16px;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    position: sticky;
-    top: 60px;
-    height: calc(100vh - 60px);
-    overflow-y: auto;
-  }
-  .vtt-search-form {
-    display: flex;
-    gap: 6px;
-    align-items: center;
-  }
-  .vtt-search-form .text-input {
-    flex: 1;
-    min-width: 0;
-    padding: 6px 9px;
-    font-size: 0.8125rem;
-  }
-  .vtt-list {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .vtt-cue-item {
-    border: 1px solid transparent;
-    border-radius: var(--radius-sm);
-  }
-  .vtt-cue-item.is-match {
-    background: var(--surface);
-    border-color: var(--border);
-  }
-  .vtt-cue-item.is-active {
-    background: var(--accent-soft);
-    border-color: var(--accent);
-  }
-  .vtt-cue {
-    display: flex;
-    align-items: flex-start;
-    gap: 10px;
-    padding: 8px 10px;
-    border-radius: var(--radius-sm);
-    text-decoration: none;
-    color: var(--ink);
-    font-size: 0.875rem;
-    line-height: 1.45;
-  }
-  .vtt-cue:hover {
-    background: var(--surface);
-    color: var(--ink);
-  }
-  .vtt-cue.is-active {
-    color: var(--ink);
-    font-weight: 500;
-  }
-  .vtt-time {
-    flex-shrink: 0;
-    font-size: 0.75rem;
-    color: var(--accent);
-    padding-top: 2px;
-  }
-  .vtt-text {
-    flex: 1;
-    min-width: 0;
-  }
-  .vtt-text mark {
-    background: var(--mark-bg);
-    color: var(--ink);
-    padding: 0 2px;
-    border-radius: 2px;
-  }
-  body.theme-eink .vtt-cue-item.is-active {
-    background: #000000;
-    border-color: #000000;
-  }
-  body.theme-eink .vtt-cue-item.is-active .vtt-cue,
-  body.theme-eink .vtt-cue-item.is-active .vtt-time {
-    color: #FFFFFF;
-  }
-  body.theme-eink .vtt-cue-item.is-active .vtt-text mark {
-    background: #FFFFFF;
-    color: #000000;
-  }
-  @media (max-width: 960px) {
-    .video-shell {
-      grid-template-columns: minmax(0, 1fr);
-      min-height: auto;
-    }
-    .video-main {
-      padding: 20px 16px 32px;
-    }
-    .video-sidebar {
-      position: static;
-      height: auto;
-      border-left: none;
-      border-top: 1px solid var(--border);
-      padding: 18px 16px 40px;
-    }
-  }
-  @media print {
-    .video-stage, .vtt-search-form { display: none !important; }
-    .video-shell { display: block; }
-    .video-sidebar {
-      position: static;
-      height: auto;
-      border: none;
-      background: #FFFFFF;
-      padding: 0;
-    }
-  }
-</style>
 
 <div class="video-shell">
   <div class="video-main">
     <article class="reader-sheet video-sheet">
       <div class="reader-top">
-        <span class="mono" style="font-size: 0.75rem; color: var(--ink-muted);">{{ pack_id }}.perg</span>
+        <span class="mono mono-xs">{{ pack_id }}.perg</span>
         <div class="reader-top-actions">
           <a class="btn btn-sm" href="/">&larr; Library</a>
           {% if is_signed_in %}
@@ -221,7 +66,7 @@
         </video>
       </div>
 
-      <p class="muted" style="font-size: 0.8125rem;">
+      <p class="muted muted-sm">
         Direct stream: <a href="/media/{{ pack_id }}/{{ media_filename }}">{{ media_filename }}</a>
         {% if start_secs > 0 %} &middot; Starting at <span class="mono">{{ start_label }}</span>{% endif %}
       </p>
@@ -252,7 +97,7 @@
     </form>
 
     {% if cues.is_empty() %}
-    <p class="muted" style="font-size: 0.8125rem;">No timed WebVTT transcript cues are bundled with this video.</p>
+    <p class="muted muted-sm">No timed WebVTT transcript cues are bundled with this video.</p>
     {% else %}
     <ol class="vtt-list">
       {% for cue in cues %}

@@ -553,7 +553,7 @@ mod tests {
         assert_eq!(get_notes.status, 200);
         let html = get_notes.body_str();
         assert!(html.contains("href=\"/profiles\""));
-        assert!(html.contains("Sign In Required"));
+        assert!(html.contains("Local Profile Required"));
         assert!(!html.contains("<script"));
 
         let add = post_form(

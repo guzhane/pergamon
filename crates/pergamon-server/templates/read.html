@@ -1,8 +1,6 @@
 {% extends "base.html" %}
 
 {% block title %}{{ title }} · Pergamon{% endblock %}
-{% block nav_keeper %}{% if keeper_available %}<a class="nav-btn" href="/keeper">Keeper</a>{% endif %}{% endblock %}
-{% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 
 {% block content %}
 <div class="ws-shell">
@@ -11,6 +9,9 @@
       <a class="btn btn-sm" href="/">&larr; Library</a>
     </div>
 
+    <input type="checkbox" id="reader-outline-toggle" class="sb-collapse-toggle sr-only">
+    <label for="reader-outline-toggle" class="sb-collapse-btn">Outline &amp; Related</label>
+    <div class="sb-collapse-body">
     {% if !toc.is_empty() %}
     <div class="sb-section">
       <div class="sb-label">On This Page</div>
@@ -36,7 +37,7 @@
     <div class="sb-section">
       <div class="sb-label">Related Across Library</div>
       {% if related.is_empty() %}
-      <p class="muted" style="font-size: 0.8125rem;">No related documents yet.</p>
+      <p class="muted muted-sm">No related documents yet.</p>
       {% else %}
       <ul class="sb-links">
         {% for r in related %}
@@ -50,12 +51,13 @@
       </ul>
       {% endif %}
     </div>
+    </div>
   </aside>
 
   <div class="ws-main">
     <article class="reader-sheet">
       <div class="reader-top">
-        <span class="mono" style="font-size: 0.75rem; color: var(--ink-muted);">{{ pack_id }}.perg</span>
+        <span class="mono mono-xs">{{ pack_id }}.perg</span>
         <div class="reader-top-actions">
           {% if is_signed_in %}
           <form class="bookmark-inline-form" action="/bookmarks/add" method="post">
@@ -106,7 +108,7 @@
         </summary>
         <div class="reader-notes-body">
           {% if annotations.is_empty() %}
-          <p class="muted" style="font-size: 0.875rem;">No highlights or margin notes on this document yet.</p>
+          <p class="muted muted-md">No highlights or margin notes on this document yet.</p>
           {% else %}
           <div class="reader-notes-list">
             {% for ann in annotations %}
@@ -120,11 +122,17 @@
                 {% endif %}
                 <time class="mono">{{ ann.updated_at }}</time>
                 {% if ann.is_owner %}
-                <form action="/notes/delete" method="post" style="margin-left: auto;">
-                  <input type="hidden" name="annotation_id" value="{{ ann.annotation_id }}">
-                  <input type="hidden" name="redirect_to" value="/read/{{ pack_id }}/{{ slug }}">
-                  <button type="submit" class="btn btn-sm">Delete</button>
-                </form>
+                <details class="confirm-delete ml-auto">
+                  <summary class="btn btn-sm">Delete</summary>
+                  <div class="confirm-delete-menu">
+                    <span class="confirm-delete-text">Delete this note?</span>
+                    <form action="/notes/delete" method="post" class="form-inline">
+                      <input type="hidden" name="annotation_id" value="{{ ann.annotation_id }}">
+                      <input type="hidden" name="redirect_to" value="/read/{{ pack_id }}/{{ slug }}">
+                      <button type="submit" class="btn btn-sm btn-danger">Confirm Delete</button>
+                    </form>
+                  </div>
+                </details>
                 {% endif %}
               </div>
               {% if !ann.text_quote.is_empty() %}
@@ -140,7 +148,7 @@
 
           {% if is_signed_in %}
           <form class="reader-notes-form profile-form" action="/notes/add" method="post">
-            <div class="section-label" style="margin-bottom: 0;">Add Highlight / Note</div>
+            <div class="section-label section-label-tight">Add Highlight / Note</div>
             <input type="hidden" name="pack_id" value="{{ pack_id }}">
             <input type="hidden" name="slug" value="{{ slug }}">
             <input type="hidden" name="doc_title" value="{{ title }}">

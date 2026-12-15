@@ -2,16 +2,17 @@
 
 {% block title %}Search · Pergamon{% endblock %}
 {% block top_search_value %}{{ query }}{% endblock %}
-{% block nav_keeper %}{% if keeper_available %}<a class="nav-btn" href="/keeper">Keeper</a>{% endif %}{% endblock %}
-{% block menu_keeper %}{% if keeper_available %}<a class="dropdown-item" href="/keeper"><span>Library Keeper</span></a>{% endif %}{% endblock %}
 
 {% block content %}
 <div class="ws-shell">
   <aside class="ws-sidebar" aria-label="Search Filters">
-    <div class="sb-head">
+    <div class="sb-head sb-desktop-only">
       <span class="sb-title">Search Filters</span>
     </div>
 
+    <input type="checkbox" id="search-filters-toggle" class="sb-collapse-toggle sr-only">
+    <label for="search-filters-toggle" class="sb-collapse-btn">Filters</label>
+    <div class="sb-collapse-body">
     <form action="/search" method="get">
       <input type="hidden" name="q" value="{{ query }}">
 
@@ -69,6 +70,7 @@
         {% endif %}
       </div>
     </form>
+    </div>
   </aside>
 
   <div class="ws-main">
@@ -80,14 +82,14 @@
     </div>
 
     {% if keeper_available && !query.is_empty() %}
-    <section class="card" style="margin-bottom: 20px; display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;" aria-label="Ask the Library Keeper">
+    <section class="card keeper-search-cta" aria-label="Ask the Library Keeper">
       <div>
-        <div class="section-label" style="margin-bottom: 4px;">Library Keeper</div>
-        <p class="page-sub" style="margin: 0;">Synthesize a grounded answer with clickable citations for &ldquo;{{ query }}&rdquo;.</p>
+        <div class="section-label section-label-xs">Library Keeper</div>
+        <p class="page-sub mb-0">Synthesize a grounded answer with clickable citations for &ldquo;{{ query }}&rdquo;.</p>
       </div>
       <div class="reader-top-actions">
         <a class="btn btn-sm" href="/keeper?q={{ query|urlencode }}">Open in Keeper</a>
-        <form action="/keeper" method="post" style="display: inline;">
+        <form action="/keeper" method="post" class="form-inline">
           <input type="hidden" name="question" value="{{ query }}">
           <button type="submit" class="btn btn-primary btn-sm">Ask the Library Keeper</button>
         </form>

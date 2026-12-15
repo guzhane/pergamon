@@ -217,6 +217,8 @@ struct DocCardView {
 
 impl From<FederatedHit> for DocCardView {
     fn from(hit: FederatedHit) -> Self {
+        let summary =
+            search::clean_list_excerpt(&hit.title, hit.summary.as_deref().unwrap_or(""), &[]);
         Self {
             pack_id: hit.pack_id,
             pack_title: hit.pack_title,
@@ -225,7 +227,7 @@ impl From<FederatedHit> for DocCardView {
             title: hit.title,
             author: hit.author.unwrap_or_default(),
             doc_type: hit.doc_type.to_string(),
-            summary: hit.summary.unwrap_or_default(),
+            summary,
         }
     }
 }
@@ -237,6 +239,13 @@ impl DocCardView {
         } else {
             format!("/read/{}/{}", entry.pack_id, doc.slug)
         };
+        let toc_headings = search::extract_toc_heading_titles(doc.toc_json.as_deref());
+        let heading_refs: Vec<&str> = toc_headings.iter().map(String::as_str).collect();
+        let summary = search::clean_list_excerpt(
+            &doc.title,
+            doc.summary.as_deref().unwrap_or(""),
+            &heading_refs,
+        );
         Self {
             pack_id: entry.pack_id.clone(),
             pack_title: entry.meta.title.clone(),
@@ -245,7 +254,7 @@ impl DocCardView {
             title: doc.title,
             author: doc.author.unwrap_or_default(),
             doc_type: doc.doc_type.to_string(),
-            summary: doc.summary.unwrap_or_default(),
+            summary,
         }
     }
 
@@ -270,6 +279,7 @@ impl DocCardView {
                 "article".to_owned(),
             ),
         };
+        let summary = search::clean_list_excerpt(&hit.title, &hit.summary, &[]);
         Self {
             pack_id,
             pack_title,
@@ -278,7 +288,7 @@ impl DocCardView {
             title: hit.title,
             author: hit.author,
             doc_type,
-            summary: hit.summary,
+            summary,
         }
     }
 }
@@ -4009,6 +4019,189 @@ mod tests {
             .expect("mismatch redirect")
             .to_owned();
         assert!(mismatch_loc.contains("verified_state=mismatch"));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn topic_and_search_render_clean_excerpts_without_leading_title_or_toc_heading() {
+        let guard = TempDirGuard::new("clean_excerpts");
+        let pack_path = guard.path.join("01-water.perg");
+        let meta = PackMetaInput {
+            pack_id: "water-pack".to_owned(),
+            title: "Water Survival".to_owned(),
+            description: "Water pack".to_owned(),
+            source_url: "https://example.org/water".to_owned(),
+            license: "CC0-1.0".to_owned(),
+            language: "en".to_owned(),
+            media_tier: MediaTier::Text,
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+        };
+        let mut writer =
+            PackWriter::create(&pack_path, meta, SolidBlockConfig::default()).expect("create pack");
+        let toc_json = serde_json::to_string(&vec![serde_json::json!({
+            "level": 2,
+            "id": "overview",
+            "title": "Overview"
+        })])
+        .expect("toc json");
+        writer
+            .add_document(DocumentInput {
+                slug: "water-filtration-basics".to_owned(),
+                parent_slug: None,
+                doc_type: DocType::Article,
+                title: "Water Filtration Basics".to_owned(),
+                subtitle: None,
+                author: None,
+                published_year: Some(2025),
+                language: "en".to_owned(),
+                summary: Some(
+                    "Water Filtration Basics Overview Clean water saves lives in the field."
+                        .to_owned(),
+                ),
+                content_format: ContentFormat::Html,
+                body: b"<h1>Water Filtration Basics</h1><h2>Overview</h2><p>Clean water saves lives in the field.</p>"
+                    .to_vec(),
+                plain_text: "Water Filtration Basics Overview Clean water saves lives in the field."
+                    .to_owned(),
+                toc_json: Some(toc_json),
+                metadata_json: None,
+                word_count: 11,
+                taxonomy: vec!["agriculture".to_owned()],
+            });
+        writer.finish().expect("finish pack");
+
+        let (addr, server_task) = spawn_test_server(&guard.path).await;
+
+        for path in ["/topic/agriculture", "/search?q=Clean+water"] {
+            let resp = send_http(
+                addr,
+                &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+            )
+            .await;
+            assert_eq!(resp.status, 200, "{path}");
+            let html = resp.body_str();
+            assert!(
+                html.contains("Clean water saves lives in the field."),
+                "{path} missing clean excerpt: {html}"
+            );
+            assert!(
+                !html.contains("Water Filtration Basics Overview Clean water"),
+                "{path} leaked uncleaned title/heading prefix: {html}"
+            );
+        }
+
+        server_task.abort();
+    }
+
+    #[test]
+    fn templates_have_no_inline_styles_and_include_mobile_collapse_and_confirm_delete() {
+        let templates_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
+        let entries = std::fs::read_dir(&templates_dir).expect("read templates dir");
+        let mut checked = 0usize;
+
+        for entry in entries {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("html") {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("<unknown>");
+            let content = std::fs::read_to_string(&path).expect("read template");
+            assert!(!content.contains("<style"), "{name} contains <style");
+            assert!(!content.contains("style="), "{name} contains style=");
+            assert!(
+                !content.contains("{% block nav_keeper %}"),
+                "{name} contains deprecated nav_keeper block"
+            );
+            assert!(
+                !content.contains("{% block menu_keeper %}"),
+                "{name} contains deprecated menu_keeper block"
+            );
+            checked += 1;
+        }
+        assert!(checked > 0, "expected html templates in {templates_dir:?}");
+
+        for sidebar_tmpl in ["search.html", "read.html"] {
+            let content =
+                std::fs::read_to_string(templates_dir.join(sidebar_tmpl)).expect("read sidebar");
+            assert!(
+                content.contains("sb-collapse-toggle")
+                    && content.contains("sb-collapse-btn")
+                    && content.contains("sb-collapse-body"),
+                "{sidebar_tmpl} missing mobile sidebar collapse markup"
+            );
+        }
+
+        for delete_tmpl in ["upload_view.html", "notes.html", "read.html"] {
+            let content =
+                std::fs::read_to_string(templates_dir.join(delete_tmpl)).expect("read delete");
+            assert!(
+                content.contains("<details class=\"confirm-delete")
+                    && content.contains("Confirm Delete"),
+                "{delete_tmpl} missing zero-JS confirm-delete markup"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn maps_global_search_unpopulated_and_signed_out_prompts_and_sidebars_render() {
+        let guard = TempDirGuard::new("pgm_312_regression");
+        build_two_test_packs(&guard.path);
+        let (addr, server_task) = spawn_test_server(&guard.path).await;
+
+        let maps_resp = send_http(
+            addr,
+            "GET /maps?q=Harbor HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(maps_resp.status, 200);
+        let maps_html = maps_resp.body_str();
+        let input_start = maps_html
+            .find("id=\"global-search-input\"")
+            .expect("maps page has global-search-input");
+        let input_end = maps_html[input_start..]
+            .find('>')
+            .map(|offset| input_start + offset)
+            .expect("global-search-input tag closes");
+        assert!(
+            !maps_html[input_start..input_end].contains("value=\"Harbor\""),
+            "maps global search input should not be populated with gazetteer query: {}",
+            &maps_html[input_start..input_end]
+        );
+
+        for path in ["/bookmarks", "/notes"] {
+            let resp = send_http(
+                addr,
+                &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+            )
+            .await;
+            assert_eq!(resp.status, 200, "{path}");
+            let html = resp.body_str();
+            assert!(
+                html.contains("Local Profile Required"),
+                "{path} missing shared sign-in prompt heading"
+            );
+            assert!(
+                html.contains("Sign In or Create Profile"),
+                "{path} missing shared sign-in prompt CTA"
+            );
+        }
+
+        for path in ["/search?q=water", "/read/med-pack/wound-irrigation"] {
+            let resp = send_http(
+                addr,
+                &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+            )
+            .await;
+            assert_eq!(resp.status, 200, "{path}");
+            let html = resp.body_str();
+            assert!(html.contains("sb-collapse-toggle"), "{path}");
+            assert!(html.contains("sb-collapse-btn"), "{path}");
+            assert!(html.contains("sb-collapse-body"), "{path}");
+        }
 
         server_task.abort();
     }

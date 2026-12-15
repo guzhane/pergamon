@@ -10,6 +10,7 @@ use pergamon_core::pack::reader::{
     PackSearchFilter, sanitize_fts_query as core_sanitize_fts_query,
 };
 use pergamon_core::pack::types::{DocType, DocumentRecord, SearchHit};
+use serde::Deserialize;
 
 use crate::registry::{PackCatalogEntry, PackRegistry};
 
@@ -121,6 +122,7 @@ impl FederatedHit {
 
     fn from_catalog_document(entry: &PackCatalogEntry, doc: DocumentRecord, score: f64) -> Self {
         let href = pack_doc_href(&entry.pack_id, &doc.slug, doc.doc_type);
+        let summary = clean_summary_with_toc(&doc.title, doc.summary, doc.toc_json.as_deref());
         Self {
             pack_id: entry.pack_id.clone(),
             pack_title: entry.meta.title.clone(),
@@ -129,7 +131,7 @@ impl FederatedHit {
             title: doc.title,
             author: doc.author,
             doc_type: doc.doc_type,
-            summary: doc.summary,
+            summary,
             score,
             href,
         }
@@ -168,6 +170,101 @@ impl FederatedHit {
             href,
         }
     }
+}
+
+#[derive(Deserialize)]
+struct TocHeadingTitle {
+    title: String,
+}
+
+pub(crate) fn extract_toc_heading_titles(toc_json: Option<&str>) -> Vec<String> {
+    let Some(raw) = toc_json else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<TocHeadingTitle>>(raw)
+        .map(|entries| entries.into_iter().map(|entry| entry.title).collect())
+        .unwrap_or_default()
+}
+
+fn is_excerpt_separator(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, ':' | '-' | '—' | '–' | '·' | '|' | '.' | ',' | ';')
+}
+
+fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut t_chars = text.char_indices();
+    for p_ch in prefix.chars() {
+        let (_, t_ch) = t_chars.next()?;
+        if !t_ch.to_lowercase().eq(p_ch.to_lowercase()) {
+            return None;
+        }
+    }
+    let rest_start = t_chars.next().map_or(text.len(), |(idx, _)| idx);
+    let rest = &text[rest_start..];
+    if let Some(next_ch) = rest.chars().next() {
+        if next_ch.is_alphanumeric() {
+            return None;
+        }
+    }
+    Some(rest)
+}
+
+/// Cleans a document excerpt for list cards (`/search`, `/topic/<slug>`) by collapsing
+/// whitespace and iteratively stripping any repeated leading `title` or `toc_headings`
+/// entries at word/punctuation boundaries.
+#[must_use]
+pub fn clean_list_excerpt(title: &str, summary: &str, toc_headings: &[&str]) -> String {
+    let collapsed_summary = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed_summary.is_empty() {
+        return String::new();
+    }
+
+    let clean_title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut clean_headings: Vec<String> = toc_headings
+        .iter()
+        .map(|h| h.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|h| !h.is_empty())
+        .collect();
+    clean_headings.sort_by_key(|h| std::cmp::Reverse(h.len()));
+
+    let mut current = collapsed_summary.as_str();
+    loop {
+        let mut stripped = false;
+
+        if !clean_title.is_empty() {
+            if let Some(rest) = strip_prefix_ignore_case(current, &clean_title) {
+                current = rest.trim_start_matches(is_excerpt_separator);
+                stripped = true;
+            }
+        }
+
+        if !stripped {
+            for heading in &clean_headings {
+                if let Some(rest) = strip_prefix_ignore_case(current, heading) {
+                    current = rest.trim_start_matches(is_excerpt_separator);
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+
+        if !stripped || current.is_empty() {
+            break;
+        }
+    }
+
+    current.to_owned()
+}
+
+fn clean_summary_with_toc(
+    title: &str,
+    summary: Option<String>,
+    toc_json: Option<&str>,
+) -> Option<String> {
+    let raw = summary?;
+    let headings = extract_toc_heading_titles(toc_json);
+    let heading_refs: Vec<&str> = headings.iter().map(String::as_str).collect();
+    let cleaned = clean_list_excerpt(title, &raw, &heading_refs);
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
 /// Sanitizes raw user input into a valid SQLite FTS5 query string.
@@ -408,7 +505,17 @@ fn search_single_catalog_entry(
     pack_hits
         .into_iter()
         .enumerate()
-        .map(|(rank, hit)| FederatedHit::from_catalog_hit(entry, hit, rank))
+        .map(|(rank, hit)| {
+            let mut fed = FederatedHit::from_catalog_hit(entry, hit, rank);
+            if fed.summary.is_some() {
+                let toc_json = reader
+                    .get_document_by_slug(&fed.slug)
+                    .ok()
+                    .and_then(|doc| doc.toc_json);
+                fed.summary = clean_summary_with_toc(&fed.title, fed.summary, toc_json.as_deref());
+            }
+            fed
+        })
         .collect()
 }
 
@@ -480,7 +587,16 @@ pub fn find_related_across_packs(
                     continue;
                 }
                 if seen.insert((entry.pack_id.clone(), hit.slug.clone())) {
-                    hits.push(FederatedHit::from_catalog_hit(entry, hit, rank));
+                    let mut fed = FederatedHit::from_catalog_hit(entry, hit, rank);
+                    if fed.summary.is_some() {
+                        let toc_json = reader
+                            .get_document_by_slug(&fed.slug)
+                            .ok()
+                            .and_then(|doc| doc.toc_json);
+                        fed.summary =
+                            clean_summary_with_toc(&fed.title, fed.summary, toc_json.as_deref());
+                    }
+                    hits.push(fed);
                 }
             }
         }
@@ -1114,5 +1230,55 @@ mod tests {
             .find(|h| h.slug == "spring-valley")
             .expect("place hit");
         assert_eq!(place_hit.href, "/read/media-pack/spring-valley");
+    }
+
+    #[test]
+    fn clean_list_excerpt_strips_title_toc_headings_and_separators() {
+        assert_eq!(
+            clean_list_excerpt(
+                "Water Filtration Basics",
+                "Water Filtration Basics Overview Clean water is essential.",
+                &["Overview", "Boiling"],
+            ),
+            "Clean water is essential."
+        );
+
+        assert_eq!(
+            clean_list_excerpt(
+                "First Aid",
+                "  FIRST   AID  —  Overview:  Apply pressure to the wound.  ",
+                &["Overview"],
+            ),
+            "Apply pressure to the wound."
+        );
+
+        assert_eq!(
+            clean_list_excerpt(
+                "Solar Still",
+                "Solar Still · Introduction | Dig a pit in moist soil.",
+                &["Introduction"],
+            ),
+            "Dig a pit in moist soil."
+        );
+
+        // Boundary safety: must not corrupt prose starting with title as a substring prefix.
+        assert_eq!(
+            clean_list_excerpt("Water", "Watering plants requires clean runoff.", &[]),
+            "Watering plants requires clean runoff."
+        );
+
+        // Title-only / heading-only summaries collapse to empty string.
+        assert_eq!(
+            clean_list_excerpt("Water Filtration", "Water Filtration.", &[]),
+            ""
+        );
+        assert_eq!(
+            clean_list_excerpt(
+                "Water Filtration",
+                "Water Filtration - Overview",
+                &["Overview"],
+            ),
+            ""
+        );
     }
 }
