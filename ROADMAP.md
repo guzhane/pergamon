@@ -13,6 +13,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 | **M3 — Full Corpus, Maps & Video** | Section 2 (Full), Section 3 (Media/Maps) | Complete 10-Pillar civilization builders + offline maps & video | Survivor Library/CD3WD OCR builder, Stack Exchange, PMTiles vector map viewer, Range-streaming video + searchable transcripts |
 | **M4 — Tiered "Library Keeper" AI** | Section 5 | Optional local AI librarian scaled from Pi 3 (0.5B) to Homelab (32B+) | Grounded RAG with mandatory citations works on Tier 1–4 hardware; gracefully hidden on Tier 0 |
 | **M5 — Plug-and-Play Distribution** | Section 6 | Anyone can build & boot an Ark with zero manual wrangling | "Build Your Ark" web configurator, `pergamon-get` BitTorrent/WebSeed downloader, Kiosk + Ark Hotspot Pi image recipe |
+| **M6 — Pergamon Live USB** | Section 9 | Single bootable 256 GB USB stick that also works in Pi (Mode B) & Linux host (Mode C) | Lean Debian + `cog` x86_64 image (`< 450 MiB`), `--profile auto`, portable Keeper sidecar, `--index-mode` hybrid FTS5, and `pergamon-flash` with offline cloning |
 
 ### Ticket Legend
 - **Priority**: `P0` (Critical path / MVP blocker) · `P1` (Core feature) · `P2` (Enhancement / later phase)
@@ -438,4 +439,75 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 ### `[x]` PGM-810 — Bundle Recovery Tools & Update Pipeline/Benchmark Docs
 - **Priority**: `P1` · **Size**: `S` · **Depends on**: `PGM-809`
 - **Scope**: Bundle `sqlite3`, `zstd`, and `xz-utils` in `deploy/appliance/cloud-init.yaml` and update `scripts/corpus_pipeline.py` and `docs/BENCHMARKS.md` for unified auto-optimal `.perg`.
+
+---
+
+## Section 9 — Pergamon Live USB (256 GB Bootable Stick & Hybrid Indexing)
+
+Companion specification: [docs/LIVE_USB.md](./docs/LIVE_USB.md). Scope covers Phases 1–3 (lean x86_64 Live USB with UEFI Secure Boot + Legacy BIOS, local `cage` + `cog` kiosk, passive Ethernet/Avahi LAN serving, hardware auto-detection, hybrid per-pack indexing, and `pergamon-flash`). Raspberry Pi stays supported via Mode B (`LABEL=PERGAMON`).
+
+### `[ ]` PGM-901 — `deploy/live/` Lean Debian Live Image Builder (x86_64, UEFI + BIOS)
+- **Priority**: `P0` · **Size**: `L` · **Depends on**: `PGM-702`
+- **Scope**: Create `deploy/live/` using stripped Debian stable `live-build` (`minbase`, `--apt-recommends false`, docs/man/locales pruned, high-compression Zstd-22/XZ squashfs + tmpfs overlay), 4-partition GPT layout (1 MiB BIOS boot, 512 MiB `PERG-EFI`, 2 GiB `PERG-SYS` for A/B slots, remainder `PERGAMON`), `cage` + `cog` (WPE WebKit) + minimal GStreamer video plugins, passive Ethernet DHCP (`systemd-networkd`) + `avahi-daemon` (no Wi-Fi hotspot or non-free Wi-Fi firmware), stock signed kernel/shim/GRUB, pinned Debian snapshot, and `release.yml` artifact publishing (`pergamon-live-<version>-x86_64.img.zst` with BLAKE3 + Ed25519 signature).
+- **Acceptance Criteria**:
+  - Image boots to the `cage` + `cog` kiosk in QEMU under both OVMF (UEFI) and SeaBIOS (BIOS) with networking disabled, rendering articles, PMTiles Canvas maps, SSE Keeper UI, and an H.264/AV1 video sample.
+  - Image boots on at least three physical x86_64 machines from different vendors, including at least one with Secure Boot enabled.
+  - Compressed image artifact is under 450 MiB and boots to a reachable library within 60 seconds on USB 3.0.
+
+### `[ ]` PGM-902 — Staged `setup-appliance.sh` & `cog`-First `kiosk-launch.sh`
+- **Priority**: `P0` · **Size**: `M` · **Depends on**: `PGM-702`
+- **Scope**: Refactor `deploy/appliance/setup-appliance.sh` into three separable stages — (1) package install, (2) static configuration (users, units, script install), (3) per-device configuration (admin token, optional Pi hotspot, `pergamon.toml`) — so `deploy/live/` invokes stage 2 directly without duplicating scripts. Update `deploy/appliance/kiosk-launch.sh` to prefer `cog` inside `cage` when installed while keeping `chromium` as a fallback for existing Pi installs.
+- **Acceptance Criteria**:
+  - Existing Pi setup (`setup-appliance.sh --kiosk --hotspot`) behaves identically to today.
+  - Live image build runs stage 2 with zero internet access and bakes no per-stick secrets.
+  - `kiosk-launch.sh` launches `cog` cleanly on the live image and still launches `chromium` on Pi installs without `cog`.
+
+### `[ ]` PGM-903 — First-Boot Service, Cross-Mode Ownership & Power-Loss Safety
+- **Priority**: `P0` · **Size**: `M` · **Depends on**: `PGM-901`, `PGM-902`
+- **Scope**: Add boot-time `fsck -p` on `LABEL=PERGAMON`, pinned `pergamon` UID/GID with recursive `data/` ownership fix-up on every mount (in both the live image and Pi unit), per-stick random 32-hex `admin_token` generation into `data/live/pergamon.toml` (`0640 root:pergamon`) with `/etc/pergamon/pergamon.toml` symlink, tmpfs machine-id regeneration (no SSH server), and a fixed `pi4` profile with matching memory limits until `PGM-904` lands.
+- **Acceptance Criteria**:
+  - Two sticks flashed from the same image generate distinct admin tokens, and no token appears in the published image.
+  - Pulling power 20 times during normal use (reading, searching, note-taking) leaves a stick that boots cleanly and passes `pergamon verify`.
+  - A note written in Mode A (booted Live USB) is editable in Mode B (Pi appliance), and vice versa.
+
+### `[ ]` PGM-904 — `--profile auto` (RAM/CPU Detection & Boot-Time Memory Drop-In)
+- **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-903`
+- **Scope**: Add `auto` to `HardwareProfile` parsing in `pergamon-core` (`< 768 MiB` → `pi-zero`, `< 2 GiB` → `pi3`, `< 6 GiB` → `pi4`, `< 12 GiB` → `pi5`, `>= 12 GiB` → `desktop`) with worker threads capped at detected CPU count, surface the resolved profile in startup logs and `pergamon config show`, add a boot-time systemd generator writing per-profile `MemoryHigh`/`MemoryMax` drop-ins, and switch the live image from fixed `pi4` to `--profile auto`.
+- **Acceptance Criteria**:
+  - Unit tests cover every RAM threshold, CPU cap, and fallback to `pi3` with a warning on detection failure.
+  - Omitting `--profile` still defaults to `pi3` so existing deployments are unchanged.
+  - On a booted 16 GB laptop, `pergamon serve --profile auto` resolves `desktop` and is not throttled by a 128M systemd cap.
+
+### `[ ]` PGM-905 — Keeper Tier Capping & Portable CPU-Only `llama-server` Sidecar
+- **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-904`
+- **Scope**: Resolve the effective Keeper tier as the minimum of (1) profile default tier, (2) RAM fit (`model.ram_mb <= MemTotal - 1536 MiB`), and (3) models present in `models/`. Bundle portable CPU-only `llama-server` binaries (no AVX2/AVX-512 requirement) for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` with a `pergamon-keeper.service` unit that stays dormant when tier 0 is selected.
+- **Acceptance Criteria**:
+  - A 16 GB machine with only the compact bundle (`Qwen2.5-1.5B` + BGE) runs tier 2, not tier 3.
+  - A 2 GB machine boots with the Keeper UI hidden and no `llama-server` process running.
+  - On a booted 8 GB laptop with the compact bundle, Keeper answers a cited question offline.
+
+### `[ ]` PGM-906 — Hybrid Per-Pack FTS5 Indexing (`--index-mode`)
+- **Priority**: `P1` · **Size**: `L` · **Depends on**: `PGM-809`
+- **Scope**: Add `--index-mode full|keywords|metadata` to `pergamon build` and `pergamon repack` (`full` default, `keywords` indexing title/redirects/categories/`h2`-`h3` headings/bolded terms/infobox values/metadata + deterministic Rust top-K high-IDF keywords, `metadata` indexing title/author/tags/chapter headings + top-K theme keywords). Wire hybrid per-pack defaults into `scripts/corpus_pipeline.py`'s `256gb` preset (`full` for Parts 1–4 Medicine/Manuals/Engineering/Computing, `keywords` for Part 7 Wikipedia & encyclopedias, `metadata` for Part 6 Project Gutenberg).
+- **Acceptance Criteria**:
+  - Benchmarks show `>= 25%` pack size reduction on Gutenberg and Wikipedia packs vs. `detail=column` full-body FTS5, with zero regression on Parts 1–4 exact-term recall (dosages, part numbers, RFCs).
+  - `--index-mode full` remains the byte-compatible default for existing commands and packs.
+  - `pergamon verify` and `pergamon repack --index-mode ...` pass cleanly across all three modes.
+
+### `[ ]` PGM-907 — Measure & Gate the `256gb` Preset
+- **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-906`
+- **Scope**: Run `--preset 256gb` end to end on real upstream dumps, record per-part sizes (both `compact` and hybrid `--index-mode`) in `docs/BENCHMARKS.md`, and add a pipeline preflight/final gate in `scripts/corpus_pipeline.py` that fails if the projected or built total exceeds the destination's usable capacity minus the 4 GiB `data/` reservation (~229 GiB on a 256 GB stick).
+- **Acceptance Criteria**:
+  - Measured per-part and total sizes are documented in `docs/BENCHMARKS.md`.
+  - Built `256gb` preset fits cleanly within the ~229 GiB budget, leaving at least 4 GiB free for `data/` on a 256 GB stick.
+
+### `[ ]` PGM-908 — `pergamon-flash` (Partition, Install, Populate, Verify, Clone & A/B Update)
+- **Priority**: `P0` · **Size**: `L` · **Depends on**: `PGM-903`, `PGM-905`, `PGM-907`
+- **Scope**: Implement `pergamon-flash` (and Mode C `bin/run.sh` + `README.txt` on `PERGAMON`) covering explicit device-path + typed model/size confirmation (refusing the running root disk), 4-partition GPT creation, OS image write, 3-architecture static binary copy, corpus population via `download_corpus.sh --preset 256gb --scratch <host-dir>` (enforcing host-disk scratch space check, never staging raw dumps on the stick), full `pergamon verify`, offline `--clone-from <stick>` (fresh `admin_token`, empty `data/` unless `--with-data`), and A/B OS-only update on `PERG-SYS`/`PERG-EFI`.
+- **Acceptance Criteria**:
+  - Refuses the system disk and any target device without explicit typed model/size confirmation.
+  - A flashed stick works in Mode A (x86_64 boot), Mode B (Pi appliance), and Mode C (`bin/run.sh` on a Linux host, falling back to a home data dir when unprivileged).
+  - Raw dumps are never staged on the stick; flasher aborts if the host scratch disk lacks free space.
+  - An A/B OS update leaves every file on `PERGAMON` byte-identical and preserves the previous OS as a bootloader fallback entry.
+  - A stick cloned via `--clone-from` boots and passes `pergamon verify` with zero internet at any step.
 
