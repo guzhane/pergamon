@@ -13,7 +13,8 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::V
 use crate::error::{PergamonError, Result};
 use crate::pack::schema;
 use crate::pack::types::{
-    BlobEncoding, BlockCodec, ContentFormat, DocType, DocumentRecord, PackMeta, SearchHit,
+    BlobEncoding, BlockCodec, ContentFormat, DocType, DocumentRecord, MAX_STORED_BLOB_BYTES,
+    PackMeta, SearchHit, load_zstd_dicts_bounded,
 };
 pub use crate::pack::types::{MAX_BLOB_RAW_BYTES, MAX_SOLID_BLOCK_RAW_BYTES};
 
@@ -290,7 +291,7 @@ impl PackReader {
     ) -> Result<Self> {
         let conn = schema::open_readonly(path, sqlite_cache_kb)?;
         let meta = PackMeta::read_from_conn(&conn)?;
-        let dicts = load_dicts(&conn)?;
+        let dicts = load_zstd_dicts_bounded(&conn)?;
         let has_codec_column = schema::has_solid_blocks_codec_column(&conn)?;
         let reader_id = NEXT_READER_ID.fetch_add(1, Ordering::Relaxed);
 
@@ -371,7 +372,7 @@ impl PackReader {
 
     /// Fetches an asset by its pack-relative `path`, returning `(mime_type, raw_bytes)`.
     pub fn get_asset_by_path(&self, path: &str) -> Result<(String, Vec<u8>)> {
-        let max_blob_i64 = i64::try_from(MAX_BLOB_RAW_BYTES).unwrap_or(i64::MAX);
+        let max_stored_i64 = i64::try_from(MAX_STORED_BLOB_BYTES).unwrap_or(i64::MAX);
         let row = {
             let conn = self.lock_conn();
             conn.query_row(
@@ -380,7 +381,7 @@ impl PackReader {
                  FROM asset_paths a
                  JOIN blobs b ON b.blob_id = a.blob_id
                  WHERE a.path = ?1",
-                params![path, max_blob_i64],
+                params![path, max_stored_i64],
                 |r| {
                     Ok(RawAssetRow {
                         mime_type: r.get(0)?,
@@ -411,7 +412,7 @@ impl PackReader {
 
         let Some(data) = raw.data else {
             return Err(PergamonError::InvalidPack(format!(
-                "asset '{path}' stored blob length {} exceeds maximum allowed {MAX_BLOB_RAW_BYTES} bytes",
+                "asset '{path}' stored blob length {} exceeds maximum allowed {MAX_STORED_BLOB_BYTES} bytes",
                 raw.data_len
             )));
         };
@@ -927,17 +928,6 @@ impl RawDocumentRow {
     }
 }
 
-fn load_dicts(conn: &Connection) -> Result<HashMap<i64, Vec<u8>>> {
-    let mut stmt = conn.prepare("SELECT dict_id, dict FROM zstd_dicts")?;
-    let mut rows = stmt.query([])?;
-    let mut dicts = HashMap::new();
-    while let Some(row) = rows.next()? {
-        let dict_id: i64 = row.get(0)?;
-        let dict: Vec<u8> = row.get(1)?;
-        dicts.insert(dict_id, dict);
-    }
-    Ok(dicts)
-}
 
 fn decompress_zstd(
     data: &[u8],
@@ -2242,5 +2232,81 @@ mod tests {
             "errors: {:?}",
             report.errors
         );
+    }
+
+    #[test]
+    fn get_asset_by_path_allows_zstd_framing_headroom_and_rejects_above_stored_cap() {
+        use crate::pack::types::{MAX_STORED_BLOB_BYTES, MediaTier};
+
+        let guard = TempFileGuard::new("asset_headroom");
+        let meta_input = PackMetaInput {
+            pack_id: "asset-headroom".to_owned(),
+            title: "Asset Headroom".to_owned(),
+            description: "Tests MAX_STORED_BLOB_BYTES headroom".to_owned(),
+            source_url: "https://example.org/headroom".to_owned(),
+            license: "CC0-1.0".to_owned(),
+            language: "en".to_owned(),
+            media_tier: MediaTier::Text,
+            created_at: "2026-12-13T00:00:00Z".to_owned(),
+        };
+        let writer = PackWriter::create(&guard.path, meta_input, SolidBlockConfig::default())
+            .expect("create writer");
+        writer.finish().expect("finish empty pack");
+
+        // Build a valid Zstd-compressed payload whose uncompressed size is MAX_BLOB_RAW_BYTES
+        // and whose stored size exceeds MAX_BLOB_RAW_BYTES (incompressible random-like data? No,
+        // we can wrap raw_size = MAX_BLOB_RAW_BYTES or use a stored size > MAX_BLOB_RAW_BYTES
+        // by appending a skippable Zstd frame, which is valid Zstd framing!).
+        let raw_payload = vec![0x41u8; MAX_BLOB_RAW_BYTES];
+        let mut compressed = zstd::bulk::compress(&raw_payload, 1).expect("compress 32MiB");
+        // Append a valid Zstd skippable frame (magic 0x184D2A50, size 64 KiB - compressed.len() + 100)
+        // so stored length > MAX_BLOB_RAW_BYTES while <= MAX_STORED_BLOB_BYTES.
+        let pad_len = (MAX_BLOB_RAW_BYTES - compressed.len()) + 128;
+        compressed.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
+        compressed.extend_from_slice(&(pad_len as u32).to_le_bytes());
+        compressed.resize(compressed.len() + pad_len, 0u8);
+        assert!(compressed.len() > MAX_BLOB_RAW_BYTES);
+        assert!(compressed.len() <= MAX_STORED_BLOB_BYTES);
+
+        {
+            let conn = rusqlite::Connection::open(&guard.path).expect("open rw");
+            conn.execute(
+                "INSERT INTO blobs (blob_id, hash, mime_type, encoding, dict_id, raw_size, data)
+                 VALUES (1, X'01020304', 'application/octet-stream', 'zstd', NULL, ?1, ?2)",
+                params![MAX_BLOB_RAW_BYTES as i64, &compressed],
+            )
+            .expect("insert zstd blob with headroom");
+            conn.execute(
+                "INSERT INTO asset_paths (path, blob_id) VALUES ('assets/max-zstd.bin', 1)",
+                [],
+            )
+            .expect("map max-zstd.bin");
+
+            // Also insert a blob exceeding MAX_STORED_BLOB_BYTES via ZEROBLOB.
+            let over_stored = (MAX_STORED_BLOB_BYTES + 1) as i64;
+            conn.execute(
+                "INSERT INTO blobs (blob_id, hash, mime_type, encoding, dict_id, raw_size, data)
+                 VALUES (2, X'05060708', 'application/octet-stream', 'zstd', NULL, 16, ZEROBLOB(?1))",
+                params![over_stored],
+            )
+            .expect("insert over-stored blob");
+            conn.execute(
+                "INSERT INTO asset_paths (path, blob_id) VALUES ('assets/over-stored.bin', 2)",
+                [],
+            )
+            .expect("map over-stored.bin");
+        }
+
+        let reader = PackReader::open(&guard.path, 1024, 1).expect("open reader");
+        let (mime, decoded) = reader
+            .get_asset_by_path("assets/max-zstd.bin")
+            .expect("zstd blob with framing headroom must succeed");
+        assert_eq!(mime, "application/octet-stream");
+        assert_eq!(decoded.len(), MAX_BLOB_RAW_BYTES);
+
+        let err = reader
+            .get_asset_by_path("assets/over-stored.bin")
+            .expect_err("blob > MAX_STORED_BLOB_BYTES must be rejected");
+        assert!(matches!(err, PergamonError::InvalidPack(_)), "{err:?}");
     }
 }

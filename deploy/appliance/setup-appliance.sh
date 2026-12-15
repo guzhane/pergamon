@@ -140,8 +140,8 @@ parse_args() {
   fi
 
   MOUNT_POINT="${MOUNT_POINT%/}"
-  if [[ -z "${MOUNT_POINT}" ]] || [[ "${MOUNT_POINT}" != /* ]] || [[ "${MOUNT_POINT}" =~ [[:space:]\'\"[:cntrl:]] ]]; then
-    die "Invalid --mount-point '${MOUNT_POINT}': must be a non-root absolute path without whitespace, quotes, or control characters"
+  if [[ -z "${MOUNT_POINT}" ]] || ! [[ "${MOUNT_POINT}" =~ ^/[A-Za-z0-9._/-]+$ ]] || [[ "${MOUNT_POINT}" =~ (^|/)\.\.(/|$) ]]; then
+    die "Invalid --mount-point '${MOUNT_POINT}': must be a non-root absolute path matching ^/[A-Za-z0-9._/-]+$ without '..' path segments"
   fi
 
   if ! [[ "${SERVICE_USER}" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
@@ -461,9 +461,16 @@ MemoryHigh=${MEMORY_HIGH}
 MemoryMax=${MEMORY_MAX}
 NoNewPrivileges=true
 ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
 ReadOnlyPaths=-${MOUNT_POINT}/packs -${MOUNT_POINT}/models
 ReadWritePaths=-${MOUNT_POINT}/data
-PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target

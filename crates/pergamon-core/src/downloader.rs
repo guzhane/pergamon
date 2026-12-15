@@ -249,7 +249,10 @@ pub struct ArkManifest {
 /// Signs an [`ArkManifest`] with an Ed25519 [`SigningKey`] over its canonical Bencode payload,
 /// setting `catalog_public_key` and `catalog_signature`.
 pub fn sign_ark_manifest(manifest: &mut ArkManifest, signing_key: &SigningKey) {
-    let payload = canonical_ark_manifest_payload(manifest);
+    let payload = match canonical_ark_manifest_payload(manifest) {
+        Ok(payload) => payload,
+        Err(err) => panic!("cannot sign ark manifest: {err}"),
+    };
     let signature = signing_key.sign(&payload);
     manifest.catalog_public_key = Some(encode_hex_lower(&signing_key.verifying_key().to_bytes()));
     manifest.catalog_signature = Some(encode_hex_lower(&signature.to_bytes()));
@@ -397,35 +400,69 @@ impl ArkManifest {
     }
 }
 
-fn canonical_ark_manifest_payload(manifest: &ArkManifest) -> Vec<u8> {
-    let files_bencode: Vec<BencodeValue> = manifest
-        .files
-        .iter()
-        .map(|f| {
-            let mut m = BTreeMap::new();
-            m.insert(
-                b"id".to_vec(),
-                BencodeValue::Bytes(f.id.as_bytes().to_vec()),
+fn canonical_ark_manifest_payload(manifest: &ArkManifest) -> Result<Vec<u8>, DownloadError> {
+    let mut files_bencode = Vec::with_capacity(manifest.files.len());
+    for f in &manifest.files {
+        let size_bytes = i64::try_from(f.size_bytes).map_err(|_| {
+            DownloadError::InvalidManifest(format!(
+                "file '{}' size_bytes ({}) exceeds signed 64-bit integer range",
+                f.id, f.size_bytes
+            ))
+        })?;
+        let mut m = BTreeMap::new();
+        m.insert(
+            b"id".to_vec(),
+            BencodeValue::Bytes(f.id.as_bytes().to_vec()),
+        );
+        m.insert(
+            b"kind".to_vec(),
+            BencodeValue::Bytes(f.kind.to_string().into_bytes()),
+        );
+        m.insert(
+            b"filename".to_vec(),
+            BencodeValue::Bytes(f.filename.as_bytes().to_vec()),
+        );
+        m.insert(b"size_bytes".to_vec(), BencodeValue::Int(size_bytes));
+        m.insert(
+            b"blake3".to_vec(),
+            BencodeValue::Bytes(f.blake3.to_ascii_lowercase().into_bytes()),
+        );
+        files_bencode.push(BencodeValue::Dict(m));
+    }
+
+    let mut keeper_bencode = BTreeMap::new();
+    if let Some(ref keeper) = manifest.keeper {
+        keeper_bencode.insert(
+            b"enabled".to_vec(),
+            BencodeValue::Int(i64::from(u8::from(keeper.enabled))),
+        );
+        if let Some(tier) = keeper.tier {
+            keeper_bencode.insert(
+                b"tier".to_vec(),
+                BencodeValue::Bytes(tier.to_string().into_bytes()),
             );
-            m.insert(
-                b"kind".to_vec(),
-                BencodeValue::Bytes(f.kind.to_string().into_bytes()),
+        }
+        if let Some(ref endpoint) = keeper.endpoint {
+            keeper_bencode.insert(
+                b"endpoint".to_vec(),
+                BencodeValue::Bytes(endpoint.as_bytes().to_vec()),
             );
-            m.insert(
-                b"filename".to_vec(),
-                BencodeValue::Bytes(f.filename.as_bytes().to_vec()),
+        }
+        if let Some(ref model) = keeper.model {
+            keeper_bencode.insert(
+                b"model".to_vec(),
+                BencodeValue::Bytes(model.as_bytes().to_vec()),
             );
-            m.insert(
-                b"size_bytes".to_vec(),
-                BencodeValue::Int(i64::try_from(f.size_bytes).unwrap_or(i64::MAX)),
-            );
-            m.insert(
-                b"blake3".to_vec(),
-                BencodeValue::Bytes(f.blake3.to_ascii_lowercase().into_bytes()),
-            );
-            BencodeValue::Dict(m)
-        })
-        .collect();
+        }
+        if let Some(timeout_secs) = keeper.timeout_secs {
+            let timeout_i64 = i64::try_from(timeout_secs).map_err(|_| {
+                DownloadError::InvalidManifest(format!(
+                    "keeper.timeout_secs ({timeout_secs}) exceeds signed 64-bit integer range"
+                ))
+            })?;
+            keeper_bencode.insert(b"timeout_secs".to_vec(), BencodeValue::Int(timeout_i64));
+        }
+    }
 
     let mut root = BTreeMap::new();
     root.insert(
@@ -436,13 +473,14 @@ fn canonical_ark_manifest_payload(manifest: &ArkManifest) -> Vec<u8> {
         b"profile".to_vec(),
         BencodeValue::Bytes(manifest.profile.to_string().into_bytes()),
     );
+    root.insert(b"keeper".to_vec(), BencodeValue::Dict(keeper_bencode));
     root.insert(b"files".to_vec(), BencodeValue::List(files_bencode));
 
     let encoded = bencode_encode(&BencodeValue::Dict(root));
     let mut payload = Vec::with_capacity(ARK_MANIFEST_SIGNING_DOMAIN.len() + encoded.len());
     payload.extend_from_slice(ARK_MANIFEST_SIGNING_DOMAIN);
     payload.extend_from_slice(&encoded);
-    payload
+    Ok(payload)
 }
 
 fn verify_manifest_sig_with_key(
@@ -452,7 +490,7 @@ fn verify_manifest_sig_with_key(
 ) -> Result<(), DownloadError> {
     let sig_bytes = decode_hex_64(sig_hex)?;
     let sig = Signature::from_bytes(&sig_bytes);
-    let payload = canonical_ark_manifest_payload(manifest);
+    let payload = canonical_ark_manifest_payload(manifest)?;
     vk.verify_strict(&payload, &sig).map_err(|_| {
         DownloadError::InvalidManifest("Ed25519 manifest signature verification failed".to_owned())
     })
@@ -907,7 +945,7 @@ fn download_manifest_file(
     if opts.prefer_torrent_cmd {
         let bt_source = entry.torrent.as_deref().or(entry.magnet.as_deref());
         if let Some(source) = bt_source {
-            match try_torrent_command(source, &dest_path, entry, timeout) {
+            match try_torrent_command(source, &dest_path, &opts.dest_dir, entry, timeout) {
                 Ok(outcome) => return Ok(outcome),
                 Err(err) => {
                     failures.push(format!("torrent({source}): {err}"));
@@ -1260,15 +1298,15 @@ impl ParsedUrl {
 }
 
 fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() < prefix.len() {
+    let prefix_bytes = prefix.as_bytes();
+    let s_bytes = s.as_bytes();
+    if s_bytes.len() < prefix_bytes.len()
+        || !s_bytes[..prefix_bytes.len()].eq_ignore_ascii_case(prefix_bytes)
+        || !s.is_char_boundary(prefix_bytes.len())
+    {
         return None;
     }
-    let (head, tail) = s.split_at(prefix.len());
-    if head.eq_ignore_ascii_case(prefix) {
-        Some(tail)
-    } else {
-        None
-    }
+    Some(&s[prefix_bytes.len()..])
 }
 
 struct TransferResult {
@@ -2110,27 +2148,68 @@ fn find_single_staged_regular_file(
     })
 }
 
+const MAX_TORRENT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const TORRENT_STAGING_CONTROL_HEADROOM_BYTES: u64 = 1024 * 1024;
+
+fn resolve_local_torrent_path(source: &str, base_dir: &Path) -> Result<PathBuf, DownloadError> {
+    validate_torrent_ref(source)?;
+    let candidate = base_dir.join(source);
+    let meta = fs::symlink_metadata(&candidate).map_err(|_| DownloadError::HttpProtocol {
+        url: source.to_owned(),
+        reason: format!("local .torrent file '{}' does not exist", candidate.display()),
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(DownloadError::HttpProtocol {
+            url: source.to_owned(),
+            reason: format!(
+                "local .torrent path '{}' is not a regular file",
+                candidate.display()
+            ),
+        });
+    }
+    if meta.len() > MAX_TORRENT_FILE_BYTES {
+        return Err(DownloadError::HttpProtocol {
+            url: source.to_owned(),
+            reason: format!(
+                "local .torrent file '{}' exceeds maximum allowed {MAX_TORRENT_FILE_BYTES} bytes",
+                candidate.display()
+            ),
+        });
+    }
+    Ok(candidate)
+}
+
+fn staged_bytes_in_dir(staging_dir: &Path) -> io::Result<u64> {
+    let mut total: u64 = 0;
+    for item in fs::read_dir(staging_dir)? {
+        let item = item?;
+        let meta = fs::symlink_metadata(item.path())?;
+        if meta.file_type().is_file() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    Ok(total)
+}
+
 fn try_torrent_command(
     source: &str,
     dest_path: &Path,
+    base_dir: &Path,
     entry: &ManifestFile,
     timeout: Duration,
 ) -> Result<FileDownloadOutcome, DownloadError> {
-    if source.starts_with("magnet:?") {
+    let aria2_source_arg: String = if source.starts_with("magnet:?") {
         validate_magnet_uri(source)?;
+        source.to_owned()
     } else if strip_prefix_ascii_ci(source, "http://").is_some()
         || strip_prefix_ascii_ci(source, "https://").is_some()
     {
         ParsedUrl::parse(source)?;
+        source.to_owned()
     } else {
-        validate_torrent_ref(source)?;
-        if !Path::new(source).is_file() {
-            return Err(DownloadError::HttpProtocol {
-                url: source.to_owned(),
-                reason: format!("local .torrent file '{source}' does not exist"),
-            });
-        }
-    }
+        let local_torrent = resolve_local_torrent_path(source, base_dir)?;
+        local_torrent.to_string_lossy().into_owned()
+    };
 
     let parent = dest_path.parent().ok_or_else(|| {
         DownloadError::InvalidManifest("destination path has no parent directory".to_owned())
@@ -2161,7 +2240,7 @@ fn try_torrent_command(
         ])
         .arg(staging.path())
         .arg("--")
-        .arg(source)
+        .arg(&aria2_source_arg)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -2175,7 +2254,31 @@ fn try_torrent_command(
         std::thread::spawn(move || drain_bounded_stderr(stderr, MAX_ARIA2_STDERR_BYTES))
     });
 
-    let status = child.wait()?;
+    let max_staged_bytes = entry
+        .size_bytes
+        .saturating_add(TORRENT_STAGING_CONTROL_HEADROOM_BYTES);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if let Ok(staged_bytes) = staged_bytes_in_dir(staging.path())
+            && staged_bytes > max_staged_bytes
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            return Err(DownloadError::SizeMismatch {
+                id: entry.id.clone(),
+                source_url: source.to_owned(),
+                expected: entry.size_bytes,
+                actual: staged_bytes,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+
     let stderr = stderr_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
@@ -2189,6 +2292,14 @@ fn try_torrent_command(
 
     let staged_file = find_single_staged_regular_file(staging.path(), source)?;
     let final_len = fs::metadata(&staged_file)?.len();
+    if final_len > entry.size_bytes {
+        return Err(DownloadError::SizeMismatch {
+            id: entry.id.clone(),
+            source_url: source.to_owned(),
+            expected: entry.size_bytes,
+            actual: final_len,
+        });
+    }
 
     verify_and_promote_part(entry, source, &staged_file, dest_path, false, final_len)
 }
@@ -3731,5 +3842,104 @@ magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
             big.len(),
             "stderr stream must be completely drained to prevent child SIGPIPE"
         );
+    }
+
+    #[test]
+    fn strip_prefix_ascii_ci_handles_multibyte_utf8_without_panicking() {
+        // Multi-byte UTF-8 boundary right at prefix.len() (2-byte 'é' + "http://")
+        assert_eq!(strip_prefix_ascii_ci("éhttp://example.com", "http://"), None);
+        assert_eq!(strip_prefix_ascii_ci("🦀http://x", "https://"), None);
+        assert_eq!(strip_prefix_ascii_ci("h🦀tp://x", "http://"), None);
+        assert_eq!(
+            strip_prefix_ascii_ci("HtTpS://example.com/é", "https://"),
+            Some("example.com/é")
+        );
+    }
+
+    #[test]
+    fn keeper_tampering_invalidates_ed25519_manifest_signature_and_overflow_errors() {
+        use crate::publish::{generate_signing_keypair, signing_key_from_hex};
+
+        let kp = generate_signing_keypair();
+        let sk = signing_key_from_hex(&kp.signing_key_hex).expect("signing key");
+
+        let mut manifest = ArkManifest {
+            manifest_version: 1,
+            profile: HardwareProfile::Pi4,
+            storage_budget_gb: None,
+            media_tier: None,
+            languages: vec!["en".to_owned()],
+            regions: vec![],
+            keeper: Some(ManifestKeeperConfig {
+                enabled: true,
+                tier: Some(KeeperTier::Tier2),
+                endpoint: Some("http://127.0.0.1:11434".to_owned()),
+                model: Some("qwen.gguf".to_owned()),
+                timeout_secs: Some(60),
+            }),
+            catalog_public_key: None,
+            catalog_signature: None,
+            files: vec![],
+        };
+        sign_ark_manifest(&mut manifest, &sk);
+        manifest
+            .verify_signature(Some(&kp.verifying_key_hex))
+            .expect("valid signed manifest");
+
+        // Tampering any [keeper] field must invalidate the signature.
+        let mut tampered_endpoint = manifest.clone();
+        tampered_endpoint.keeper.as_mut().unwrap().endpoint =
+            Some("http://evil.example:11434".to_owned());
+        assert!(
+            tampered_endpoint
+                .verify_signature(Some(&kp.verifying_key_hex))
+                .is_err()
+        );
+
+        let mut tampered_enabled = manifest.clone();
+        tampered_enabled.keeper.as_mut().unwrap().enabled = false;
+        assert!(
+            tampered_enabled
+                .verify_signature(Some(&kp.verifying_key_hex))
+                .is_err()
+        );
+
+        let mut tampered_none = manifest.clone();
+        tampered_none.keeper = None;
+        assert!(
+            tampered_none
+                .verify_signature(Some(&kp.verifying_key_hex))
+                .is_err()
+        );
+
+        // u64::MAX in size_bytes or timeout_secs must return Err instead of clamping to i64::MAX.
+        let mut overflow_manifest = manifest;
+        overflow_manifest.keeper.as_mut().unwrap().timeout_secs = Some(u64::MAX);
+        assert!(canonical_ark_manifest_payload(&overflow_manifest).is_err());
+    }
+
+    #[test]
+    fn resolve_local_torrent_path_uses_base_dir_and_staged_bytes_counts_regular_files() {
+        let tmp = TempDir::new("torrent-resolve");
+        let torrent_path = tmp.path.join("pack.perg.torrent");
+        fs::write(&torrent_path, b"d8:announce0:e").expect("write torrent");
+
+        let resolved =
+            resolve_local_torrent_path("pack.perg.torrent", &tmp.path).expect("resolve in base");
+        assert_eq!(resolved, torrent_path);
+
+        // Missing file in base_dir must fail (never fall back to CWD).
+        assert!(resolve_local_torrent_path("missing.torrent", &tmp.path).is_err());
+
+        // Directory masquerading as .torrent must fail.
+        let dir_torrent = tmp.path.join("dir.torrent");
+        fs::create_dir_all(&dir_torrent).expect("mkdir");
+        assert!(resolve_local_torrent_path("dir.torrent", &tmp.path).is_err());
+
+        // staged_bytes_in_dir sums regular files in staging directory.
+        let staging = TempDir::new("torrent-staged-bytes");
+        fs::write(staging.path.join("a.bin"), vec![1u8; 128]).expect("write a");
+        fs::write(staging.path.join("b.aria2"), vec![2u8; 32]).expect("write b");
+        assert_eq!(staged_bytes_in_dir(&staging.path).expect("staged bytes"), 160);
     }
 }

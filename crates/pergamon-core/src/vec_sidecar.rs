@@ -306,7 +306,16 @@ impl VecSidecarReader {
     /// Opens and validates a `.perg-vec` file, verifying its magic header, BLAKE3 checksum,
     /// and internal bounds, and recomputing each entry's L2 norm directly from its quantized vector.
     pub fn open(path: &Path) -> Result<Self> {
-        let meta = fs::metadata(path)?;
+        use std::io::Read;
+
+        let file = fs::File::open(path)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(PergamonError::InvalidPack(format!(
+                ".perg-vec path '{}' is not a regular file",
+                path.display()
+            )));
+        }
         if meta.len() > MAX_SIDECAR_FILE_BYTES {
             return Err(PergamonError::InvalidPack(format!(
                 ".perg-vec file exceeds maximum allowed size of {} bytes (got {} bytes)",
@@ -315,7 +324,15 @@ impl VecSidecarReader {
             )));
         }
 
-        let bytes = fs::read(path)?;
+        let mut bytes = Vec::with_capacity(meta.len().min(MAX_SIDECAR_FILE_BYTES) as usize);
+        file.take(MAX_SIDECAR_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_SIDECAR_FILE_BYTES {
+            return Err(PergamonError::InvalidPack(format!(
+                ".perg-vec file exceeds maximum allowed size of {} bytes",
+                MAX_SIDECAR_FILE_BYTES
+            )));
+        }
         if bytes.len() < MIN_FILE_BYTES {
             return Err(PergamonError::InvalidPack(format!(
                 ".perg-vec file is too short ({} bytes, minimum {})",
@@ -938,5 +955,27 @@ mod tests {
         assert!(!reader.matches_model("///"));
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn open_rejects_non_regular_file_and_oversized_file() {
+        let dir_path = unique_test_path("dir-not-file");
+        fs::create_dir_all(&dir_path).expect("create dir");
+        let err_dir =
+            VecSidecarReader::open(&dir_path).expect_err("directory must not open as sidecar");
+        assert!(matches!(err_dir, PergamonError::InvalidPack(_)), "{err_dir:?}");
+        let _ = fs::remove_dir_all(&dir_path);
+
+        // Sparse file > MAX_SIDECAR_FILE_BYTES (no actual disk blocks allocated on Linux).
+        let huge_path = unique_test_path("huge-sparse");
+        {
+            let file = fs::File::create(&huge_path).expect("create sparse file");
+            file.set_len(MAX_SIDECAR_FILE_BYTES + 1)
+                .expect("set sparse len");
+        }
+        let err_huge =
+            VecSidecarReader::open(&huge_path).expect_err("oversized sidecar must be rejected");
+        assert!(matches!(err_huge, PergamonError::InvalidPack(_)), "{err_huge:?}");
+        let _ = fs::remove_file(&huge_path);
     }
 }

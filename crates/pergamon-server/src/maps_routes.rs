@@ -55,7 +55,12 @@ const SVG_PLOT_H: f64 = 396.0;
 
 /// Content-Security-Policy for `/maps`: strictly `'self'`-only (zero external origins),
 /// with `blob:` workers/images allowed for offline MapLibre GL JS & `maplibre-contour`.
-const MAPS_HTML_CSP: &str = "default-src 'self'; img-src 'self' data: blob:; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; worker-src 'self' blob:; child-src 'self' blob:; font-src 'self'; connect-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'";
+const MAPS_HTML_CSP: &str = "default-src 'self'; img-src 'self' data: blob:; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; worker-src 'self' blob:; child-src 'self' blob:; font-src 'self'; connect-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'";
+
+const MAX_PMTILES_GZIP_DIR_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PMTILES_GZIP_TILE_BYTES: usize = 16 * 1024 * 1024;
+
+const MAPS_JS: &str = include_str!("../static/maps.js");
 
 const MAPLIBRE_GL_JS: &[u8] = include_bytes!("../static/vendor/maps/maplibre-gl.js");
 const MAPLIBRE_GL_CSS: &[u8] = include_bytes!("../static/vendor/maps/maplibre-gl.css");
@@ -86,6 +91,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/maps/assets/maplibre-contour.js", get(asset_contour_js))
         .route("/maps/assets/ol.js", get(asset_ol_js))
         .route("/maps/assets/ol.css", get(asset_ol_css))
+        .route("/static/maps.js", get(asset_maps_js))
         .route(
             "/maps/assets/glyphs/{fontstack}/{range}",
             get(asset_glyph_pbf),
@@ -1031,6 +1037,18 @@ async fn asset_ol_css() -> Response {
     static_map_asset(OL_CSS, "text/css; charset=utf-8")
 }
 
+async fn asset_maps_js() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        MAPS_JS,
+    )
+        .into_response()
+}
+
 async fn asset_glyph_pbf(AxumPath((fontstack, range)): AxumPath<(String, String)>) -> Response {
     let is_medium = fontstack.to_ascii_lowercase().contains("medium")
         || fontstack.to_ascii_lowercase().contains("bold");
@@ -1130,6 +1148,19 @@ async fn maps_elev_grid_handler(
     }
 }
 
+fn decompress_gzip_capped(bytes: &[u8], max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let mut dec = flate2::read::GzDecoder::new(bytes).take((max_bytes as u64).saturating_add(1));
+    let mut out = Vec::new();
+    dec.read_to_end(&mut out)?;
+    if out.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "gzip payload exceeds maximum decompressed size",
+        ));
+    }
+    Ok(out)
+}
+
 fn decode_terrarium_elev_grid(
     path: &Path,
     z: u8,
@@ -1143,10 +1174,7 @@ fn decode_terrarium_elev_grid(
         return Ok(None);
     }
     let webp_bytes = if is_gzip {
-        let mut dec = flate2::read::GzDecoder::new(&raw_bytes[..]);
-        let mut out = Vec::new();
-        dec.read_to_end(&mut out)?;
-        out
+        decompress_gzip_capped(&raw_bytes, MAX_PMTILES_GZIP_TILE_BYTES)?
     } else {
         raw_bytes
     };
@@ -1256,12 +1284,7 @@ fn read_pmtiles_zxy_tile(
             file.read_exact(&mut raw)?;
             let dir_bytes = match internal_comp {
                 1 => raw,
-                2 => {
-                    let mut dec = flate2::read::GzDecoder::new(&raw[..]);
-                    let mut out = Vec::new();
-                    dec.read_to_end(&mut out)?;
-                    out
-                }
+                2 => decompress_gzip_capped(&raw, MAX_PMTILES_GZIP_DIR_BYTES)?,
                 _ => break 'lookup None,
             };
             let entries = decode_pmtiles_dir(&dir_bytes);
@@ -1318,7 +1341,7 @@ fn read_varint(bytes: &[u8], pos: &mut usize) -> u64 {
 fn decode_pmtiles_dir(bytes: &[u8]) -> Vec<PmtilesDirEntry> {
     let mut pos = 0usize;
     let n = read_varint(bytes, &mut pos) as usize;
-    if n == 0 || n > 200_000 {
+    if n == 0 || n > 200_000 || n > bytes.len() / 4 {
         return Vec::new();
     }
     let mut entries = Vec::with_capacity(n);
@@ -3014,5 +3037,74 @@ mod tests {
                 .any(|l| l.href.contains("unrelated-alpine-diary")),
             "find_wiki_links_for_place must NOT run FTS5 fan-out"
         );
+    }
+
+    #[test]
+    fn decompress_gzip_capped_accepts_within_cap_and_rejects_over_cap() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write as _;
+
+        let payload = vec![b'A'; 1024];
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&payload).expect("write gzip");
+        let gz = enc.finish().expect("finish gzip");
+
+        let exact = decompress_gzip_capped(&gz, 1024).expect("exact cap should succeed");
+        assert_eq!(exact, payload);
+
+        let larger_cap = decompress_gzip_capped(&gz, 2048).expect("larger cap should succeed");
+        assert_eq!(larger_cap, payload);
+
+        let err = decompress_gzip_capped(&gz, 1023).expect_err("over-cap payload must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn decode_pmtiles_dir_rejects_inflated_entry_count_on_small_buffer() {
+        // Varint for n = 199_999 (0x9f, 0x9a, 0x0c) with no actual entry bytes.
+        let tiny = [0x9f_u8, 0x9a, 0x0c, 0x00, 0x01, 0x02];
+        assert!(decode_pmtiles_dir(&tiny).is_empty());
+    }
+
+    #[tokio::test]
+    async fn maps_csp_has_no_unsafe_inline_script_src_and_serves_static_maps_js() {
+        let script_src = MAPS_HTML_CSP
+            .split(';')
+            .map(str::trim)
+            .find(|d| d.starts_with("script-src"))
+            .expect("script-src directive");
+        assert!(
+            !script_src.contains("'unsafe-inline'"),
+            "script-src must not allow 'unsafe-inline': {script_src}"
+        );
+        assert!(script_src.contains("'self'"));
+
+        let guard = TempDirGuard::new("maps_static_js");
+        let library = LibraryDb::open_in_memory().expect("library");
+        let (addr, handle) = spawn_maps_test_server(&guard.path, library).await;
+
+        let resp = send_http(addr, "GET /static/maps.js HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert_eq!(resp.status, 200);
+        let ct = resp
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        assert!(
+            ct.contains("application/javascript"),
+            "unexpected content-type: {ct}"
+        );
+        let cc = resp
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("cache-control"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        assert_eq!(cc, "public, max-age=3600");
+        assert!(resp.body_str().contains("bootWithFallback"));
+
+        handle.abort();
     }
 }

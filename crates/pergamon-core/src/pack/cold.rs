@@ -211,12 +211,26 @@ pub fn pack_cold(
     })
 }
 
+/// Maximum uncompressed `.perg` size permitted when unpacking a `.perg.cold` file (16 GiB).
+pub const MAX_COLD_UNCOMPRESSED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
 /// Decompresses a `.perg.cold` transfer file back to a byte-identical `.perg` pack at `output_perg`.
 ///
-/// Validates the `PERGCOLD1\0` header and codec, streams decompressed output in 64 KiB
-/// chunks bounded strictly to `original_size`, and verifies both exact byte count and
-/// the full BLAKE3 digest before atomically moving the output file into place.
+/// Validates the `PERGCOLD1\0` header and codec, enforces [`MAX_COLD_UNCOMPRESSED_BYTES`],
+/// streams decompressed output in 64 KiB chunks bounded strictly to `original_size`, and
+/// verifies both exact byte count and the full BLAKE3 digest before atomically moving the
+/// output file into place.
 pub fn unpack_cold(input_cold: &Path, output_perg: &Path) -> Result<ColdPackReport> {
+    unpack_cold_with_max_bytes(input_cold, output_perg, MAX_COLD_UNCOMPRESSED_BYTES)
+}
+
+/// Decompresses a `.perg.cold` transfer file back to a byte-identical `.perg` pack at `output_perg`,
+/// rejecting headers whose declared `original_size` exceeds `max_bytes` before decompressing.
+pub fn unpack_cold_with_max_bytes(
+    input_cold: &Path,
+    output_perg: &Path,
+    max_bytes: u64,
+) -> Result<ColdPackReport> {
     let input_file = File::open(input_cold)?;
     let cold_bytes = input_file.metadata()?.len();
     let mut reader = BufReader::with_capacity(CHUNK_SIZE, input_file);
@@ -251,6 +265,11 @@ pub fn unpack_cold(input_cold: &Path, output_perg: &Path) -> Result<ColdPackRepo
             .try_into()
             .expect("8-byte slice converts to [u8; 8]"),
     );
+    if original_size > max_bytes {
+        return Err(PergamonError::InvalidPack(format!(
+            ".perg.cold declared original_size ({original_size} bytes) exceeds maximum allowed {max_bytes} bytes"
+        )));
+    }
     let expected_blake3: [u8; 32] = header[20..52]
         .try_into()
         .expect("32-byte slice converts to [u8; 32]");
@@ -578,6 +597,34 @@ mod tests {
             matches!(err, PergamonError::IntegrityMismatch { .. }),
             "expected IntegrityMismatch, got: {err:?}"
         );
+        assert!(!out_perg.exists());
+    }
+
+    #[test]
+    fn oversized_declared_original_size_is_rejected_before_decompressing() {
+        let dir = TestDir::new("oversized_header");
+        let cold_path = dir.join("oversized.perg.cold");
+        let out_perg = dir.join("out.perg");
+
+        let mut header = [0u8; HEADER_LEN];
+        header[..MAGIC.len()].copy_from_slice(MAGIC);
+        header[10] = ColdCodec::ZstdMax.id();
+        header[11] = 0;
+        header[12..20].copy_from_slice(&(MAX_COLD_UNCOMPRESSED_BYTES + 1).to_le_bytes());
+        fs::write(&cold_path, header).expect("write oversized header");
+
+        let err = unpack_cold(&cold_path, &out_perg)
+            .expect_err("declared original_size > MAX_COLD_UNCOMPRESSED_BYTES must fail");
+        assert!(
+            matches!(err, PergamonError::InvalidPack(_)),
+            "expected InvalidPack, got: {err:?}"
+        );
+        assert!(!out_perg.exists());
+
+        // Custom smaller cap via unpack_cold_with_max_bytes also rejects before decompressing.
+        let err_custom = unpack_cold_with_max_bytes(&cold_path, &out_perg, 1024)
+            .expect_err("custom max_bytes must reject");
+        assert!(matches!(err_custom, PergamonError::InvalidPack(_)));
         assert!(!out_perg.exists());
     }
 }

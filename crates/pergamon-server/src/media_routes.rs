@@ -47,6 +47,25 @@ pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/media/{pack_id}/{filename}", get(media_stream_handler))
         .route("/video/{pack_id}/{slug}", get(video_player_handler))
+        .route("/static/video.js", get(video_js_handler))
+}
+
+async fn video_js_handler() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/javascript; charset=utf-8"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=3600"),
+            ),
+        ],
+        include_str!("../static/video.js"),
+    )
+        .into_response()
 }
 
 /// Streams a local file with full RFC 9110 `206 Partial Content` byte-range support in
@@ -1331,6 +1350,12 @@ mod tests {
         // Clickable zero-JS cue links with data-start attributes.
         assert!(html.contains("class=\"vtt-cue\""));
         assert!(html.contains(&format!("href=\"/video/{}/{}?t=12", srv.pack_id, srv.slug)));
+        assert!(html.contains("/static/video.js?v="));
+        assert!(!html.contains("<script>\n"));
+
+        let js_resp = send_http(srv.addr, "/static/video.js", &[]).await;
+        assert_eq!(js_resp.status, 200);
+        assert!(js_resp.body_str().contains("pergamon-video"));
         assert!(html.contains("data-start=\"12\""));
 
         // Transcript query highlight `<mark>` and XSS escaping of `<step 1>`.

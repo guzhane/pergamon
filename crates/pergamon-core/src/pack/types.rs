@@ -16,6 +16,53 @@ pub const MAX_SOLID_BLOCK_RAW_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum uncompressed payload size permitted for a single `blobs` row (32 MiB).
 pub const MAX_BLOB_RAW_BYTES: usize = 32 * 1024 * 1024;
 
+/// Maximum stored byte length permitted for a `blobs.data` cell before materializing
+/// it from SQLite (`MAX_BLOB_RAW_BYTES` + 64 KiB Zstd framing headroom).
+pub const MAX_STORED_BLOB_BYTES: usize = MAX_BLOB_RAW_BYTES + 64 * 1024;
+
+/// Maximum permitted byte length for a single `zstd_dicts.dict` row (1 MiB).
+pub const MAX_ZSTD_DICT_BYTES: usize = 1024 * 1024;
+
+/// Maximum cumulative byte length permitted across all `zstd_dicts` rows (4 MiB).
+pub const MAX_ZSTD_DICTS_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+
+/// Loads all `zstd_dicts` rows from `conn` while enforcing per-dictionary and cumulative byte caps
+/// in SQLite before materializing blobs into memory.
+pub fn load_zstd_dicts_bounded(conn: &Connection) -> Result<HashMap<i64, Vec<u8>>> {
+    let max_dict_i64 = i64::try_from(MAX_ZSTD_DICT_BYTES).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare(
+        "SELECT dict_id, LENGTH(dict),
+                CASE WHEN LENGTH(dict) <= ?1 THEN dict ELSE NULL END
+         FROM zstd_dicts
+         ORDER BY dict_id",
+    )?;
+    let mut rows = stmt.query(params![max_dict_i64])?;
+    let mut dicts = HashMap::new();
+    let mut total_bytes: usize = 0;
+    while let Some(row) = rows.next()? {
+        let dict_id: i64 = row.get(0)?;
+        let dict_len_i64: i64 = row.get(1)?;
+        let dict_opt: Option<Vec<u8>> = row.get(2)?;
+        let Some(dict) = dict_opt else {
+            return Err(PergamonError::InvalidPack(format!(
+                "zstd dictionary {dict_id} length {dict_len_i64} exceeds maximum allowed {MAX_ZSTD_DICT_BYTES} bytes"
+            )));
+        };
+        total_bytes = total_bytes.checked_add(dict.len()).ok_or_else(|| {
+            PergamonError::InvalidPack(format!(
+                "total zstd dictionary bytes exceeds maximum allowed {MAX_ZSTD_DICTS_TOTAL_BYTES} bytes"
+            ))
+        })?;
+        if total_bytes > MAX_ZSTD_DICTS_TOTAL_BYTES {
+            return Err(PergamonError::InvalidPack(format!(
+                "total zstd dictionary bytes ({total_bytes}) exceeds maximum allowed {MAX_ZSTD_DICTS_TOTAL_BYTES} bytes"
+            )));
+        }
+        dicts.insert(dict_id, dict);
+    }
+    Ok(dicts)
+}
+
 /// Media fidelity tier bundled inside a `.perg` pack.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

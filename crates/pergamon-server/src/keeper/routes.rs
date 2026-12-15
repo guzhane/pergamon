@@ -43,6 +43,9 @@ const KEEPER_UNAVAILABLE_HTML: &str = "<!DOCTYPE html><html lang=\"en\"><head><m
 <title>Not Found · Pergamon</title></head><body><h1>404 Not Found</h1>\
 <p>The requested page is not available.</p><p><a href=\"/\">Return to Library</a></p></body></html>";
 
+/// External client-side script for the Library Keeper page.
+const KEEPER_JS: &str = include_str!("../../static/keeper.js");
+
 /// Returns the sub-router for the Library Keeper web UI, SSE stream, and save actions.
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -54,6 +57,24 @@ pub fn router() -> Router<Arc<AppState>> {
         )
         .route("/keeper/save-wiki", post(keeper_save_wiki_handler))
         .route("/keeper/save-note", post(keeper_save_note_handler))
+        .route("/static/keeper.js", get(keeper_js_handler))
+}
+
+async fn keeper_js_handler() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/javascript; charset=utf-8"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=3600"),
+            ),
+        ],
+        KEEPER_JS,
+    )
 }
 
 #[derive(Template)]
@@ -212,7 +233,13 @@ async fn keeper_get_handler(
     }
 
     let theme = theme_from_headers(&headers);
-    let current = profiles_routes::current_profile(&state, &headers);
+    let state_bg = Arc::clone(&state);
+    let current = tokio::task::spawn_blocking(move || {
+        profiles_routes::current_profile(&state_bg, &headers)
+    })
+    .await
+    .ok()
+    .flatten();
     let is_signed_in = current.is_some();
     let profile_id = current.as_ref().map(|p| p.profile_id.clone());
     let active_profile = current.map(|p| p.display_name);
@@ -260,7 +287,13 @@ async fn keeper_post_handler(
     }
 
     let theme = theme_from_headers(&headers);
-    let current = profiles_routes::current_profile(&state, &headers);
+    let state_bg = Arc::clone(&state);
+    let current = tokio::task::spawn_blocking(move || {
+        profiles_routes::current_profile(&state_bg, &headers)
+    })
+    .await
+    .ok()
+    .flatten();
     let is_signed_in = current.is_some();
     let profile_id = current.as_ref().map(|p| p.profile_id.clone());
     let active_profile = current.map(|p| p.display_name);
@@ -331,6 +364,7 @@ async fn keeper_post_handler(
             if let Some(ref active) = chat {
                 let lib = Arc::clone(&state.library);
                 let chat_id = active.chat_id.clone();
+                let pid_bg = profile_id.clone();
                 let q_clone = question.clone();
                 let ans_clone = result.answer.clone();
                 let tier_str = result.tier.to_string();
@@ -338,24 +372,30 @@ async fn keeper_post_handler(
                 let p_json = passages_json.clone();
                 let b_json = banner_json.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _ = lib.append_keeper_message(NewKeeperMessage {
-                        chat_id: &chat_id,
-                        role: "user",
-                        content: &q_clone,
-                        tier: "",
-                        model: "",
-                        citations_json: "[]",
-                        safety_banner_json: "",
-                    });
-                    let _ = lib.append_keeper_message(NewKeeperMessage {
-                        chat_id: &chat_id,
-                        role: "assistant",
-                        content: &ans_clone,
-                        tier: &tier_str,
-                        model: &model_clone,
-                        citations_json: &p_json,
-                        safety_banner_json: &b_json,
-                    });
+                    let _ = lib.append_keeper_message(
+                        pid_bg.as_deref(),
+                        NewKeeperMessage {
+                            chat_id: &chat_id,
+                            role: "user",
+                            content: &q_clone,
+                            tier: "",
+                            model: "",
+                            citations_json: "[]",
+                            safety_banner_json: "",
+                        },
+                    );
+                    let _ = lib.append_keeper_message(
+                        pid_bg.as_deref(),
+                        NewKeeperMessage {
+                            chat_id: &chat_id,
+                            role: "assistant",
+                            content: &ans_clone,
+                            tier: &tier_str,
+                            model: &model_clone,
+                            citations_json: &p_json,
+                            safety_banner_json: &b_json,
+                        },
+                    );
                 })
                 .await;
             }
@@ -442,7 +482,13 @@ async fn keeper_stream_handler(
         return (StatusCode::BAD_REQUEST, "Question must not be empty").into_response();
     }
 
-    let current = profiles_routes::current_profile(&state, &headers);
+    let state_bg = Arc::clone(&state);
+    let current = tokio::task::spawn_blocking(move || {
+        profiles_routes::current_profile(&state_bg, &headers)
+    })
+    .await
+    .ok()
+    .flatten();
     let profile_id = current.as_ref().map(|p| p.profile_id.clone());
     let (chat, history) = ensure_chat_and_history(
         &state.library,
@@ -483,17 +529,21 @@ async fn keeper_stream_handler(
     if !chat_id.is_empty() {
         let lib = Arc::clone(&state.library);
         let cid = chat_id.clone();
+        let pid_bg = profile_id.clone();
         let q_clone = question.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = lib.append_keeper_message(NewKeeperMessage {
-                chat_id: &cid,
-                role: "user",
-                content: &q_clone,
-                tier: "",
-                model: "",
-                citations_json: "[]",
-                safety_banner_json: "",
-            });
+            let _ = lib.append_keeper_message(
+                pid_bg.as_deref(),
+                NewKeeperMessage {
+                    chat_id: &cid,
+                    role: "user",
+                    content: &q_clone,
+                    tier: "",
+                    model: "",
+                    citations_json: "[]",
+                    safety_banner_json: "",
+                },
+            );
         })
         .await;
     }
@@ -536,16 +586,20 @@ async fn keeper_stream_handler(
             }
         }
         if !had_error && !chat_id.is_empty() && !accumulated.trim().is_empty() {
+            let pid_bg = profile_id.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = lib_persist.append_keeper_message(NewKeeperMessage {
-                    chat_id: &chat_id,
-                    role: "assistant",
-                    content: accumulated.trim(),
-                    tier: &tier_str,
-                    model: &model_name,
-                    citations_json: &passages_json,
-                    safety_banner_json: &banner_json,
-                });
+                let _ = lib_persist.append_keeper_message(
+                    pid_bg.as_deref(),
+                    NewKeeperMessage {
+                        chat_id: &chat_id,
+                        role: "assistant",
+                        content: accumulated.trim(),
+                        tier: &tier_str,
+                        model: &model_name,
+                        citations_json: &passages_json,
+                        safety_banner_json: &banner_json,
+                    },
+                );
             })
             .await;
         }
@@ -587,13 +641,15 @@ async fn keeper_delete_chat_handler(
         return keeper_not_found();
     }
 
-    let current = profiles_routes::current_profile(&state, &headers);
-    let profile_id = current.map(|p| p.profile_id);
-    let lib = Arc::clone(&state.library);
     let cid = chat_id.trim().to_owned();
     if !cid.is_empty() {
+        let state_bg = Arc::clone(&state);
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = lib.delete_keeper_chat(&cid, profile_id.as_deref());
+            let profile_id = profiles_routes::current_profile(&state_bg, &headers)
+                .map(|p| p.profile_id);
+            let _ = state_bg
+                .library
+                .delete_keeper_chat(&cid, profile_id.as_deref());
         })
         .await;
     }
@@ -701,7 +757,13 @@ async fn keeper_save_note_handler(
         return keeper_not_found();
     }
 
-    let Some(profile) = profiles_routes::current_profile(&state, &headers) else {
+    let state_bg = Arc::clone(&state);
+    let Some(profile) = tokio::task::spawn_blocking(move || {
+        profiles_routes::current_profile(&state_bg, &headers)
+    })
+    .await
+    .ok()
+    .flatten() else {
         return Redirect::to("/profiles").into_response();
     };
 
@@ -893,7 +955,7 @@ async fn load_chat_context(
         }
         let active = lib.get_keeper_chat(&req_cid, pid.as_deref()).ok().flatten();
         let messages = if active.is_some() {
-            lib.list_keeper_messages(&req_cid, pid.as_deref())
+            lib.list_keeper_messages(&req_cid, pid.as_deref(), 500)
                 .unwrap_or_default()
         } else {
             Vec::new()
@@ -919,7 +981,7 @@ async fn ensure_chat_and_history(
             && let Ok(Some(existing)) = lib.get_keeper_chat(&req_cid, pid.as_deref())
         {
             let prior = lib
-                .list_keeper_messages(&existing.chat_id, pid.as_deref())
+                .list_keeper_messages(&existing.chat_id, pid.as_deref(), 500)
                 .unwrap_or_default()
                 .into_iter()
                 .map(|m| ChatMessage {
@@ -2386,5 +2448,44 @@ mod tests {
         assert!(frames[2].starts_with("event: error\n"));
         assert!(frames[2].contains("sidecar disconnected"));
         assert!(!frames.iter().any(|f| f.starts_with("event: done\n")));
+    }
+
+    #[tokio::test]
+    async fn static_keeper_js_served_and_template_has_no_inline_script() {
+        let guard = TempDirGuard::new("keeper-static-js");
+        let mut cfg = Config::default();
+        cfg.storage.packs_dir = guard.path.join("packs");
+        cfg.storage.data_dir = guard.path.join("data");
+        cfg.storage.models_dir = guard.path.join("models");
+        cfg.keeper.enabled = true;
+        cfg.keeper.tier = Some(KeeperTier::Tier2);
+        cfg.keeper.endpoint = Some("http://127.0.0.1:9".to_owned());
+
+        let (addr, _state, server_task) = spawn_server_with_config(cfg).await;
+
+        let js_resp = send_http(
+            addr,
+            "GET /static/keeper.js HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(js_resp.status, 200);
+        let ct = js_resp.header("content-type").expect("content-type");
+        assert!(ct.contains("application/javascript"));
+        let cc = js_resp.header("cache-control").expect("cache-control");
+        assert!(cc.contains("max-age=3600"));
+
+        let js_body = js_resp.body_str();
+        assert!(js_body.contains("appendCsrfToAction"));
+        assert!(js_body.contains(
+            "delForm.action = appendCsrfToAction(\"/keeper/chats/\" + encodeURIComponent(chatId) + \"/delete\", csrf)"
+        ));
+        assert!(js_body.contains("wikiForm.action = appendCsrfToAction(\"/keeper/save-wiki\", csrf)"));
+        assert!(js_body.contains("noteForm.action = appendCsrfToAction(\"/keeper/save-note\", csrf)"));
+
+        let tmpl_html = include_str!("../../templates/keeper.html");
+        assert!(tmpl_html.contains("<script src=\"/static/keeper.js?v={{ crate::theme::asset_version() }}\" defer></script>"));
+        assert!(!tmpl_html.contains("<script>"));
+
+        server_task.abort();
     }
 }

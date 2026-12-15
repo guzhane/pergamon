@@ -4,6 +4,7 @@
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use askama::Template;
 use axum::Router;
@@ -32,6 +33,9 @@ const MAX_TEXT_FIELD_BYTES: usize = 4 * 1024;
 
 /// Maximum number of local uploads listed on `GET /upload`.
 const UPLOAD_LIST_LIMIT: usize = 100;
+
+/// Per-chunk / per-field network read timeout while staging multipart uploads (Slowloris defense).
+const MULTIPART_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct TempFileGuard(PathBuf);
 
@@ -136,11 +140,6 @@ async fn upload_post_handler(
     headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Response {
-    let _permit = match gate {
-        Some(Extension(g)) => g.acquire().await,
-        None => None,
-    };
-
     let uploads_dir = state.config.storage.data_dir.join("uploads");
     if let Err(err) = tokio::fs::create_dir_all(&uploads_dir).await {
         tracing::error!(error = %err, "failed to create uploads_dir");
@@ -164,22 +163,32 @@ async fn upload_post_handler(
     let mut saw_file_field = false;
 
     loop {
-        let next_field = match multipart.next_field().await {
-            Ok(Some(field)) => field,
-            Ok(None) => break,
-            Err(err) => {
-                let status = err.status();
-                let msg = if status == StatusCode::PAYLOAD_TOO_LARGE {
-                    format!(
-                        "Uploaded file exceeds the maximum allowed size of {} MiB.",
-                        MAX_UPLOAD_BYTES / (1024 * 1024)
+        let next_field =
+            match tokio::time::timeout(MULTIPART_CHUNK_TIMEOUT, multipart.next_field()).await {
+                Ok(Ok(Some(field))) => field,
+                Ok(Ok(None)) => break,
+                Ok(Err(err)) => {
+                    let status = err.status();
+                    let msg = if status == StatusCode::PAYLOAD_TOO_LARGE {
+                        format!(
+                            "Uploaded file exceeds the maximum allowed size of {} MiB.",
+                            MAX_UPLOAD_BYTES / (1024 * 1024)
+                        )
+                    } else {
+                        "Could not read multipart upload form. Please try again.".to_owned()
+                    };
+                    return render_upload_page(&state, &headers, status, Some(msg)).await;
+                }
+                Err(_) => {
+                    return render_upload_page(
+                        &state,
+                        &headers,
+                        StatusCode::REQUEST_TIMEOUT,
+                        Some("Upload timed out while waiting for form data.".to_owned()),
                     )
-                } else {
-                    "Could not read multipart upload form. Please try again.".to_owned()
-                };
-                return render_upload_page(&state, &headers, status, Some(msg)).await;
-            }
-        };
+                    .await;
+                }
+            };
 
         let field_name = next_field.name().unwrap_or("").to_owned();
         match field_name.as_str() {
@@ -251,8 +260,8 @@ async fn upload_post_handler(
 
                 let mut field = next_field;
                 loop {
-                    match field.chunk().await {
-                        Ok(Some(chunk)) => {
+                    match tokio::time::timeout(MULTIPART_CHUNK_TIMEOUT, field.chunk()).await {
+                        Ok(Ok(Some(chunk))) => {
                             if written_bytes.saturating_add(chunk.len()) > MAX_UPLOAD_BYTES {
                                 return render_upload_page(
                                     &state,
@@ -277,8 +286,8 @@ async fn upload_post_handler(
                             }
                             written_bytes = written_bytes.saturating_add(chunk.len());
                         }
-                        Ok(None) => break,
-                        Err(err) => {
+                        Ok(Ok(None)) => break,
+                        Ok(Err(err)) => {
                             let status = err.status();
                             let msg = if status == StatusCode::PAYLOAD_TOO_LARGE {
                                 format!(
@@ -289,6 +298,15 @@ async fn upload_post_handler(
                                 "Failed while reading uploaded file bytes.".to_owned()
                             };
                             return render_upload_page(&state, &headers, status, Some(msg)).await;
+                        }
+                        Err(_) => {
+                            return render_upload_page(
+                                &state,
+                                &headers,
+                                StatusCode::REQUEST_TIMEOUT,
+                                Some("Upload timed out while waiting for file data.".to_owned()),
+                            )
+                            .await;
                         }
                     }
                 }
@@ -321,6 +339,12 @@ async fn upload_post_handler(
     let final_filename = filename
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "upload.bin".to_owned());
+
+    // Acquire HeavyIoGate only after the network stream is fully staged on disk.
+    let _permit = match gate {
+        Some(Extension(g)) => g.acquire().await,
+        None => None,
+    };
 
     let state_bg = Arc::clone(&state);
     let headers_bg = headers.clone();
@@ -698,8 +722,8 @@ async fn read_bounded_text_field(
 ) -> std::result::Result<String, (StatusCode, String)> {
     let mut buf = Vec::new();
     loop {
-        match field.chunk().await {
-            Ok(Some(chunk)) => {
+        match tokio::time::timeout(MULTIPART_CHUNK_TIMEOUT, field.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
                 if buf.len().saturating_add(chunk.len()) > max_bytes {
                     return Err((
                         StatusCode::BAD_REQUEST,
@@ -708,11 +732,17 @@ async fn read_bounded_text_field(
                 }
                 buf.extend_from_slice(&chunk);
             }
-            Ok(None) => break,
-            Err(err) => {
+            Ok(Ok(None)) => break,
+            Ok(Err(err)) => {
                 return Err((
                     err.status(),
                     "Could not read form field from multipart upload.".to_owned(),
+                ));
+            }
+            Err(_) => {
+                return Err((
+                    StatusCode::REQUEST_TIMEOUT,
+                    "Upload timed out while waiting for form field data.".to_owned(),
                 ));
             }
         }

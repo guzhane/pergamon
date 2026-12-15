@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import csv
 import gzip
+import hashlib
 import html
 import io
 import json
@@ -48,7 +49,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Iterable, Iterator
 
 USER_AGENT = "PergamonStrongholdBuilder/1.0 (+https://github.com/guzhane/pergamon)"
@@ -677,7 +678,7 @@ def unpack_epub_to_manual_dir(epub_path: Path, out_dir: Path, fallback_title: st
                     mtype.startswith("image/") or clean_href.lower().endswith(image_exts)
                 ):
                     target_asset = (diagrams_root / clean_href).resolve()
-                    if str(target_asset).startswith(str(diagrams_root)):
+                    if target_asset.is_relative_to(diagrams_root):
                         target_asset.parent.mkdir(parents=True, exist_ok=True)
                         raw_img = zf.read(zip_entry)
                         target_asset.write_bytes(raw_img)
@@ -844,14 +845,18 @@ def extract_7z_posts_comments(archive_7z: Path, out_dir: Path) -> None:
             text=True,
             check=True,
         ).stdout.splitlines()
-        wanted = [
-            m.strip()
-            for m in listing
-            if os.path.basename(m.strip()).lower() in ("posts.xml", "comments.xml")
-        ]
+        wanted = []
+        for raw_member in listing:
+            member = raw_member.strip()
+            if not member or member.startswith(("-", "/")):
+                continue
+            if ".." in PurePosixPath(member).parts or ".." in Path(member).parts:
+                continue
+            if os.path.basename(member).lower() in ("posts.xml", "comments.xml"):
+                wanted.append(member)
         if not wanted:
             raise RuntimeError(f"Posts.xml not found inside {archive_7z}")
-        subprocess.run([binary, "-xf", str(archive_7z), "-C", str(out_dir), *wanted], check=True)
+        subprocess.run([binary, "-xf", str(archive_7z), "-C", str(out_dir), "--", *wanted], check=True)
     else:
         subprocess.run(
             [binary, "e", "-y", f"-o{out_dir}", str(archive_7z), "Posts.xml", "Comments.xml", "posts.xml", "comments.xml"],
@@ -1213,7 +1218,7 @@ def build_wikimedia_dump_sharded(
         proc = subprocess.Popen(
             ["bzip2", "-dc", str(bz2_path)],
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
         )
         assert proc.stdout is not None
 
@@ -1318,8 +1323,7 @@ def build_wikimedia_dump_sharded(
 
         ret = proc.wait()
         if ret != 0:
-            err_out = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
-            raise RuntimeError(f"bzip2 -dc failed with code {ret}: {err_out}")
+            raise RuntimeError(f"bzip2 -dc failed with code {ret}")
 
         if not expected_single_pack:
             done_marker.write_text(f"shards={shard_num}\n", encoding="utf-8")
@@ -2900,11 +2904,15 @@ def _ingest_bootstrap_tarball(arc_path: Path, out_dir: Path, project_title: str,
     }
     doc_exts = {".md", ".rst", ".txt", ".html", ".htm", ".texi"}
 
+    out_root = out_dir.resolve()
     with tarfile.open(arc_path, mode="r:*") as tf:
         for member in tf:
             if not member.isfile() or member.size == 0 or member.size > 4 * 1024 * 1024:
                 continue
-            parts = Path(member.name).parts
+            member_posix = PurePosixPath(member.name)
+            if member_posix.is_absolute() or ".." in member_posix.parts:
+                continue
+            parts = member_posix.parts
             rel_inside = "/".join(parts[1:]) if len(parts) > 1 else member.name
             rel_lower = rel_inside.lower()
             ext = Path(rel_inside).suffix.lower()
@@ -2949,28 +2957,32 @@ def _ingest_bootstrap_tarball(arc_path: Path, out_dir: Path, project_title: str,
             text = raw_bytes.decode("utf-8", "replace")
 
             safe_rel = re.sub(r"[^A-Za-z0-9._/-]+", "_", rel_inside).strip("/")
+            if not safe_rel:
+                continue
+            safe_posix = PurePosixPath(safe_rel)
+            if safe_posix.is_absolute() or ".." in safe_posix.parts:
+                continue
+            if keep_as_man or keep_as_code or ext not in (".md", ".html", ".htm", ".txt", ".svg"):
+                dest_rel = f"{safe_rel}.md"
+            else:
+                dest_rel = safe_rel
+            dest = (out_root / dest_rel).resolve()
+            if not dest.is_relative_to(out_root):
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
             if keep_as_man:
                 rendered = _render_manpage(raw_bytes, text, groff_bin)
-                dest = out_dir / f"{safe_rel}.md"
-                dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_text(
                     f"# Linux Manual Page: {bname}\n\n```text\n{rendered}\n```\n",
                     encoding="utf-8",
                 )
             elif keep_as_code:
                 lang = ext.lstrip(".") or "text"
-                dest = out_dir / f"{safe_rel}.md"
-                dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_text(
                     f"# {project_title} — `{rel_inside}`\n\n```{lang}\n{text}\n```\n",
                     encoding="utf-8",
                 )
             else:
-                if ext in (".md", ".html", ".htm", ".txt", ".svg"):
-                    dest = out_dir / safe_rel
-                else:
-                    dest = out_dir / f"{safe_rel}.md"
-                dest.parent.mkdir(parents=True, exist_ok=True)
                 if ext == ".svg":
                     dest.write_bytes(raw_bytes)
                 elif ext in (".rst", ".texi") or not ext:
@@ -3393,7 +3405,7 @@ def run_part_6(ctx: PipelineContext) -> None:
         unzip_proc = subprocess.Popen(
             ["unzip", "-p", str(zip_path)],
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
         )
         assert unzip_proc.stdout is not None
 
@@ -3474,7 +3486,9 @@ def run_part_6(ctx: PipelineContext) -> None:
         if books_in_shard > 0 and not skipping_shard:
             _flush_gutenberg_batch(shard_num, books_in_shard)
 
-        unzip_proc.wait()
+        ret = unzip_proc.wait()
+        if ret != 0:
+            raise RuntimeError(f"unzip -p failed with code {ret}")
         done_marker.write_text(f"books={len(seen_book_ids)}\n", encoding="utf-8")
         ctx.cleanup_cache_path(gut_cache)
     finally:
@@ -3954,6 +3968,28 @@ def _latest_protomaps_planet_url(ctx: PipelineContext) -> str:
     return f"https://build.protomaps.com/{latest_key}"
 
 
+GO_PMTILES_VERSION = "v1.22.2"
+# Populate with verified SHA-256 hex digests for pinned GO_PMTILES_VERSION archives,
+# or override at runtime via PERGAMON_GO_PMTILES_SHA256.
+GO_PMTILES_SHA256: dict[tuple[str, str], str] = {}
+
+
+def _verify_sha256(path: Path, expected_hex: str) -> None:
+    """Verify that *path* matches *expected_hex* SHA-256 digest; raise RuntimeError on mismatch."""
+    expected = expected_hex.strip().lower()
+    if not expected:
+        raise RuntimeError(f"Missing expected SHA-256 digest for {path.name}")
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    actual = digest.hexdigest().lower()
+    if actual != expected:
+        raise RuntimeError(
+            f"SHA-256 mismatch for {path.name}: expected {expected}, got {actual}"
+        )
+
+
 def _ensure_go_pmtiles_binary(ctx: PipelineContext, work_dir: Path) -> Path:
     existing = shutil.which("pmtiles")
     if existing:
@@ -3964,8 +4000,17 @@ def _ensure_go_pmtiles_binary(ctx: PipelineContext, work_dir: Path) -> Path:
     os_tag = "Darwin" if sys_name == "Darwin" else "Linux"
     machine = platform.machine().lower()
     arch_tag = "arm64" if machine in ("aarch64", "arm64") else "x86_64"
+    expected_sha256 = (
+        os.environ.get("PERGAMON_GO_PMTILES_SHA256", "").strip()
+        or GO_PMTILES_SHA256.get((os_tag, arch_tag), "").strip()
+    )
+    if not expected_sha256:
+        raise RuntimeError(
+            f"No pinned SHA-256 digest configured for go-pmtiles {GO_PMTILES_VERSION} "
+            f"({os_tag} {arch_tag}); set PERGAMON_GO_PMTILES_SHA256 or install `pmtiles` on PATH."
+        )
     rel = http_get_json(
-        "https://api.github.com/repos/protomaps/go-pmtiles/releases/latest",
+        f"https://api.github.com/repos/protomaps/go-pmtiles/releases/tags/{GO_PMTILES_VERSION}",
         timeout=20,
         ctx=ctx,
     )
@@ -3977,11 +4022,14 @@ def _ensure_go_pmtiles_binary(ctx: PipelineContext, work_dir: Path) -> Path:
             asset_url = a["browser_download_url"]
             break
     if not asset_url:
-        raise RuntimeError(f"Could not find {os_tag} {arch_tag} go-pmtiles binary in latest GitHub release")
+        raise RuntimeError(
+            f"Could not find {os_tag} {arch_tag} go-pmtiles binary in GitHub release {GO_PMTILES_VERSION}"
+        )
 
     arc_name = "go-pmtiles.zip" if asset_url.endswith(".zip") else "go-pmtiles.tar.gz"
     arc_path = work_dir / arc_name
     ctx.download_file(asset_url, arc_path, label=f"go-pmtiles CLI ({os_tag} {arch_tag})")
+    _verify_sha256(arc_path, expected_sha256)
     bin_dir = work_dir / "pmtiles_bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     if arc_name.endswith(".zip"):

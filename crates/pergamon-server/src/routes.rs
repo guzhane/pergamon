@@ -864,7 +864,11 @@ async fn read_handler(
         };
 
         if doc.doc_type == DocType::Video {
-            return ReadOutcome::RedirectVideo(format!("/video/{pack_id}/{slug}"));
+            return ReadOutcome::RedirectVideo(format!(
+                "/video/{}/{}",
+                percent_encode(&pack_id),
+                percent_encode(&slug)
+            ));
         }
 
         let body_bytes = match pack.reader.read_document_body(&doc) {
@@ -1138,7 +1142,11 @@ async fn export_handler(
         };
 
         if doc.doc_type == DocType::Video {
-            return ExportOutcome::RedirectVideo(format!("/video/{pack_id}/{slug}"));
+            return ExportOutcome::RedirectVideo(format!(
+                "/video/{}/{}",
+                percent_encode(&pack_id),
+                percent_encode(&slug)
+            ));
         }
 
         let body_bytes = match pack.reader.read_document_body(&doc) {
@@ -1390,7 +1398,7 @@ async fn admin_handler(
     let packs_dir_path = state.registry.packs_dir().to_path_buf();
     let packs_dir = packs_dir_path.display().to_string();
 
-    let (detected_models, disk_space) = tokio::task::spawn_blocking(move || {
+    let (detected_models, disk_space, rss_mb) = tokio::task::spawn_blocking(move || {
         let models = match scan_models_dir(&models_dir_path) {
             Ok(list) => list,
             Err(err) => {
@@ -1406,10 +1414,11 @@ async fn admin_handler(
             })
             .collect();
         let disk = read_disk_space_summary(&packs_dir_path);
-        (models_with_cache, disk)
+        let rss = read_process_rss_mb();
+        (models_with_cache, disk, rss)
     })
     .await
-    .unwrap_or_else(|_| (Vec::new(), "n/a".to_owned()));
+    .unwrap_or_else(|_| (Vec::new(), "n/a".to_owned(), "n/a".to_owned()));
 
     let models = detected_models
         .into_iter()
@@ -1435,7 +1444,7 @@ async fn admin_handler(
         max_open_packs,
         total_documents,
         profile: state.config.profile.to_string(),
-        rss_mb: read_process_rss_mb(),
+        rss_mb,
         disk_space,
         packs_dir,
         packs,
@@ -1456,13 +1465,27 @@ async fn admin_login_handler(
     if !sec.has_admin_token() {
         return Redirect::to("/admin").into_response();
     }
+    if let Some(remaining) = sec.admin_cooldown_remaining() {
+        let secs = remaining.as_secs().max(1);
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many failed admin login attempts. Please wait and try again.",
+        )
+            .into_response();
+        if let Ok(val) = HeaderValue::from_str(&secs.to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, val);
+        }
+        return resp;
+    }
     if sec.verify_admin_token_value(&form.admin_token) {
+        sec.record_admin_auth_success();
         let mut resp = Redirect::to("/admin").into_response();
         if let Some(cookie) = sec.build_admin_set_cookie() {
             resp.headers_mut().append(header::SET_COOKIE, cookie);
         }
         resp
     } else {
+        sec.record_admin_auth_failure();
         Redirect::to("/admin?error=invalid_token").into_response()
     }
 }
@@ -2313,8 +2336,8 @@ fn safe_same_origin_redirect(headers: &HeaderMap) -> String {
     };
     let referer = referer.trim();
 
-    if referer.starts_with('/') && !referer.starts_with("//") {
-        return referer.to_owned();
+    if referer.starts_with('/') {
+        return crate::security::sanitize_same_origin_redirect(referer, "/").to_owned();
     }
 
     let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
@@ -2330,8 +2353,8 @@ fn safe_same_origin_redirect(headers: &HeaderMap) -> String {
             Some(idx) => (&rest[..idx], &rest[idx..]),
             None => (rest, "/"),
         };
-        if ref_host.eq_ignore_ascii_case(host) && path.starts_with('/') && !path.starts_with("//") {
-            return path.to_owned();
+        if ref_host.eq_ignore_ascii_case(host) {
+            return crate::security::sanitize_same_origin_redirect(path, "/").to_owned();
         }
     }
 
@@ -3248,6 +3271,8 @@ mod tests {
         assert_eq!(good_login.header("location"), Some("/admin"));
         let admin_set_cookie = find_set_cookie_starting(&good_login, "pergamon_admin=")
             .expect("pergamon_admin set-cookie");
+        assert!(admin_set_cookie.contains("Path=/;"));
+        assert!(!admin_set_cookie.contains("Path=/admin"));
         assert!(admin_set_cookie.contains("HttpOnly"));
         assert!(admin_set_cookie.contains("SameSite=Strict"));
         let admin_cookie_pair = extract_cookie_pair(admin_set_cookie);
@@ -3288,7 +3313,54 @@ mod tests {
         .await;
         assert_eq!(logout.status, 303);
         let clear = find_set_cookie_starting(&logout, "pergamon_admin=").expect("clear cookie");
+        assert!(clear.contains("Path=/;"));
         assert!(clear.contains("Max-Age=0"));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn admin_login_rate_limits_repeated_bad_tokens_and_video_js_is_served() {
+        let guard = TempDirGuard::new("admin_rate_limit");
+        build_two_test_packs(&guard.path);
+        let (addr, server_task) =
+            spawn_test_server_with_admin(&guard.path, Some("secret-ark-99")).await;
+        let (csrf_cookie, csrf_token) = fetch_test_csrf(addr).await;
+
+        // First 3 invalid logins return 303 redirect to error; 3rd engages cooldown.
+        for _ in 0..3 {
+            let bad = post_form_csrf(
+                addr,
+                "/admin/login",
+                "admin_token=wrong",
+                &csrf_cookie,
+                &csrf_token,
+                None,
+            )
+            .await;
+            assert_eq!(bad.status, 303);
+        }
+
+        // Subsequent attempt during cooldown returns 429 Too Many Requests.
+        let throttled = post_form_csrf(
+            addr,
+            "/admin/login",
+            "admin_token=secret-ark-99",
+            &csrf_cookie,
+            &csrf_token,
+            None,
+        )
+        .await;
+        assert_eq!(throttled.status, 429);
+
+        // GET /static/video.js returns 200 JS.
+        let js_resp = send_http(addr, "GET /static/video.js HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert_eq!(js_resp.status, 200);
+        assert_eq!(
+            js_resp.header("content-type"),
+            Some("application/javascript; charset=utf-8")
+        );
+        assert!(js_resp.body_str().contains("pergamon-video"));
 
         server_task.abort();
     }

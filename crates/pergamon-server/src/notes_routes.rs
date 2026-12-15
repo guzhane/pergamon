@@ -348,19 +348,9 @@ fn parse_checkbox(value: Option<&str>) -> bool {
     }
 }
 
-/// Validates that a redirect target is a safe same-origin absolute path.
+/// Validates that a redirect target is a safe ASCII same-origin absolute path.
 pub(crate) fn safe_redirect(target: &str, fallback: &str) -> String {
-    let trimmed = target.trim();
-    if trimmed.is_empty()
-        || !trimmed.starts_with('/')
-        || trimmed.starts_with("//")
-        || trimmed.starts_with("/\\")
-        || trimmed.contains('\\')
-        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F)
-    {
-        return fallback.to_owned();
-    }
-    trimmed.to_owned()
+    crate::security::sanitize_same_origin_redirect(target, fallback).to_owned()
 }
 
 #[cfg(test)]
@@ -541,6 +531,7 @@ mod tests {
             safe_redirect("/notes\r\nSet-Cookie: bad=1", "/notes"),
             "/notes"
         );
+        assert_eq!(safe_redirect("/café", "/notes"), "/notes");
     }
 
     #[tokio::test]

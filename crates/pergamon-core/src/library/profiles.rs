@@ -130,7 +130,7 @@ impl LibraryDb {
         pin: Option<&str>,
     ) -> Result<Option<Profile>> {
         let normalized = username.trim().to_ascii_lowercase();
-        if normalized.is_empty() {
+        if normalized.is_empty() || normalized.starts_with("sync-") {
             return Ok(None);
         }
 
@@ -205,8 +205,13 @@ impl LibraryDb {
         let Some((username, stored_hash)) = row else {
             return Err(PergamonError::NotFound(format!("profile '{profile_id}'")));
         };
+        if username.starts_with("sync-") {
+            return Err(invalid_input(
+                "sync-* attribution profiles cannot set or change a PIN",
+            ));
+        }
 
-        if let Some(hash_str) = stored_hash {
+        if let Some(ref hash_str) = stored_hash {
             if self.is_pin_in_cooldown(&username) {
                 return Err(PergamonError::Io(IoError::new(
                     ErrorKind::PermissionDenied,
@@ -225,7 +230,7 @@ impl LibraryDb {
                     "current PIN is incorrect",
                 )));
             }
-            if !verify_pin(raw_current, &hash_str)? {
+            if !verify_pin(raw_current, hash_str)? {
                 self.record_pin_failure(&username);
                 return Err(PergamonError::Io(IoError::new(
                     ErrorKind::PermissionDenied,
@@ -250,14 +255,19 @@ impl LibraryDb {
         let mut conn = self.conn();
         let tx = write_tx(&mut conn)?;
         let updated = tx.execute(
-            "UPDATE profiles SET pin_hash = ?1 WHERE profile_id = ?2",
-            params![new_hash, profile_id],
+            "UPDATE profiles SET pin_hash = ?1 WHERE profile_id = ?2 AND pin_hash IS ?3",
+            params![new_hash, profile_id, stored_hash],
+        )?;
+        if updated != 1 {
+            return Err(invalid_input(
+                "profile PIN was modified concurrently or profile no longer exists",
+            ));
+        }
+        tx.execute(
+            "DELETE FROM sessions WHERE profile_id = ?1",
+            params![profile_id],
         )?;
         tx.commit()?;
-
-        if updated == 0 {
-            return Err(PergamonError::NotFound(format!("profile '{profile_id}'")));
-        }
 
         self.clear_pin_failures(&username);
         Ok(())
@@ -278,6 +288,21 @@ impl LibraryDb {
 
         let mut conn = self.conn();
         let tx = write_tx(&mut conn)?;
+        let username: Option<String> = tx
+            .query_row(
+                "SELECT username FROM profiles WHERE profile_id = ?1",
+                params![profile_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(username) = username else {
+            return Err(PergamonError::NotFound(format!("profile '{profile_id}'")));
+        };
+        if username.starts_with("sync-") {
+            return Err(invalid_input(
+                "sync-* attribution profiles cannot create sessions",
+            ));
+        }
         tx.execute(
             "DELETE FROM sessions WHERE expires_at <= ?1",
             params![created_at],
@@ -377,7 +402,9 @@ impl LibraryDb {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT profile_id, username, display_name, pin_hash IS NOT NULL, created_at \
-             FROM profiles ORDER BY created_at ASC, username ASC",
+             FROM profiles \
+             WHERE username NOT LIKE 'sync-%' \
+             ORDER BY created_at ASC, username ASC",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(Profile {
@@ -914,13 +941,22 @@ mod tests {
             .expect("profile authenticated");
         assert!(!no_pin.has_pin);
 
-        // delete_all_sessions_for_profile revokes all remaining sessions.
+        // `change_pin` revokes all existing sessions; creating a new session after `change_pin`
+        // and calling `delete_all_sessions_for_profile` revokes it cleanly.
+        assert_eq!(
+            db.get_session_profile(&tokens[19])
+                .expect("lookup after change_pin"),
+            None
+        );
+        let fresh = db
+            .create_session(&profile.profile_id)
+            .expect("create fresh session");
         let removed = db
             .delete_all_sessions_for_profile(&profile.profile_id)
             .expect("delete_all_sessions_for_profile");
-        assert_eq!(removed, MAX_SESSIONS_PER_PROFILE);
+        assert_eq!(removed, 1);
         assert_eq!(
-            db.get_session_profile(&tokens[19])
+            db.get_session_profile(&fresh)
                 .expect("lookup after revoke all"),
             None
         );
@@ -977,5 +1013,66 @@ mod tests {
             None
         );
         assert!(db.pin_failures.lock().expect("lock").len() <= MAX_PIN_BACKOFF_ENTRIES);
+    }
+
+    #[test]
+    fn sync_profiles_are_blocked_from_auth_sessions_pin_changes_and_listing() {
+        let db = LibraryDb::open_in_memory().expect("open in-memory db");
+        let local = db
+            .create_profile("local_user", "Local User", None)
+            .expect("create local");
+        db.conn()
+            .execute(
+                "INSERT INTO profiles (profile_id, username, display_name, pin_hash, created_at) \
+                 VALUES ('sync-pid-1', 'sync-alice', 'Alice (Sync)', NULL, '2026-12-13T00:00:00Z')",
+                [],
+            )
+            .expect("insert sync attribution profile");
+
+        assert_eq!(
+            db.authenticate_profile("sync-alice", None)
+                .expect("auth sync-alice"),
+            None
+        );
+        assert_eq!(
+            db.authenticate_profile("SYNC-ALICE", None)
+                .expect("auth uppercase sync"),
+            None
+        );
+        assert!(
+            db.create_session("sync-pid-1").is_err(),
+            "sync-* profile must not create session"
+        );
+        assert!(
+            db.change_pin("sync-pid-1", None, Some("1234")).is_err(),
+            "sync-* profile must not set PIN"
+        );
+
+        let listed = db.list_profiles().expect("list_profiles");
+        assert_eq!(listed, vec![local]);
+    }
+
+    #[test]
+    fn change_pin_revokes_existing_sessions_and_rejects_concurrent_pin_mismatch() {
+        let db = LibraryDb::open_in_memory().expect("open in-memory db");
+        let profile = db
+            .create_profile("dana", "Dana", None)
+            .expect("create profile");
+        let tok1 = db.create_session(&profile.profile_id).expect("session 1");
+        let tok2 = db.create_session(&profile.profile_id).expect("session 2");
+        assert!(db.get_session_profile(&tok1).expect("get tok1").is_some());
+
+        // Adding a PIN revokes all existing sessions.
+        db.change_pin(&profile.profile_id, None, Some("secret-1"))
+            .expect("set initial pin");
+        assert_eq!(db.get_session_profile(&tok1).expect("tok1 revoked"), None);
+        assert_eq!(db.get_session_profile(&tok2).expect("tok2 revoked"), None);
+
+        // Changing a PIN also revokes sessions created under the old PIN.
+        let tok3 = db.create_session(&profile.profile_id).expect("session 3");
+        assert!(db.get_session_profile(&tok3).expect("get tok3").is_some());
+        db.change_pin(&profile.profile_id, Some("secret-1"), Some("secret-2"))
+            .expect("rotate pin");
+        assert_eq!(db.get_session_profile(&tok3).expect("tok3 revoked"), None);
     }
 }

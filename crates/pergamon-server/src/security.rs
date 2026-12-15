@@ -1,7 +1,8 @@
 //! Global HTTP security headers, zero-buffering CSRF protection, admin token gating,
 //! and heavy-I/O concurrency serialization.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Extension, Request};
@@ -26,7 +27,7 @@ pub const ADMIN_TOKEN_HEADER: &str = "x-pergamon-admin-token";
 
 /// Default Content-Security-Policy applied to inline HTML pages when a route has not
 /// already attached a stricter policy (such as SVG/attachment `sandbox` CSPs).
-pub const DEFAULT_HTML_CSP: &str = "default-src 'self'; img-src 'self' data:; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'same-origin'";
+pub const DEFAULT_HTML_CSP: &str = "default-src 'self'; img-src 'self' data:; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'same-origin'";
 
 /// Sandbox CSP applied to untrusted SVGs and forced-download raw assets.
 pub const SANDBOX_ASSET_CSP: &str =
@@ -35,11 +36,70 @@ pub const SANDBOX_ASSET_CSP: &str =
 /// Maximum HTML response size (4 MiB) buffered for `<meta name="csrf-token">` and form action injection.
 const MAX_HTML_REWRITE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Number of consecutive failed admin authentication attempts allowed before exponential
+/// cooldown begins.
+const ADMIN_AUTH_FREE_FAILURES: u32 = 3;
+
+/// Exponential backoff durations (in seconds) applied after repeated consecutive admin auth failures.
+const ADMIN_AUTH_BACKOFF_SECS: [u64; 5] = [1, 2, 4, 8, 15];
+
+/// Validates that `raw` is a safe ASCII-only same-origin redirect target starting with `/`.
+///
+/// Rejects protocol-relative (`//`), backslash-prefixed (`/\`), backslashes anywhere,
+/// ASCII control characters, non-ASCII bytes (so `Redirect::to` never panics), and any
+/// value that fails `HeaderValue::from_str`. Returns `fallback` otherwise.
+#[must_use]
+pub fn sanitize_same_origin_redirect<'a>(raw: &'a str, fallback: &'a str) -> &'a str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed.starts_with('/')
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("/\\")
+        || trimmed.contains('\\')
+        || !trimmed.is_ascii()
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || HeaderValue::from_str(trimmed).is_err()
+    {
+        fallback
+    } else {
+        trimmed
+    }
+}
+
+#[derive(Debug, Default)]
+struct AdminAuthLimiter {
+    consecutive_failures: u32,
+    cooldown_until: Option<Instant>,
+}
+
+impl AdminAuthLimiter {
+    fn cooldown_remaining(&self) -> Option<Duration> {
+        let until = self.cooldown_until?;
+        until.checked_duration_since(Instant::now())
+    }
+
+    fn record_failure(&mut self) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= ADMIN_AUTH_FREE_FAILURES {
+            let idx = ((self.consecutive_failures - ADMIN_AUTH_FREE_FAILURES) as usize)
+                .min(ADMIN_AUTH_BACKOFF_SECS.len() - 1);
+            let secs = ADMIN_AUTH_BACKOFF_SECS[idx];
+            self.cooldown_until = Some(Instant::now() + Duration::from_secs(secs));
+        }
+    }
+
+    fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.cooldown_until = None;
+    }
+}
+
 /// Shared security state constructed in [`crate::routes::build_router`] and attached via `Extension`.
 #[derive(Clone)]
 pub struct SecurityState {
     csrf_secret: [u8; 32],
     admin_token: Option<String>,
+    admin_limiter: Arc<Mutex<AdminAuthLimiter>>,
 }
 
 impl std::fmt::Debug for SecurityState {
@@ -72,6 +132,7 @@ impl SecurityState {
         Self {
             csrf_secret,
             admin_token: normalized_admin,
+            admin_limiter: Arc::new(Mutex::new(AdminAuthLimiter::default())),
         }
     }
 
@@ -130,14 +191,57 @@ impl SecurityState {
         self.keyed_constant_time_eq(b"admin-tok:", trimmed.as_bytes(), expected.as_bytes())
     }
 
+    /// Returns the remaining cooldown duration if admin authentication is currently rate-limited.
+    #[must_use]
+    pub fn admin_cooldown_remaining(&self) -> Option<Duration> {
+        let limiter = self
+            .admin_limiter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        limiter.cooldown_remaining()
+    }
+
+    /// Returns `true` when admin authentication is currently in a failed-attempt cooldown.
+    #[must_use]
+    pub fn is_admin_rate_limited(&self) -> bool {
+        self.admin_cooldown_remaining().is_some()
+    }
+
+    /// Records a failed admin token authentication attempt, engaging exponential backoff after
+    /// repeated consecutive failures.
+    pub fn record_admin_auth_failure(&self) {
+        let mut limiter = self
+            .admin_limiter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        limiter.record_failure();
+    }
+
+    /// Clears the failed admin authentication counter and cooldown after a successful auth.
+    pub fn record_admin_auth_success(&self) {
+        let mut limiter = self
+            .admin_limiter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        limiter.record_success();
+    }
+
     /// Returns `true` if `admin_token` is not configured, OR if `headers` presents a valid
     /// `Authorization: Bearer <token>`, `X-Pergamon-Admin-Token: <token>`, or
     /// `Cookie: pergamon_admin=<mac>`.
+    ///
+    /// Rejects all attempts while rate-limited and records failed credential attempts.
     #[must_use]
     pub fn is_admin_authenticated(&self, headers: &HeaderMap) -> bool {
         let Some(expected) = self.admin_token.as_deref() else {
             return true;
         };
+
+        if self.is_admin_rate_limited() {
+            return false;
+        }
+
+        let mut presented_credential = false;
 
         // 1. Authorization: Bearer <token>
         for auth_val in headers
@@ -146,15 +250,16 @@ impl SecurityState {
             .filter_map(|v| v.to_str().ok())
         {
             let trimmed = auth_val.trim();
-            if trimmed.len() > 7
-                && trimmed[..7].eq_ignore_ascii_case("bearer ")
-                && self.keyed_constant_time_eq(
+            if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+                presented_credential = true;
+                if self.keyed_constant_time_eq(
                     b"admin-tok:",
                     trimmed[7..].trim().as_bytes(),
                     expected.as_bytes(),
-                )
-            {
-                return true;
+                ) {
+                    self.record_admin_auth_success();
+                    return true;
+                }
             }
         }
 
@@ -164,11 +269,13 @@ impl SecurityState {
             .iter()
             .filter_map(|v| v.to_str().ok())
         {
+            presented_credential = true;
             if self.keyed_constant_time_eq(
                 b"admin-tok:",
                 tok_val.trim().as_bytes(),
                 expected.as_bytes(),
             ) {
+                self.record_admin_auth_success();
                 return true;
             }
         }
@@ -176,30 +283,36 @@ impl SecurityState {
         // 3. Cookie: pergamon_admin=<mac>
         if let Some(expected_mac) = self.admin_cookie_mac() {
             for cookie_val in extract_cookie_values(headers, ADMIN_COOKIE_NAME) {
+                presented_credential = true;
                 if constant_time_eq(cookie_val.as_bytes(), expected_mac.as_bytes()) {
+                    self.record_admin_auth_success();
                     return true;
                 }
             }
         }
 
+        if presented_credential {
+            self.record_admin_auth_failure();
+        }
+
         false
     }
 
-    /// Builds the `Set-Cookie` header value authenticating `/admin` for browser sessions.
+    /// Builds the `Set-Cookie` header value authenticating admin routes for browser sessions.
     #[must_use]
     pub fn build_admin_set_cookie(&self) -> Option<HeaderValue> {
         let mac = self.admin_cookie_mac()?;
         HeaderValue::from_str(&format!(
-            "{ADMIN_COOKIE_NAME}={mac}; Path=/admin; HttpOnly; SameSite=Strict"
+            "{ADMIN_COOKIE_NAME}={mac}; Path=/; HttpOnly; SameSite=Strict"
         ))
         .ok()
     }
 
-    /// Builds the `Set-Cookie` header value clearing the `/admin` session cookie.
+    /// Builds the `Set-Cookie` header value clearing the admin session cookie.
     #[must_use]
     pub fn build_admin_clear_cookie() -> HeaderValue {
         HeaderValue::from_static(
-            "pergamon_admin=; Path=/admin; HttpOnly; SameSite=Strict; Max-Age=0",
+            "pergamon_admin=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0",
         )
     }
 
@@ -263,6 +376,9 @@ pub async fn security_middleware(
         && requires_admin_auth(&method, &path)
         && !security.is_admin_authenticated(&req_headers)
     {
+        if let Some(remaining) = security.admin_cooldown_remaining() {
+            return too_many_requests_admin_response(remaining);
+        }
         return unauthorized_admin_response();
     }
 
@@ -339,6 +455,20 @@ fn unauthorized_admin_response() -> Response {
         header::WWW_AUTHENTICATE,
         HeaderValue::from_static("Bearer realm=\"Pergamon Admin\""),
     );
+    apply_global_security_headers(&mut resp);
+    resp
+}
+
+fn too_many_requests_admin_response(remaining: Duration) -> Response {
+    let secs = remaining.as_secs().max(1);
+    let mut resp = (
+        StatusCode::TOO_MANY_REQUESTS,
+        "Too many failed admin authentication attempts. Please wait and try again.",
+    )
+        .into_response();
+    if let Ok(val) = HeaderValue::from_str(&secs.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, val);
+    }
     apply_global_security_headers(&mut resp);
     resp
 }
@@ -1371,5 +1501,76 @@ mod tests {
         assert!(del_resp.starts_with("HTTP/1.1 403 Forbidden"));
 
         server.abort();
+    }
+
+    #[test]
+    fn sanitize_same_origin_redirect_rejects_non_ascii_and_open_redirects() {
+        assert_eq!(
+            sanitize_same_origin_redirect("/notes?tab=1#top", "/"),
+            "/notes?tab=1#top"
+        );
+        assert_eq!(sanitize_same_origin_redirect("/café", "/"), "/");
+        assert_eq!(sanitize_same_origin_redirect("/\\evil.example", "/"), "/");
+        assert_eq!(sanitize_same_origin_redirect("//evil.example", "/"), "/");
+        assert_eq!(
+            sanitize_same_origin_redirect("https://evil.example", "/"),
+            "/"
+        );
+        assert_eq!(
+            sanitize_same_origin_redirect("/ok\r\nSet-Cookie: a=1", "/"),
+            "/"
+        );
+        assert_eq!(sanitize_same_origin_redirect("/ok\\path", "/"), "/");
+        assert_eq!(sanitize_same_origin_redirect("/ok\x7f", "/"), "/");
+        assert_eq!(sanitize_same_origin_redirect("   ", "/"), "/");
+    }
+
+    #[test]
+    fn admin_cookie_has_root_path_and_csp_blocks_unsafe_inline_scripts() {
+        let sec = SecurityState::new_with_secret([1u8; 32], Some("secret".to_owned()));
+        let set_cookie = sec
+            .build_admin_set_cookie()
+            .expect("admin set-cookie")
+            .to_str()
+            .expect("utf8")
+            .to_owned();
+        assert!(set_cookie.contains("Path=/;"));
+        assert!(!set_cookie.contains("Path=/admin"));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+
+        let clear_cookie = SecurityState::build_admin_clear_cookie()
+            .to_str()
+            .expect("utf8")
+            .to_owned();
+        assert!(clear_cookie.contains("Path=/;"));
+        assert!(!clear_cookie.contains("Path=/admin"));
+
+        assert!(DEFAULT_HTML_CSP.contains("script-src 'self'"));
+        assert!(!DEFAULT_HTML_CSP.contains("script-src 'self' 'unsafe-inline'"));
+    }
+
+    #[test]
+    fn admin_auth_limiter_blocks_after_repeated_failures_and_resets_on_success() {
+        let sec = SecurityState::new_with_secret([2u8; 32], Some("correct-horse".to_owned()));
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert(ADMIN_TOKEN_HEADER, HeaderValue::from_static("wrong-token"));
+
+        let mut good_headers = HeaderMap::new();
+        good_headers.insert(ADMIN_TOKEN_HEADER, HeaderValue::from_static("correct-horse"));
+
+        assert!(!sec.is_admin_authenticated(&bad_headers));
+        assert!(!sec.is_admin_rate_limited());
+        assert!(!sec.is_admin_authenticated(&bad_headers));
+        assert!(!sec.is_admin_rate_limited());
+        // 3rd consecutive failure engages cooldown.
+        assert!(!sec.is_admin_authenticated(&bad_headers));
+        assert!(sec.is_admin_rate_limited());
+        // Even valid credentials are rejected while in cooldown.
+        assert!(!sec.is_admin_authenticated(&good_headers));
+
+        sec.record_admin_auth_success();
+        assert!(!sec.is_admin_rate_limited());
+        assert!(sec.is_admin_authenticated(&good_headers));
     }
 }

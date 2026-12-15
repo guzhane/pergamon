@@ -793,15 +793,16 @@ impl LibraryDb {
             return Ok(Vec::new());
         };
 
-        let fetch_limit = i64::try_from(limit.saturating_mul(8).max(128)).unwrap_or(i64::MAX);
+        let prefix_start = format!("{excl}/");
+        let prefix_end = format!("{excl}0");
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT fts_local.kind, fts_local.item_id, fts_local.slug, fts_local.title, \
                     fts_local.author, \
                     COALESCE(NULLIF(wa.summary, ''), substr(fts_local.body_text, 1, 240)) AS summary, \
-                    bm25(fts_local) AS score, \
-                    COALESCE(wa.taxonomy_json, u.taxonomy_json, '[]') AS taxonomy_json, \
-                    fts_local.tags \
+                    bm25(fts_local) AS score \
              FROM fts_local \
              LEFT JOIN wiki_articles wa \
                     ON fts_local.kind = 'wiki' AND wa.article_id = fts_local.item_id \
@@ -809,32 +810,28 @@ impl LibraryDb {
                     ON fts_local.kind = 'upload' AND u.upload_id = fts_local.item_id \
              WHERE fts_local MATCH ?1 \
                AND (fts_local.kind != 'upload' OR COALESCE(u.is_public, 0) = 1) \
+               AND NOT ( \
+                   json_valid(COALESCE(wa.taxonomy_json, u.taxonomy_json, '[]')) \
+                   AND EXISTS ( \
+                       SELECT 1 FROM json_each(COALESCE(wa.taxonomy_json, u.taxonomy_json, '[]')) je \
+                       WHERE lower(je.value) = ?2 \
+                          OR (lower(je.value) >= ?3 AND lower(je.value) < ?4) \
+                   ) \
+               ) \
+               AND instr(' ' || lower(fts_local.tags) || ' ', ' ' || ?2 || ' ') = 0 \
+               AND instr(' ' || lower(fts_local.tags) || ' ', ' ' || ?3) = 0 \
              ORDER BY score ASC, fts_local.slug ASC \
-             LIMIT ?2",
+             LIMIT ?5",
         )?;
 
-        let rows = stmt.query_map(params![sanitized, fetch_limit], |row| {
-            let hit = map_local_hit_row(row)?;
-            let tax_json: String = row.get(7)?;
-            let tags: String = row.get(8)?;
-            Ok((hit, tax_json, tags))
-        })?;
+        let rows = stmt.query_map(
+            params![sanitized, excl, prefix_start, prefix_end, limit_i64],
+            map_local_hit_row,
+        )?;
 
         let mut out = Vec::with_capacity(limit.min(64));
         for row in rows {
-            let (hit, tax_json, tags) = row?;
-            let taxa = decode_taxonomy_json(&tax_json);
-            let tag_tokens: Vec<String> = tags
-                .split_whitespace()
-                .map(str::to_ascii_lowercase)
-                .collect();
-            if taxonomy_matches(&taxa, &excl) || taxonomy_matches(&tag_tokens, &excl) {
-                continue;
-            }
-            out.push(hit);
-            if out.len() >= limit {
-                break;
-            }
+            out.push(row?);
         }
         Ok(out)
     }
@@ -964,16 +961,6 @@ impl LibraryDb {
         }
         Ok(hits)
     }
-}
-
-fn taxonomy_matches(taxa: &[String], target: &str) -> bool {
-    taxa.iter().any(|t| {
-        let norm = t.trim().to_ascii_lowercase();
-        norm == target
-            || norm
-                .strip_prefix(target)
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
 }
 
 fn map_local_hit_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LocalSearchHit> {
@@ -1656,5 +1643,41 @@ Inline <img src=x onerror=alert(1)> and <object data=\"evil\"></object> and <emb
         assert!(!is_safe_image_url("javascript:alert(1)"));
         assert!(is_safe_image_url("/asset/pack/diagram.png"));
         assert!(is_safe_image_url("diagrams/still.png"));
+    }
+
+    #[test]
+    fn search_local_fts_excluding_taxon_enforces_limit_in_sql_without_truncation() {
+        let db = LibraryDb::open_in_memory().expect("open in-memory db");
+
+        // Create 10 keeper-tagged articles that match "filtration" and 2 non-keeper articles.
+        // With limit = 2, SQL-level exclusion must still return both non-keeper articles.
+        for i in 0..10 {
+            db.create_wiki_article(
+                &format!("Keeper Filtration Note {i}"),
+                Some(&format!("keeper-filtration-{i}")),
+                "Water filtration via sand bed.",
+                "Alice",
+                &["keeper/notes".to_owned(), "water".to_owned()],
+                "Keeper",
+            )
+            .expect("create keeper note");
+        }
+        for i in 0..2 {
+            db.create_wiki_article(
+                &format!("Field Filtration Guide {i}"),
+                Some(&format!("field-filtration-{i}")),
+                "Water filtration via charcoal and sand.",
+                "Bob",
+                &["water".to_owned()],
+                "Field",
+            )
+            .expect("create field note");
+        }
+
+        let hits = db
+            .search_local_fts_excluding_taxon("filtration", Some("keeper"), 2)
+            .expect("search excluding keeper");
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|h| h.slug.starts_with("field-filtration-")));
     }
 }

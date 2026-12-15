@@ -23,7 +23,7 @@ use crate::pack::reader::PackReader;
 use crate::pack::schema;
 use crate::pack::types::{
     BlobEncoding, BlockCodec, ContentFormat, DocType, DocumentInput, DocumentRecord, FtsDetail,
-    MAX_BLOB_RAW_BYTES, PackMetaInput,
+    MAX_BLOB_RAW_BYTES, MAX_STORED_BLOB_BYTES, PackMetaInput, load_zstd_dicts_bounded,
 };
 use crate::pack::writer::{PackWriter, SolidBlockConfig};
 use crate::pack::zdb::{self, DEFAULT_ZDB_CHUNK_SIZE, DEFAULT_ZDB_LEVEL};
@@ -35,10 +35,6 @@ const REPACK_SQLITE_CACHE_KB: usize = 2048;
 /// (covers a full `MAX_SOLID_BLOCK_RAW_BYTES` = 16 MiB solid block without re-decompressing
 /// per document).
 const REPACK_BLOCK_LRU_MB: usize = 16;
-
-/// Maximum stored byte length permitted for a `blobs.data` cell before materializing
-/// it from SQLite (`MAX_BLOB_RAW_BYTES` + 64 KiB framing headroom).
-const MAX_STORED_BLOB_BYTES: usize = MAX_BLOB_RAW_BYTES + 64 * 1024;
 
 /// Minimum allowed ZDB chunk size (4 KiB), matching `zdb.rs`.
 const MIN_ZDB_CHUNK_SIZE: u32 = 4096;
@@ -192,7 +188,7 @@ pub fn repack_pack(input: &Path, output: &Path, options: &RepackOptions) -> Resu
         let mut writer =
             PackWriter::create(temp_perg_guard.path(), meta_input, options.config.clone())?;
 
-        let dicts = load_dicts(&input_conn)?;
+        let dicts = load_zstd_dicts_bounded(&input_conn)?;
         let blobs_repacked = copy_blobs_and_assets(&input_conn, &dicts, &mut writer)?;
         copy_companion_integrity_chunks(&input_conn, &mut writer)?;
         let documents_repacked = copy_documents(&input_conn, &reader, &mut writer)?;
@@ -234,17 +230,6 @@ pub fn repack_pack(input: &Path, output: &Path, options: &RepackOptions) -> Resu
     })
 }
 
-fn load_dicts(conn: &Connection) -> Result<HashMap<i64, Vec<u8>>> {
-    let mut stmt = conn.prepare("SELECT dict_id, dict FROM zstd_dicts")?;
-    let mut rows = stmt.query([])?;
-    let mut dicts = HashMap::new();
-    while let Some(row) = rows.next()? {
-        let dict_id: i64 = row.get(0)?;
-        let dict: Vec<u8> = row.get(1)?;
-        dicts.insert(dict_id, dict);
-    }
-    Ok(dicts)
-}
 
 fn decompress_zstd(
     data: &[u8],

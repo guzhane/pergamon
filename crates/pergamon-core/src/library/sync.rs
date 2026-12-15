@@ -66,6 +66,9 @@ pub const MAX_DELTA_FILE_BYTES: usize = MAX_DELTA_DECOMPRESSED_BYTES + 1024 * 10
 /// Maximum individual public upload blob size included in a `.perg-delta` bundle (50 MiB).
 pub const MAX_SYNC_UPLOAD_BLOB_BYTES: usize = MAX_UPLOAD_BYTES;
 
+/// Maximum number of upload entries permitted in a single `.perg-delta` bundle.
+pub const MAX_SYNC_UPLOADS: usize = 512;
+
 /// Maximum body size accepted for `is_conflict == true` wiki merge revisions so two divergent
 /// near-256 KiB edits can round-trip cleanly across nodes without poisoning future syncs.
 pub const MAX_CONFLICT_WIKI_BODY_BYTES: usize = 2 * MAX_WIKI_BODY_BYTES + 4096;
@@ -319,6 +322,7 @@ struct StagedSyncUpload {
     clean_filename: String,
     mime_type: String,
     staged_path: PathBuf,
+    extracted: Option<(String, String)>,
 }
 
 impl LibraryDb {
@@ -357,14 +361,27 @@ impl LibraryDb {
 
         let (wiki_articles, public_annotations, upload_candidates) = {
             let conn = self.read_conn();
-            let articles = query_sync_wiki_articles(&conn, since)?;
-            let annotations = query_sync_public_annotations(&conn, since)?;
-            let uploads = if opts.include_uploads {
-                query_sync_public_uploads(&conn, since)?
-            } else {
-                Vec::new()
-            };
-            (articles, annotations, uploads)
+            conn.execute_batch("BEGIN DEFERRED")?;
+            let res = (|| -> Result<_> {
+                let articles = query_sync_wiki_articles(&conn, since)?;
+                let annotations = query_sync_public_annotations(&conn, since)?;
+                let uploads = if opts.include_uploads {
+                    query_sync_public_uploads(&conn, since)?
+                } else {
+                    Vec::new()
+                };
+                Ok((articles, annotations, uploads))
+            })();
+            match res {
+                Ok(val) => {
+                    conn.execute_batch("COMMIT")?;
+                    val
+                }
+                Err(err) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(err);
+                }
+            }
         };
 
         // Pre-verify every on-disk public upload via streaming 64 KiB BLAKE3 without loading blobs.
@@ -564,7 +581,8 @@ impl LibraryDb {
                 PergamonError::Compression(format!("failed to initialize zstd decoder: {err}"))
             })?;
 
-        let manifest = read_and_validate_manifest(&mut decoder)?;
+        let (manifest, manifest_len) = read_and_validate_manifest(&mut decoder)?;
+        let mut decompressed_bytes: u64 = 4u64.saturating_add(manifest_len as u64);
 
         // Stream each upload binary frame directly to a staged temp file in `uploads_dir`,
         // verifying per-blob BLAKE3 and running bounded extraction before touching `library.db`.
@@ -600,6 +618,19 @@ impl LibraryDb {
                 )));
             }
 
+            decompressed_bytes = decompressed_bytes
+                .checked_add(32 + 8)
+                .ok_or_else(|| {
+                    PergamonError::InvalidPack(
+                        ".perg-delta decompressed byte count overflow".to_owned(),
+                    )
+                })?;
+            if decompressed_bytes > MAX_DELTA_DECOMPRESSED_BYTES as u64 {
+                return Err(PergamonError::InvalidPack(format!(
+                    ".perg-delta decompressed payload exceeds maximum allowed size ({MAX_DELTA_DECOMPRESSED_BYTES} bytes)"
+                )));
+            }
+
             let staged_path =
                 uploads_dir.join(format!(".sync-stage-{}-{}", meta.blake3_hex, uuidv7()));
             staged_guard.push(staged_path.clone());
@@ -621,6 +652,18 @@ impl LibraryDb {
                         return Err(PergamonError::InvalidPack(format!(
                             "unexpected EOF while streaming synced upload '{}'",
                             meta.filename
+                        )));
+                    }
+                    decompressed_bytes = decompressed_bytes
+                        .checked_add(n as u64)
+                        .ok_or_else(|| {
+                            PergamonError::InvalidPack(
+                                ".perg-delta decompressed byte count overflow".to_owned(),
+                            )
+                        })?;
+                    if decompressed_bytes > MAX_DELTA_DECOMPRESSED_BYTES as u64 {
+                        return Err(PergamonError::InvalidPack(format!(
+                            ".perg-delta decompressed payload exceeds maximum allowed size ({MAX_DELTA_DECOMPRESSED_BYTES} bytes)"
                         )));
                     }
                     if head_buf.len() < MIME_SNIFF_BYTES {
@@ -651,6 +694,7 @@ impl LibraryDb {
                 clean_filename,
                 mime_type,
                 staged_path,
+                extracted: None,
             });
         }
 
@@ -663,6 +707,33 @@ impl LibraryDb {
             return Err(PergamonError::InvalidPack(
                 "invalid .perg-delta bundle: unexpected trailing data after frames".to_owned(),
             ));
+        }
+
+        // Pre-extract content for non-duplicate staged uploads before acquiring `self.conn()` / `write_tx`.
+        let existing_public_hashes: HashSet<String> = if staged_uploads.is_empty() {
+            HashSet::new()
+        } else {
+            let conn = self.read_conn();
+            let mut set = HashSet::with_capacity(staged_uploads.len());
+            let mut stmt = conn.prepare(
+                "SELECT 1 FROM uploads WHERE blake3_hex = ?1 AND is_public = 1 LIMIT 1",
+            )?;
+            for staged in &staged_uploads {
+                if stmt.exists(params![staged.meta.blake3_hex])? {
+                    set.insert(staged.meta.blake3_hex.clone());
+                }
+            }
+            set
+        };
+        for staged in &mut staged_uploads {
+            if !existing_public_hashes.contains(&staged.meta.blake3_hex) {
+                let extracted = extract_upload_content_from_path(
+                    &staged.clean_filename,
+                    &staged.mime_type,
+                    &staged.staged_path,
+                )?;
+                staged.extracted = Some(extracted);
+            }
         }
 
         let source_label = if manifest.source_node.trim().is_empty() {
@@ -718,6 +789,12 @@ impl LibraryDb {
 
     /// Convenience wrapper over [`Self::import_delta`] using a temporary file cleaned up on drop.
     pub fn import_delta_bytes(&self, uploads_dir: &Path, bytes: &[u8]) -> Result<SyncImportReport> {
+        if bytes.len() > MAX_DELTA_FILE_BYTES {
+            return Err(PergamonError::InvalidPack(format!(
+                ".perg-delta bundle ({} bytes) exceeds maximum allowed size ({MAX_DELTA_FILE_BYTES} bytes)",
+                bytes.len()
+            )));
+        }
         let tmp_path = std::env::temp_dir().join(format!(
             "pergamon-delta-import-{}-{}.perg-delta",
             std::process::id(),
@@ -821,7 +898,7 @@ fn read_exact_zstd<R: Read>(reader: &mut R, buf: &mut [u8], label: &str) -> Resu
     Ok(())
 }
 
-fn read_and_validate_manifest<R: Read>(decoder: &mut R) -> Result<DeltaManifest> {
+fn read_and_validate_manifest<R: Read>(decoder: &mut R) -> Result<(DeltaManifest, usize)> {
     let mut len_bytes = [0u8; 4];
     read_exact_zstd(decoder, &mut len_bytes, "manifest length")?;
     let manifest_len = u32::from_le_bytes(len_bytes) as usize;
@@ -865,9 +942,9 @@ fn read_and_validate_manifest<R: Read>(decoder: &mut R) -> Result<DeltaManifest>
 
     validate_incoming_wiki_articles(&manifest.wiki_articles)?;
     validate_incoming_annotations(&manifest.public_annotations)?;
-    validate_incoming_upload_metas(&manifest.uploads)?;
+    validate_incoming_upload_metas(&manifest.uploads, manifest_len)?;
 
-    Ok(manifest)
+    Ok((manifest, manifest_len))
 }
 
 fn query_sync_wiki_articles(
@@ -1167,7 +1244,7 @@ fn validate_incoming_wiki_articles(articles: &[SyncWikiArticle]) -> Result<()> {
         }
         for rev in &article.revisions {
             let rev_id = rev.rev_id.trim();
-            if rev_id.is_empty() || rev_id.len() > 128 {
+            if rev.rev_id != rev_id || rev_id.is_empty() || rev_id.len() > 128 {
                 return Err(PergamonError::InvalidPack(format!(
                     "wiki article '{}' has a revision with invalid rev_id",
                     article.slug
@@ -1268,7 +1345,17 @@ fn validate_incoming_annotations(annotations: &[SyncAnnotation]) -> Result<()> {
     Ok(())
 }
 
-fn validate_incoming_upload_metas(uploads: &[SyncUploadMeta]) -> Result<()> {
+fn validate_incoming_upload_metas(uploads: &[SyncUploadMeta], manifest_len: usize) -> Result<()> {
+    if uploads.len() > MAX_SYNC_UPLOADS {
+        return Err(PergamonError::InvalidPack(format!(
+            ".perg-delta upload count {} exceeds maximum allowed ({MAX_SYNC_UPLOADS})",
+            uploads.len()
+        )));
+    }
+
+    let mut seen_hashes = HashSet::with_capacity(uploads.len());
+    let mut total_bytes: u64 = 4u64.saturating_add(manifest_len as u64);
+
     for upload in uploads {
         if !is_valid_blake3_hex(&upload.blake3_hex) {
             return Err(PergamonError::InvalidPack(format!(
@@ -1276,10 +1363,29 @@ fn validate_incoming_upload_metas(uploads: &[SyncUploadMeta]) -> Result<()> {
                 upload.filename
             )));
         }
+        if !seen_hashes.insert(upload.blake3_hex.as_str()) {
+            return Err(PergamonError::InvalidPack(format!(
+                "duplicate upload blake3_hex '{}' in .perg-delta bundle",
+                upload.blake3_hex
+            )));
+        }
         if upload.size_bytes == 0 || upload.size_bytes > MAX_SYNC_UPLOAD_BLOB_BYTES as u64 {
             return Err(PergamonError::InvalidPack(format!(
                 "synced upload '{}' size_bytes {} is out of bounds",
                 upload.filename, upload.size_bytes
+            )));
+        }
+        total_bytes = total_bytes
+            .checked_add(40)
+            .and_then(|acc| acc.checked_add(upload.size_bytes))
+            .ok_or_else(|| {
+                PergamonError::InvalidPack(
+                    ".perg-delta manifest total upload bytes overflow".to_owned(),
+                )
+            })?;
+        if total_bytes > MAX_DELTA_DECOMPRESSED_BYTES as u64 {
+            return Err(PergamonError::InvalidPack(format!(
+                ".perg-delta declared decompressed size ({total_bytes} bytes) exceeds maximum allowed ({MAX_DELTA_DECOMPRESSED_BYTES} bytes)"
             )));
         }
         if !is_valid_utc_timestamp(&upload.created_at) {
@@ -1629,20 +1735,25 @@ fn merge_public_annotation(
     };
     let color = normalize_color(&incoming.color);
 
-    let existing: Option<(String, String)> = tx
+    let existing: Option<(String, String, String)> = tx
         .query_row(
-            "SELECT a.updated_at, p.username \
+            "SELECT a.updated_at, p.username, a.text_quote \
              FROM annotations a \
              INNER JOIN profiles p ON p.profile_id = a.profile_id \
              WHERE a.annotation_id = ?1",
             params![annotation_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
 
-    if let Some((local_updated_at, owner_username)) = existing {
-        // Propagate updates ONLY for remote-synced (`sync-*`) annotations when strictly newer.
-        if owner_username.starts_with("sync-") && incoming.updated_at > local_updated_at {
+    if let Some((local_updated_at, owner_username, existing_quote)) = existing {
+        // Propagate updates ONLY for remote-synced (`sync-*`) annotations owned by the same
+        // attributed author when strictly newer, and never leave both quote and note_body empty.
+        if owner_username.starts_with("sync-")
+            && build_sync_username(&incoming.author_username) == owner_username
+            && incoming.updated_at > local_updated_at
+            && !(existing_quote.trim().is_empty() && incoming.note_body.trim().is_empty())
+        {
             tx.execute(
                 "UPDATE annotations \
                  SET doc_title = ?1, note_body = ?2, color = ?3, is_public = 1, updated_at = ?4 \
@@ -1769,13 +1880,16 @@ fn merge_public_upload(
         return Ok(());
     }
 
-    // Extract bounded searchable text/HTML one upload at a time so each upload's strings are
-    // dropped immediately after its INSERT (and duplicate uploads skip extraction completely).
-    let (extracted_text, body_html) = extract_upload_content_from_path(
-        &staged.clean_filename,
-        &staged.mime_type,
-        &staged.staged_path,
-    )?;
+    // Use pre-extracted content computed outside the write lock when available; fall back
+    // to bounded extraction if the upload was deleted between pre-check and `write_tx`.
+    let (extracted_text, body_html) = match &staged.extracted {
+        Some((text, html)) => (text.clone(), html.clone()),
+        None => extract_upload_content_from_path(
+            &staged.clean_filename,
+            &staged.mime_type,
+            &staged.staged_path,
+        )?,
+    };
 
     let upload_id = resolve_new_upload_id(tx, &staged.meta.upload_id)?;
     let title = {
@@ -1861,9 +1975,17 @@ fn resolve_incoming_head_revision(article: &SyncWikiArticle) -> Result<&WikiRevi
         })
 }
 
+fn is_valid_sync_record_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 fn resolve_new_article_id(tx: &Transaction<'_>, preferred: &str) -> Result<String> {
     let candidate = preferred.trim();
-    if !candidate.is_empty() {
+    if is_valid_sync_record_id(candidate) {
         let taken: bool = tx
             .query_row(
                 "SELECT 1 FROM wiki_articles WHERE article_id = ?1",
@@ -1881,7 +2003,7 @@ fn resolve_new_article_id(tx: &Transaction<'_>, preferred: &str) -> Result<Strin
 
 fn resolve_new_upload_id(tx: &Transaction<'_>, preferred: &str) -> Result<String> {
     let candidate = preferred.trim();
-    if !candidate.is_empty() {
+    if is_valid_sync_record_id(candidate) {
         let taken: bool = tx
             .query_row(
                 "SELECT 1 FROM uploads WHERE upload_id = ?1",
@@ -2238,7 +2360,7 @@ mod tests {
         let mut decoder =
             zstd::stream::read::Decoder::new(Cursor::new(&raw_bundle[PERG_DELTA_HEADER_LEN..]))
                 .expect("init zstd decoder");
-        read_and_validate_manifest(&mut decoder).expect("read manifest")
+        read_and_validate_manifest(&mut decoder).expect("read manifest").0
     }
 
     #[test]
@@ -2403,12 +2525,21 @@ mod tests {
         assert_eq!(wiki_hits.len(), 1);
         assert_eq!(wiki_hits[0].slug, "biosand-filter");
 
-        // Verify public annotation merged under synthetic `sync-alice` profile, without private note.
-        let b_profiles = pi_b.db.list_profiles().expect("list profiles on Pi B");
-        assert_eq!(b_profiles.len(), 1);
-        assert_eq!(b_profiles[0].username, "sync-alice");
-        assert_eq!(b_profiles[0].display_name, "Alice Med");
-        assert!(!b_profiles[0].has_pin);
+        // Verify public annotation merged under synthetic `sync-alice` profile, without private note,
+        // and `list_profiles()` excludes `sync-*` attribution profiles.
+        assert!(pi_b.db.list_profiles().expect("list profiles on Pi B").is_empty());
+        let (sync_uname, sync_display, sync_pin): (String, String, Option<String>) = pi_b
+            .db
+            .conn()
+            .query_row(
+                "SELECT username, display_name, pin_hash FROM profiles WHERE username = 'sync-alice'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("query sync-alice profile row");
+        assert_eq!(sync_uname, "sync-alice");
+        assert_eq!(sync_display, "Alice Med");
+        assert_eq!(sync_pin, None);
 
         let b_anns = pi_b
             .db
@@ -3346,5 +3477,129 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn import_rejects_duplicate_upload_hashes_oversized_delta_and_whitespace_rev_id() {
+        let pi_a = NodeSandbox::new("hardening_a");
+        let pi_b = NodeSandbox::new("hardening_b");
+
+        // 1. Oversized bytes in import_delta_bytes is rejected immediately.
+        let oversized = vec![0u8; MAX_DELTA_FILE_BYTES + 1];
+        assert!(pi_b.db.import_delta_bytes(&pi_b.uploads_dir, &oversized).is_err());
+
+        // 2. Duplicate upload blake3_hex in manifest is rejected by validate_incoming_upload_metas.
+        let hex = "a".repeat(64);
+        let meta = SyncUploadMeta {
+            upload_id: "u1".to_owned(),
+            blake3_hex: hex.clone(),
+            filename: "a.txt".to_owned(),
+            mime_type: "text/plain".to_owned(),
+            size_bytes: 10,
+            title: "A".to_owned(),
+            taxonomy: vec!["local".to_owned()],
+            uploaded_by: "alice".to_owned(),
+            created_at: "2026-12-13T00:00:00Z".to_owned(),
+        };
+        let dup_err = validate_incoming_upload_metas(&[meta.clone(), meta.clone()], 100);
+        assert!(dup_err.is_err(), "duplicate blake3_hex must be rejected");
+
+        // 3. Cumulative decompressed byte cap in validate_incoming_upload_metas.
+        let big_meta_1 = SyncUploadMeta {
+            blake3_hex: "b".repeat(64),
+            size_bytes: MAX_SYNC_UPLOAD_BLOB_BYTES as u64,
+            ..meta.clone()
+        };
+        let big_meta_2 = SyncUploadMeta {
+            blake3_hex: "c".repeat(64),
+            size_bytes: MAX_SYNC_UPLOAD_BLOB_BYTES as u64,
+            ..meta
+        };
+        assert!(
+            validate_incoming_upload_metas(&[big_meta_1, big_meta_2], 100).is_err(),
+            "cumulative upload sizes > MAX_DELTA_DECOMPRESSED_BYTES must be rejected"
+        );
+
+        // 4. Whitespace rev_id in wiki article is rejected.
+        let (base_bundle, _) = pi_a
+            .db
+            .export_delta_bytes(&pi_a.uploads_dir, &ExportOptions::default())
+            .expect("export empty");
+        let mut manifest = decode_manifest_for_test(&base_bundle);
+        manifest.wiki_articles.push(SyncWikiArticle {
+            article_id: "art-1".to_owned(),
+            slug: "water-note".to_owned(),
+            title: "Water Note".to_owned(),
+            summary: String::new(),
+            taxonomy: vec!["water".to_owned()],
+            current_rev_id: Some(" rev-with-space".to_owned()),
+            has_conflict: false,
+            created_at: "2026-12-13T00:00:00Z".to_owned(),
+            updated_at: "2026-12-13T00:00:00Z".to_owned(),
+            revisions: vec![WikiRevision {
+                rev_id: " rev-with-space".to_owned(),
+                article_id: "art-1".to_owned(),
+                parent_rev_id: None,
+                conflict_parent_rev_id: None,
+                author_name: "Alice".to_owned(),
+                body_md: "Clean water".to_owned(),
+                change_note: String::new(),
+                is_conflict: false,
+                created_at: "2026-12-13T00:00:00Z".to_owned(),
+            }],
+        });
+        let tampered = build_framed_bundle_bytes(&manifest, &[]);
+        assert!(
+            pi_b.db
+                .import_delta_bytes(&pi_b.uploads_dir, &tampered)
+                .is_err(),
+            "rev_id with leading/trailing whitespace must be rejected"
+        );
+    }
+
+    #[test]
+    fn merge_public_annotation_enforces_author_ownership_and_non_empty_content() {
+        let pi_a = NodeSandbox::new("ann_auth_a");
+        let pi_b = NodeSandbox::new("ann_auth_b");
+
+        let alice = pi_a.db.create_profile("alice", "Alice", None).expect("alice");
+        let _ann = pi_a
+            .db
+            .create_annotation(crate::library::annotations::NewAnnotation {
+                profile_id: alice.profile_id.clone(),
+                pack_id: "med-pack".to_owned(),
+                slug: "triage".to_owned(),
+                doc_title: "Triage".to_owned(),
+                text_quote: "boil water".to_owned(),
+                prefix: String::new(),
+                suffix: String::new(),
+                note_body: "Original note".to_owned(),
+                color: "yellow".to_owned(),
+                is_public: true,
+            })
+            .expect("create annotation");
+        let (bundle1, _) = pi_a
+            .db
+            .export_delta_bytes(&pi_a.uploads_dir, &ExportOptions::default())
+            .expect("export 1");
+        pi_b.db
+            .import_delta_bytes(&pi_b.uploads_dir, &bundle1)
+            .expect("import 1");
+
+        // Spoofed author_username ("mallory") trying to overwrite "sync-alice"'s annotation is ignored.
+        let mut manifest = decode_manifest_for_test(&bundle1);
+        manifest.public_annotations[0].author_username = "mallory".to_owned();
+        manifest.public_annotations[0].note_body = "Tampered note".to_owned();
+        manifest.public_annotations[0].updated_at = "2099-01-01T00:00:00Z".to_owned();
+        let spoofed = build_framed_bundle_bytes(&manifest, &[]);
+        pi_b.db
+            .import_delta_bytes(&pi_b.uploads_dir, &spoofed)
+            .expect("import spoofed succeeds without overwriting");
+
+        let anns = pi_b
+            .db
+            .list_annotations_for_doc("", "med-pack", "triage")
+            .expect("list");
+        assert_eq!(anns[0].note_body, "Original note");
     }
 }

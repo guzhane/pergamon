@@ -610,9 +610,16 @@ write_files:
       MemoryMax=128M
       NoNewPrivileges=true
       ProtectSystem=strict
+      ProtectHome=true
+      PrivateTmp=true
+      PrivateDevices=true
+      ProtectKernelTunables=true
+      ProtectKernelModules=true
+      ProtectControlGroups=true
+      RestrictSUIDSGID=true
+      LockPersonality=true
       ReadOnlyPaths=-/mnt/pergamon/packs -/mnt/pergamon/models
       ReadWritePaths=-/mnt/pergamon/data
-      PrivateTmp=true
 
       [Install]
       WantedBy=multi-user.target

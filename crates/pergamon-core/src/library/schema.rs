@@ -144,12 +144,25 @@ CREATE INDEX IF NOT EXISTS idx_keeper_messages_chat_created ON keeper_messages(c
 "#;
 
 /// Initializes all M2 `library.db` tables, indexes, FTS5 virtual tables, and idempotent
-/// schema migrations.
+/// schema migrations inside a `BEGIN IMMEDIATE` transaction.
 pub fn init_schema(conn: &Connection) -> Result<()> {
-    conn.execute_batch(LIBRARY_SCHEMA_SQL)?;
-    migrate_wiki_revisions_conflict_parent(conn)?;
-    migrate_uploads_owner_and_non_unique_blake3(conn)?;
-    Ok(())
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    let res = (|| -> Result<()> {
+        conn.execute_batch(LIBRARY_SCHEMA_SQL)?;
+        migrate_wiki_revisions_conflict_parent(conn)?;
+        migrate_uploads_owner_and_non_unique_blake3(conn)?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;")?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
 }
 
 fn table_has_column(conn: &Connection, table_name: &str, column_name: &str) -> Result<bool> {
@@ -175,19 +188,6 @@ fn migrate_wiki_revisions_conflict_parent(conn: &Connection) -> Result<()> {
 }
 
 fn uploads_table_has_unique_blake3(conn: &Connection) -> Result<bool> {
-    let table_sql: Option<String> = conn
-        .query_row(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'uploads'",
-            [],
-            |row| row.get(0),
-        )
-        .ok();
-    if let Some(sql) = table_sql
-        && sql.to_ascii_lowercase().contains("unique")
-    {
-        return Ok(true);
-    }
-
     let mut stmt = conn.prepare("PRAGMA index_list(uploads)")?;
     let indexes: Vec<(String, i64)> = stmt
         .query_map([], |row| Ok((row.get(1)?, row.get(2)?)))?

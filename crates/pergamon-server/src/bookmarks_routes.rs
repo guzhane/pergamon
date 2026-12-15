@@ -392,20 +392,12 @@ async fn progress_update_handler(
     }
 }
 
-/// Validates `redirect_to` so it only allows safe same-origin relative paths starting with `/`
-/// and never protocol-relative (`//`), backslash-prefixed (`/\`), or control-character strings.
+/// Validates `redirect_to` so it only allows safe ASCII same-origin relative paths starting with `/`
+/// and never protocol-relative (`//`), backslash-prefixed (`/\`), control-character, or non-ASCII strings.
 pub fn sanitize_redirect_target(redirect_to: Option<&str>, fallback: &str) -> String {
-    let Some(raw) = redirect_to.map(str::trim).filter(|s| !s.is_empty()) else {
-        return fallback.to_owned();
-    };
-    if raw.starts_with('/')
-        && !raw.starts_with("//")
-        && !raw.starts_with("/\\")
-        && !raw.bytes().any(|b| b < 0x20 || b == 0x7f)
-    {
-        raw.to_owned()
-    } else {
-        fallback.to_owned()
+    match redirect_to {
+        Some(raw) => crate::security::sanitize_same_origin_redirect(raw, fallback).to_owned(),
+        None => fallback.to_owned(),
     }
 }
 
@@ -637,6 +629,14 @@ mod tests {
             "/bookmarks"
         );
         assert_eq!(sanitize_redirect_target(None, "/bookmarks"), "/bookmarks");
+        assert_eq!(
+            sanitize_redirect_target(Some("/café"), "/bookmarks"),
+            "/bookmarks"
+        );
+        assert_eq!(
+            sanitize_redirect_target(Some("/foo\\bar"), "/bookmarks"),
+            "/bookmarks"
+        );
     }
 
     #[tokio::test]

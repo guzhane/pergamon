@@ -2137,6 +2137,14 @@
     lines.push("      MemoryMax=" + hw.memory_max);
     lines.push("      NoNewPrivileges=true");
     lines.push("      ProtectSystem=strict");
+    lines.push("      ProtectHome=true");
+    lines.push("      PrivateTmp=true");
+    lines.push("      PrivateDevices=true");
+    lines.push("      ProtectKernelTunables=true");
+    lines.push("      ProtectKernelModules=true");
+    lines.push("      ProtectControlGroups=true");
+    lines.push("      RestrictSUIDSGID=true");
+    lines.push("      LockPersonality=true");
     lines.push(
       "      ReadOnlyPaths=" +
         systemdArg("-" + dest + "/packs", false) +
@@ -2144,7 +2152,6 @@
         systemdArg("-" + dest + "/models", false)
     );
     lines.push("      ReadWritePaths=" + systemdArg("-" + dest + "/data", false));
-    lines.push("      PrivateTmp=true");
     lines.push("");
     lines.push("      [Install]");
     lines.push("      WantedBy=multi-user.target");
@@ -2810,8 +2817,13 @@
       "elif [ ! -x /usr/local/bin/pergamon ] || [ ! -x /usr/local/bin/pergamon-get ]; then " +
       "TMPD=$(mktemp -d); " +
       'ARCHIVE="pergamon-${PERGAMON_VERSION}-${TARGET}.tar.gz"; ' +
-      'URL="https://github.com/guzhane/pergamon/releases/download/${PERGAMON_VERSION}/${ARCHIVE}"; ' +
-      'if curl -fsSL "${URL}" -o "${TMPD}/${ARCHIVE}" && tar -xzf "${TMPD}/${ARCHIVE}" -C "${TMPD}"; then ' +
+      'BASE_URL="https://github.com/guzhane/pergamon/releases/download/${PERGAMON_VERSION}"; ' +
+      'if ! curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMPD}/${ARCHIVE}" || ! curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMPD}/SHA256SUMS.txt"; then ' +
+      'rm -rf "${TMPD}"; exit 1; fi; ' +
+      'SUM_LINE=$(awk -v f="${ARCHIVE}" \'$2 == f || $2 == ("./" f) || $2 == ("*" f) { print; exit }\' "${TMPD}/SHA256SUMS.txt"); ' +
+      'if [ -z "${SUM_LINE}" ] || ! (cd "${TMPD}" && printf \'%s\\n\' "${SUM_LINE}" | sha256sum -c -); then ' +
+      'rm -rf "${TMPD}"; exit 1; fi; ' +
+      'if tar -xzf "${TMPD}/${ARCHIVE}" -C "${TMPD}"; then ' +
       'install -m 0755 "${TMPD}/pergamon-${PERGAMON_VERSION}-${TARGET}/pergamon" /usr/local/bin/pergamon; ' +
       'install -m 0755 "${TMPD}/pergamon-${PERGAMON_VERSION}-${TARGET}/pergamon-get" /usr/local/bin/pergamon-get; ' +
       'fi; rm -rf "${TMPD}"; fi';

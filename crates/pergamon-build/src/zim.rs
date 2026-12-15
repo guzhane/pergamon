@@ -17,14 +17,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use pergamon_core::error::{PergamonError, Result};
-use pergamon_core::pack::types::{DocType, MediaTier, PackMetaInput};
+use pergamon_core::pack::types::{ContentFormat, DocType, DocumentInput, MediaTier, PackMetaInput};
 use pergamon_core::pack::verify::verify_pack;
 use pergamon_core::pack::writer::PackWriter;
+use pergamon_core::taxonomy::classify_taxonomy;
 
 use crate::builder::{
-    BuildOptions, BuildStats, ingest_asset, make_html_document, slugify, unique_slug,
+    BuildOptions, BuildStats, ingest_asset, inject_heading_ids_and_extract_toc, slugify,
+    summarize_html_body, unique_slug,
 };
-use crate::distill::distill_html;
+use crate::distill::distill_html_with_data_images;
 use crate::media::{MediaDecision, classify_asset, decide_media_for_asset};
 
 const ZIM_MAGIC: u32 = 0x044D_495A;
@@ -42,6 +44,7 @@ const COMP_ZSTD: u8 = 5;
 const MAX_CACHED_CLUSTERS: usize = 64;
 const MAX_CACHE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_SINGLE_ASSET_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ZIM_CLUSTER_BYTES: usize = 64 * 1024 * 1024;
 
 /// Additional options controlling OpenZIM sharding and resumable builds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -196,6 +199,7 @@ impl ZimReader {
         &self,
         path: &Path,
         max_html: Option<usize>,
+        include_images: bool,
     ) -> Result<(Vec<ZimHtmlEntry>, HashMap<String, ZimImageEntry>)> {
         let mut ptr_reader = BufReader::new(File::open(path)?);
         ptr_reader.seek(SeekFrom::Start(self.header.url_ptr_pos))?;
@@ -238,7 +242,8 @@ impl ZimReader {
                 };
                 let mime_base = base_mime(mime_raw);
                 let is_html = mime_base.eq_ignore_ascii_case("text/html");
-                let is_image = mime_base.to_ascii_lowercase().starts_with("image/")
+                let is_image = include_images
+                    && mime_base.to_ascii_lowercase().starts_with("image/")
                     && !mime_base.eq_ignore_ascii_case("image/vnd.microsoft.icon")
                     && !mime_base.eq_ignore_ascii_case("image/x-icon");
 
@@ -291,16 +296,9 @@ impl ZimReader {
                         blob,
                         mime_idx,
                     };
-                    // Store both normalized path and bare URL (plus lowercase keys for robust lookup)
-                    image_index.entry(norm_url.clone()).or_insert(img_entry);
-                    let bare = url.trim_start_matches('/').to_owned();
-                    if bare != norm_url {
-                        image_index.entry(bare.clone()).or_insert(img_entry);
-                    }
-                    let lower = norm_url.to_ascii_lowercase();
-                    if lower != norm_url {
-                        image_index.entry(lower).or_insert(img_entry);
-                    }
+                    image_index
+                        .entry(norm_url.to_ascii_lowercase())
+                        .or_insert(img_entry);
                 }
             }
         }
@@ -345,14 +343,22 @@ impl ZimReader {
             return read_uncompressed_blob(&mut self.file, start + 1, end, extended, blob_idx);
         }
 
-        let comp_len = (end - (start + 1)) as usize;
+        let raw_comp_len = end - (start + 1);
+        let comp_len = usize::try_from(raw_comp_len).map_err(|_| {
+            PergamonError::InvalidPack(format!(
+                "ZIM cluster {cluster_idx} compressed size {raw_comp_len} overflows usize"
+            ))
+        })?;
+        if comp_len > MAX_ZIM_CLUSTER_BYTES {
+            return Err(PergamonError::InvalidPack(format!(
+                "ZIM cluster {cluster_idx} compressed size {comp_len} B exceeds max {MAX_ZIM_CLUSTER_BYTES} B"
+            )));
+        }
         let mut comp_buf = vec![0u8; comp_len];
         self.file.read_exact(&mut comp_buf)?;
 
         let payload = match compression {
-            COMP_ZSTD => zstd::stream::decode_all(comp_buf.as_slice()).map_err(|err| {
-                PergamonError::Compression(format!("ZIM Zstd cluster {cluster_idx}: {err}"))
-            })?,
+            COMP_ZSTD => decompress_zstd_capped(&comp_buf, cluster_idx, MAX_ZIM_CLUSTER_BYTES)?,
             COMP_LZMA2 => decompress_lzma2_via_xz(&comp_buf, cluster_idx)?,
             other => {
                 return Err(PergamonError::UnsupportedVersion(format!(
@@ -407,7 +413,9 @@ pub fn build_zim_packs_sharded(
         "scanning OpenZIM directory"
     );
 
-    let (html_entries, image_index) = reader.scan_directory(zim_path, options.max_documents)?;
+    let include_images = options.media_tier != MediaTier::Text;
+    let (html_entries, image_index) =
+        reader.scan_directory(zim_path, options.max_documents, include_images)?;
     tracing::info!(
         html_docs = html_entries.len(),
         image_keys = image_index.len(),
@@ -509,15 +517,15 @@ fn build_one_zim_shard(
             continue;
         };
         let raw_html = String::from_utf8_lossy(&raw_bytes);
-        let pre_distilled = distill_html(&raw_html);
-        if pre_distilled.plain_text.trim().is_empty() {
+        let distilled = distill_html_with_data_images(&raw_html, options.media_tier != MediaTier::Text);
+        if distilled.plain_text.trim().is_empty() {
             skipped_files += 1;
             continue;
         }
 
         let doc_dir = parent_dir_slash(&entry.url);
         let (rewritten_html, stored_delta, dropped_delta) = rewrite_zim_html_images(
-            &pre_distilled.html,
+            &distilled.html,
             &doc_dir,
             &pack_id,
             options.media_tier,
@@ -537,20 +545,48 @@ fn build_one_zim_shard(
         })
         .to_string();
 
-        let doc = make_html_document(
-            slug,
-            None,
-            DocType::Article,
-            entry.title.clone(),
-            None,
-            None,
-            None,
-            &language,
-            &rewritten_html,
+        let (html, toc) = inject_heading_ids_and_extract_toc(&rewritten_html);
+        let toc_json = if toc.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&toc).ok()
+        };
+        let summary = summarize_html_body(&html, &entry.title, 240);
+
+        let mut taxonomy = Vec::new();
+        for taxon in &options.default_taxonomy {
+            if !taxonomy.contains(taxon) {
+                taxonomy.push(taxon.clone());
+            }
+        }
+        for taxon in classify_taxonomy(
+            &entry.title,
             &[entry.title.as_str()],
-            &options.default_taxonomy,
-            Some(metadata_json),
-        );
+            &distilled.plain_text,
+        ) {
+            if !taxonomy.contains(&taxon) {
+                taxonomy.push(taxon);
+            }
+        }
+
+        let doc = DocumentInput {
+            slug,
+            parent_slug: None,
+            doc_type: DocType::Article,
+            title: entry.title.clone(),
+            subtitle: None,
+            author: None,
+            published_year: None,
+            language: language.clone(),
+            summary,
+            content_format: ContentFormat::Html,
+            body: html.into_bytes(),
+            plain_text: distilled.plain_text,
+            toc_json,
+            metadata_json: Some(metadata_json),
+            word_count: distilled.word_count,
+            taxonomy,
+        };
         writer.add_document(doc);
     }
 
@@ -722,11 +758,12 @@ fn resolve_zim_image(
     }
 
     for cand in candidates {
-        if let Some(&entry) = image_index.get(&cand) {
-            return Some((cand, entry));
-        }
-        let lower = cand.to_ascii_lowercase();
-        if let Some(&entry) = image_index.get(&lower) {
+        let lookup = if cand.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(cand.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(cand.as_str())
+        };
+        if let Some(&entry) = image_index.get(lookup.as_ref()) {
             return Some((cand, entry));
         }
     }
@@ -760,9 +797,23 @@ fn read_cluster_table(
     cluster_count: u32,
     file_len: u64,
 ) -> Result<(Vec<u64>, Vec<u64>)> {
+    let byte_len_u64 = u64::from(cluster_count)
+        .checked_mul(8)
+        .ok_or_else(|| PergamonError::InvalidPack("ZIM cluster table size overflow".to_owned()))?;
+    let table_end = cluster_ptr_pos
+        .checked_add(byte_len_u64)
+        .ok_or_else(|| PergamonError::InvalidPack("ZIM cluster table offset overflow".to_owned()))?;
+    if table_end > file_len {
+        return Err(PergamonError::InvalidPack(format!(
+            "ZIM cluster table ({cluster_count} entries at {cluster_ptr_pos}) exceeds file length {file_len}"
+        )));
+    }
+    let byte_len = usize::try_from(byte_len_u64).map_err(|_| {
+        PergamonError::InvalidPack("ZIM cluster table size exceeds addressable memory".to_owned())
+    })?;
     let count = cluster_count as usize;
     file.seek(SeekFrom::Start(cluster_ptr_pos))?;
-    let mut raw = vec![0u8; count * 8];
+    let mut raw = vec![0u8; byte_len];
     file.read_exact(&mut raw)?;
 
     let mut offsets = Vec::with_capacity(count);
@@ -858,7 +909,32 @@ fn slice_blob_from_cluster(payload: &[u8], extended: bool, blob_idx: u32) -> Res
     Ok(payload[start..end].to_vec())
 }
 
+fn decompress_zstd_capped(comp_buf: &[u8], cluster_idx: u32, max_bytes: usize) -> Result<Vec<u8>> {
+    let decoder = zstd::stream::Decoder::new(comp_buf).map_err(|err| {
+        PergamonError::Compression(format!("ZIM Zstd cluster {cluster_idx}: {err}"))
+    })?;
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut out = Vec::new();
+    decoder.take(limit).read_to_end(&mut out).map_err(|err| {
+        PergamonError::Compression(format!("ZIM Zstd cluster {cluster_idx}: {err}"))
+    })?;
+    if out.len() > max_bytes {
+        return Err(PergamonError::Compression(format!(
+            "ZIM Zstd cluster {cluster_idx} exceeded max decompressed size ({max_bytes} B)"
+        )));
+    }
+    Ok(out)
+}
+
 fn decompress_lzma2_via_xz(comp_buf: &[u8], cluster_idx: u32) -> Result<Vec<u8>> {
+    decompress_lzma2_via_xz_capped(comp_buf, cluster_idx, MAX_ZIM_CLUSTER_BYTES)
+}
+
+fn decompress_lzma2_via_xz_capped(
+    comp_buf: &[u8],
+    cluster_idx: u32,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
     let mut child = Command::new("xz")
         .args(["-dc"])
         .stdin(Stdio::piped())
@@ -870,17 +946,61 @@ fn decompress_lzma2_via_xz(comp_buf: &[u8], cluster_idx: u32) -> Result<Vec<u8>>
                 "ZIM LZMA2 cluster {cluster_idx} requires `xz` on PATH: {err}"
             ))
         })?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(comp_buf);
-    }
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(PergamonError::Compression(format!(
-            "xz -dc failed for ZIM cluster {cluster_idx}: {stderr}"
-        )));
-    }
-    Ok(output.stdout)
+
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take().ok_or_else(|| {
+        PergamonError::Compression(format!("xz missing stdout for ZIM cluster {cluster_idx}"))
+    })?;
+    let stderr = child.stderr.take();
+
+    std::thread::scope(|s| {
+        let write_handle = s.spawn(move || {
+            if let Some(mut stdin) = stdin {
+                let _ = stdin.write_all(comp_buf);
+            }
+        });
+        let stderr_handle = s.spawn(move || -> Vec<u8> {
+            let mut err_buf = Vec::new();
+            if let Some(stderr) = stderr {
+                let _ = stderr.take(8192).read_to_end(&mut err_buf);
+            }
+            err_buf
+        });
+
+        let mut out = Vec::new();
+        let limit = (max_bytes as u64).saturating_add(1);
+        let read_res = stdout.take(limit).read_to_end(&mut out);
+
+        if out.len() > max_bytes {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = write_handle.join();
+            let _ = stderr_handle.join();
+            return Err(PergamonError::Compression(format!(
+                "ZIM LZMA2 cluster {cluster_idx} exceeded max decompressed size ({max_bytes} B)"
+            )));
+        }
+
+        if let Err(err) = read_res {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = write_handle.join();
+            let _ = stderr_handle.join();
+            return Err(err.into());
+        }
+
+        let status = child.wait()?;
+        let _ = write_handle.join();
+        let err_bytes = stderr_handle.join().unwrap_or_default();
+
+        if !status.success() {
+            let stderr_text = String::from_utf8_lossy(&err_bytes);
+            return Err(PergamonError::Compression(format!(
+                "xz -dc failed for ZIM cluster {cluster_idx}: {stderr_text}"
+            )));
+        }
+        Ok(out)
+    })
 }
 
 fn read_c_string<R: Read>(reader: &mut R) -> Result<String> {
@@ -1408,6 +1528,156 @@ mod tests {
         .expect("resume build");
         assert_eq!(report2.packs.len(), 0);
         assert_eq!(report2.shards_skipped, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_cluster_table_rejects_overflow_and_oob() {
+        let dir = temp_dir("cluster-table-bounds");
+        let file_path = dir.join("dummy.zim");
+        std::fs::write(&file_path, [0u8; 64]).expect("write dummy");
+        let mut file = File::open(&file_path).expect("open dummy");
+
+        // Out-of-bounds: cluster_count * 8 exceeds file_len (64)
+        let oob = read_cluster_table(&mut file, 16, 10, 64);
+        assert!(oob.is_err());
+
+        // Offset + byte_len overflow u64
+        let overflow = read_cluster_table(&mut file, u64::MAX - 4, 1, 64);
+        assert!(overflow.is_err());
+
+        // Huge cluster_count exceeding file_len
+        let huge = read_cluster_table(&mut file, 0, u32::MAX, 64);
+        assert!(huge.is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn xz_available() -> bool {
+        Command::new("xz")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn compress_with_xz(raw: &[u8]) -> Vec<u8> {
+        let mut child = Command::new("xz")
+            .args(["-c"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn xz -c");
+        let mut stdin = child.stdin.take().expect("stdin");
+        let raw_owned = raw.to_vec();
+        let writer = std::thread::spawn(move || {
+            stdin.write_all(&raw_owned).expect("write xz stdin");
+        });
+        let output = child.wait_with_output().expect("wait xz");
+        writer.join().expect("join writer");
+        assert!(output.status.success(), "xz -c failed");
+        output.stdout
+    }
+
+    #[test]
+    fn decompress_lzma2_via_xz_large_payload_no_deadlock() {
+        if !xz_available() {
+            return;
+        }
+        // Generate >128 KiB of incompressible pseudo-random data so BOTH compressed
+        // input and decompressed output exceed the ~64 KiB OS pipe buffer.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut raw = vec![0u8; 192 * 1024];
+        for chunk in raw.chunks_exact_mut(8) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            chunk.copy_from_slice(&state.to_le_bytes());
+        }
+
+        let comp = compress_with_xz(&raw);
+        assert!(
+            comp.len() > 64 * 1024,
+            "expected compressed payload > 64 KiB, got {}",
+            comp.len()
+        );
+
+        let decompressed = decompress_lzma2_via_xz(&comp, 0).expect("decompress >128 KiB");
+        assert_eq!(decompressed, raw);
+    }
+
+    #[test]
+    fn cluster_decompression_rejects_payloads_exceeding_cap() {
+        let raw = vec![b'A'; 4096];
+        let zstd_comp = zstd::bulk::compress(&raw, 3).expect("zstd compress");
+
+        assert!(decompress_zstd_capped(&zstd_comp, 0, 4096).is_ok());
+        let zstd_err = decompress_zstd_capped(&zstd_comp, 0, 1024);
+        assert!(zstd_err.is_err());
+
+        if xz_available() {
+            let xz_comp = compress_with_xz(&raw);
+            assert!(decompress_lzma2_via_xz_capped(&xz_comp, 0, 4096).is_ok());
+            let xz_err = decompress_lzma2_via_xz_capped(&xz_comp, 0, 1024);
+            assert!(xz_err.is_err());
+        }
+    }
+
+    #[test]
+    fn media_tier_text_strips_inline_data_uris_and_skips_image_index() {
+        let dir = temp_dir("text-tier");
+        let zim_path = dir.join("text.zim");
+        let out_path = dir.join("text.perg");
+
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg'><circle r='5'/></svg>".to_vec();
+        let html = br#"<!doctype html><html><body>
+            <h1>Botany Field Guide</h1>
+            <p>Leaf venation and bark patterns.</p>
+            <img src="data:image/png;base64,iVBORw0KGgo=" alt="Inline leaf">
+            <img src="../I/leaf_diagram.svg" alt="Leaf diagram">
+        </body></html>"#
+            .to_vec();
+
+        write_synthetic_zim(
+            &zim_path,
+            &["text/html; charset=UTF-8", "image/svg+xml"],
+            &[
+                (0, b'C', "A/Botany", "Botany Field Guide", html),
+                (1, b'C', "I/leaf_diagram.svg", "", svg),
+            ],
+        );
+
+        // scan_directory with include_images=false must skip populating image_index
+        let zim_reader = ZimReader::open(&zim_path).expect("open zim");
+        let (html_entries, image_index) = zim_reader
+            .scan_directory(&zim_path, None, false)
+            .expect("scan without images");
+        assert_eq!(html_entries.len(), 1);
+        assert!(image_index.is_empty());
+
+        let stats = build_zim_pack(
+            &zim_path,
+            &out_path,
+            base_meta("wiki-text"),
+            BuildOptions {
+                media_tier: MediaTier::Text,
+                ..BuildOptions::default()
+            },
+        )
+        .expect("build text tier");
+
+        assert_eq!(stats.meta.media_tier, MediaTier::Text);
+        assert_eq!(stats.blobs_stored, 0);
+        assert!(verify_pack(&out_path).expect("verify").is_ok());
+
+        let reader = PackReader::open(&out_path, 1024, 2).expect("open pack");
+        let doc = reader.get_document_by_slug("a-botany").expect("get doc");
+        let body = String::from_utf8(reader.read_document_body(&doc).expect("body")).expect("utf8");
+        assert!(!body.contains("data:image/"));
+        assert!(!body.contains("/asset/"));
+        assert!(body.contains("[Leaf diagram]"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

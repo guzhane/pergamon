@@ -62,6 +62,9 @@ const PDF_STREAM_DICT_LOOKBACK: usize = 4096;
 /// Maximum decompressed bytes read from a single `/FlateDecode` PDF content stream (2 MiB).
 const MAX_PDF_DECOMPRESSED_STREAM_BYTES: usize = 2 * 1024 * 1024;
 
+/// Maximum cumulative decompressed bytes across all `/FlateDecode` streams in a single PDF (8 MiB).
+const MAX_PDF_TOTAL_DECOMPRESSED_BYTES: usize = 8 * 1024 * 1024;
+
 /// Maximum compressed PDF stream size attempted for `/FlateDecode` decompression (4 MiB).
 const MAX_PDF_COMPRESSED_STREAM_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -247,11 +250,8 @@ impl LibraryDb {
         // private uploads never leak metadata or block another user's public upload.
         if let Some(existing) =
             self.find_upload_by_dedup_key(&blake3_hex, is_public, owner_norm.as_deref())?
+            && uploads_dir.join(&blake3_hex).exists()
         {
-            let blob_path = uploads_dir.join(&blake3_hex);
-            if !blob_path.exists() {
-                promote_staged_blob_atomic(uploads_dir, staged_file, &blake3_hex)?;
-            }
             return Ok(existing);
         }
 
@@ -267,11 +267,15 @@ impl LibraryDb {
         let (extracted_text, body_html) =
             extract_upload_content_from_path(&clean_filename, &mime_type, staged_file)?;
 
-        // Promote raw blob atomically into `uploads_dir/<blake3_hex>` if not already on disk.
+        // Stage raw blob to a temp file in `uploads_dir` outside the DB lock, then promote
+        // atomically inside `self.conn()` before `tx.commit()` to prevent creation/deletion TOCTOU.
         let final_blob_path = uploads_dir.join(&blake3_hex);
-        if !final_blob_path.exists() {
-            promote_staged_blob_atomic(uploads_dir, staged_file, &blake3_hex)?;
-        }
+        let staged_tmp_path = if !final_blob_path.exists() {
+            Some(stage_blob_temp_file(uploads_dir, staged_file, &blake3_hex)?)
+        } else {
+            None
+        };
+        let _tmp_cleanup = StagedTempCleanup(staged_tmp_path.clone());
 
         let upload_id = uuidv7();
         let created_at = utc_now_iso8601();
@@ -285,6 +289,15 @@ impl LibraryDb {
 
         let mut conn = self.conn();
         let tx = write_tx(&mut conn)?;
+
+        // Promote (or verify) the content-addressed blob while holding `self.conn()`.
+        if !final_blob_path.exists() {
+            if let Some(ref tmp_path) = staged_tmp_path {
+                fs::rename(tmp_path, &final_blob_path)?;
+            } else {
+                promote_staged_blob_atomic(uploads_dir, staged_file, &blake3_hex)?;
+            }
+        }
 
         // Re-check deduplication inside IMMEDIATE transaction to handle concurrent identical uploads.
         if let Some(existing) =
@@ -451,8 +464,8 @@ impl LibraryDb {
             return Ok(false);
         }
 
+        let mut conn = self.conn();
         let (deleted_hash, remaining_refs) = {
-            let mut conn = self.conn();
             let tx = write_tx(&mut conn)?;
 
             let blake3_hex: Option<String> = tx
@@ -492,6 +505,7 @@ impl LibraryDb {
                 return Err(PergamonError::Io(err));
             }
         }
+        drop(conn);
 
         Ok(true)
     }
@@ -511,8 +525,8 @@ impl LibraryDb {
         }
         let viewer = viewer_profile_id.map(str::trim).filter(|s| !s.is_empty());
 
+        let mut conn = self.conn();
         let (deleted_hash, remaining_refs) = {
-            let mut conn = self.conn();
             let tx = write_tx(&mut conn)?;
 
             let row: Option<(String, i64, Option<String>)> = tx
@@ -562,6 +576,7 @@ impl LibraryDb {
                 return Err(PergamonError::Io(err));
             }
         }
+        drop(conn);
 
         Ok(true)
     }
@@ -654,17 +669,22 @@ fn stream_hash_and_sniff_head(path: &Path) -> Result<(u64, String, Vec<u8>)> {
     Ok((total, hasher.finalize().to_hex().to_string(), head))
 }
 
-fn promote_staged_blob_atomic(
+struct StagedTempCleanup(Option<PathBuf>);
+
+impl Drop for StagedTempCleanup {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn stage_blob_temp_file(
     uploads_dir: &Path,
     staged_file: &Path,
     blake3_hex: &str,
-) -> Result<()> {
+) -> Result<PathBuf> {
     fs::create_dir_all(uploads_dir)?;
-
-    let final_path = uploads_dir.join(blake3_hex);
-    if final_path.exists() {
-        return Ok(());
-    }
     let tmp_path = uploads_dir.join(format!(".tmp-{blake3_hex}-{}", uuidv7()));
 
     let write_res = (|| -> std::io::Result<()> {
@@ -679,11 +699,27 @@ fn promote_staged_blob_atomic(
             dst.write_all(&buf[..n])?;
         }
         dst.sync_all()?;
-        fs::rename(&tmp_path, &final_path)?;
         Ok(())
     })();
 
     if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(PergamonError::Io(err));
+    }
+    Ok(tmp_path)
+}
+
+fn promote_staged_blob_atomic(
+    uploads_dir: &Path,
+    staged_file: &Path,
+    blake3_hex: &str,
+) -> Result<()> {
+    let final_path = uploads_dir.join(blake3_hex);
+    if final_path.exists() {
+        return Ok(());
+    }
+    let tmp_path = stage_blob_temp_file(uploads_dir, staged_file, blake3_hex)?;
+    if let Err(err) = fs::rename(&tmp_path, &final_path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(PergamonError::Io(err));
     }
@@ -1218,7 +1254,13 @@ enum PdfStreamKind {
 fn extract_pdf(bytes: &[u8]) -> (String, String) {
     let mut extracted = String::new();
     let mut token_scan_budget = MAX_PDF_TOKEN_SCAN_BUDGET;
-    extract_pdf_bytes_into(bytes, &mut extracted, &mut token_scan_budget);
+    let mut decompressed_budget = MAX_PDF_TOTAL_DECOMPRESSED_BYTES;
+    extract_pdf_bytes_into(
+        bytes,
+        &mut extracted,
+        &mut token_scan_budget,
+        &mut decompressed_budget,
+    );
     finalize_pdf_extraction(&extracted)
 }
 
@@ -1245,6 +1287,7 @@ fn extract_pdf_reader<R: Read + Seek>(mut reader: R) -> (String, String) {
 
     let mut extracted = String::new();
     let mut token_scan_budget = MAX_PDF_TOKEN_SCAN_BUDGET;
+    let mut decompressed_budget = MAX_PDF_TOTAL_DECOMPRESSED_BYTES;
     let mut file_offset: u64 = 0;
 
     while file_offset < file_len
@@ -1307,7 +1350,10 @@ fn extract_pdf_reader<R: Read + Seek>(mut reader: R) -> (String, String) {
                     match stream_kind {
                         PdfStreamKind::Skip => {}
                         PdfStreamKind::FlateDecode => {
-                            if stream_len > 0 && stream_len <= MAX_PDF_COMPRESSED_STREAM_BYTES {
+                            if decompressed_budget > 0
+                                && stream_len > 0
+                                && stream_len <= MAX_PDF_COMPRESSED_STREAM_BYTES
+                            {
                                 let mut raw_stream = Vec::with_capacity(stream_len as usize);
                                 if reader.seek(SeekFrom::Start(abs_data_start)).is_ok()
                                     && reader
@@ -1315,8 +1361,11 @@ fn extract_pdf_reader<R: Read + Seek>(mut reader: R) -> (String, String) {
                                         .take(stream_len)
                                         .read_to_end(&mut raw_stream)
                                         .is_ok()
-                                    && let Some(decompressed) = decompress_flate_stream(&raw_stream)
+                                    && let Some(decompressed) =
+                                        decompress_flate_stream(&raw_stream, decompressed_budget)
                                 {
+                                    decompressed_budget =
+                                        decompressed_budget.saturating_sub(decompressed.len());
                                     parse_pdf_content_stream(
                                         &decompressed,
                                         &mut extracted,
@@ -1402,7 +1451,12 @@ fn find_subslice_in_file<R: Read + Seek>(
     None
 }
 
-fn extract_pdf_bytes_into(bytes: &[u8], extracted: &mut String, token_scan_budget: &mut usize) {
+fn extract_pdf_bytes_into(
+    bytes: &[u8],
+    extracted: &mut String,
+    token_scan_budget: &mut usize,
+    decompressed_budget: &mut usize,
+) {
     let mut pos = 0usize;
     let len = bytes.len();
 
@@ -1420,9 +1474,13 @@ fn extract_pdf_bytes_into(bytes: &[u8], extracted: &mut String, token_scan_budge
                     PdfStreamKind::Skip => {}
                     PdfStreamKind::FlateDecode => {
                         let stream_slice = &bytes[data_start..end_pos];
-                        if (stream_slice.len() as u64) <= MAX_PDF_COMPRESSED_STREAM_BYTES
-                            && let Some(decompressed) = decompress_flate_stream(stream_slice)
+                        if *decompressed_budget > 0
+                            && (stream_slice.len() as u64) <= MAX_PDF_COMPRESSED_STREAM_BYTES
+                            && let Some(decompressed) =
+                                decompress_flate_stream(stream_slice, *decompressed_budget)
                         {
+                            *decompressed_budget =
+                                decompressed_budget.saturating_sub(decompressed.len());
                             parse_pdf_content_stream(&decompressed, extracted, token_scan_budget);
                         }
                     }
@@ -1468,6 +1526,7 @@ fn step_pdf_token(
                 }
                 return next_pos;
             }
+            *token_scan_budget = token_scan_budget.saturating_sub(1);
             pos + 1
         }
         b'[' => {
@@ -1479,6 +1538,7 @@ fn step_pdf_token(
                 }
                 return next_pos;
             }
+            *token_scan_budget = token_scan_budget.saturating_sub(1);
             pos + 1
         }
         b'<' if pos + 1 < len && bytes[pos + 1] != b'<' => {
@@ -1490,6 +1550,7 @@ fn step_pdf_token(
                 }
                 return next_pos;
             }
+            *token_scan_budget = token_scan_budget.saturating_sub(1);
             pos + 1
         }
         b'T' if matches_operator_at(bytes, pos, b"T*")
@@ -1499,15 +1560,20 @@ fn step_pdf_token(
             if !extracted.is_empty() && !extracted.ends_with('\n') {
                 let _ = push_bounded(extracted, "\n", MAX_EXTRACTED_TEXT_BYTES);
             }
+            *token_scan_budget = token_scan_budget.saturating_sub(2);
             pos + 2
         }
         b'E' if matches_operator_at(bytes, pos, b"ET") => {
             if !extracted.is_empty() && !extracted.ends_with('\n') {
                 let _ = push_bounded(extracted, "\n", MAX_EXTRACTED_TEXT_BYTES);
             }
+            *token_scan_budget = token_scan_budget.saturating_sub(2);
             pos + 2
         }
-        _ => pos + 1,
+        _ => {
+            *token_scan_budget = token_scan_budget.saturating_sub(1);
+            pos + 1
+        }
     }
 }
 
@@ -1671,12 +1737,12 @@ fn has_pdf_key_name_value(dict: &[u8], key: &[u8], value: &[u8]) -> bool {
 }
 
 /// Decompresses a `/FlateDecode` PDF stream using `flate2::read::ZlibDecoder` capped at
-/// `2 MiB`, falling back to raw `DeflateDecoder` if the zlib header fails.
-fn decompress_flate_stream(raw: &[u8]) -> Option<Vec<u8>> {
-    if raw.is_empty() {
+/// `min(2 MiB, remaining_budget)`, falling back to raw `DeflateDecoder` if the zlib header fails.
+fn decompress_flate_stream(raw: &[u8], remaining_budget: usize) -> Option<Vec<u8>> {
+    if raw.is_empty() || remaining_budget == 0 {
         return None;
     }
-    let cap = MAX_PDF_DECOMPRESSED_STREAM_BYTES as u64;
+    let cap = MAX_PDF_DECOMPRESSED_STREAM_BYTES.min(remaining_budget) as u64;
 
     let mut zlib_out = Vec::new();
     let mut zlib = ZlibDecoder::new(raw).take(cap);
@@ -2940,6 +3006,58 @@ mod tests {
         assert!(
             !dir.path.join(&bob_pub.blake3_hex).exists(),
             "disk blob must be deleted once reference count hits 0"
+        );
+    }
+
+    #[test]
+    fn pdf_cumulative_flate_budget_and_non_token_scan_budget_are_enforced() {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+
+        // 1. Cumulative /FlateDecode budget: 5 streams of 2 MiB each = 10 MiB > 8 MiB cap.
+        //    Only the first 4 streams (8 MiB) should decompress; the 5th stream's text is skipped.
+        let mut big_payload = b"BT (keep) Tj ".to_vec();
+        big_payload.resize(MAX_PDF_DECOMPRESSED_STREAM_BYTES, b' ');
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&big_payload).expect("compress 2MiB");
+        let compressed_2mb = enc.finish().expect("finish 2MiB");
+
+        let mut fifth_enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        fifth_enc
+            .write_all(b"BT (SENTINEL_FIFTH_STREAM) Tj ET")
+            .expect("compress 5th");
+        let compressed_fifth = fifth_enc.finish().expect("finish 5th");
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        for _ in 0..4 {
+            pdf.extend_from_slice(b"<< /Filter /FlateDecode >>\nstream\n");
+            pdf.extend_from_slice(&compressed_2mb);
+            pdf.extend_from_slice(b"\nendstream\n");
+        }
+        pdf.extend_from_slice(b"<< /Filter /FlateDecode >>\nstream\n");
+        pdf.extend_from_slice(&compressed_fifth);
+        pdf.extend_from_slice(b"\nendstream\n");
+
+        let (text, _) = extract_pdf(&pdf);
+        assert!(text.contains("keep"));
+        assert!(
+            !text.contains("SENTINEL_FIFTH_STREAM"),
+            "5th /FlateDecode stream must be skipped once 8 MiB cumulative budget is exhausted"
+        );
+
+        // 2. Non-token scan budget: `step_pdf_token` decrements `token_scan_budget` on `_ =>`.
+        let mut out = String::new();
+        let mut budget = 3usize;
+        let junk = b"abc(hello) Tj";
+        let mut pos = 0usize;
+        while pos < junk.len() && budget > 0 {
+            pos = step_pdf_token(junk, pos, &mut out, &mut budget);
+        }
+        assert_eq!(budget, 0);
+        assert!(
+            out.is_empty(),
+            "budget must exhaust on non-token bytes before reaching (hello)"
         );
     }
 }

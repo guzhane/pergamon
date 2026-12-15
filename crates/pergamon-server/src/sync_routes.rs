@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -32,6 +33,9 @@ const MULTIPART_OVERHEAD_BYTES: usize = 1024 * 1024;
 
 /// Streaming chunk size (64 KiB) for `.perg-delta` export responses.
 const EXPORT_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Per-chunk / per-field network read timeout while staging sync delta uploads (Slowloris defense).
+const MULTIPART_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Default, Deserialize)]
 struct SyncExportQuery {
@@ -243,11 +247,6 @@ async fn sync_import_handler(
     headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Response {
-    let _permit = match gate {
-        Some(Extension(g)) => g.acquire().await,
-        None => None,
-    };
-
     let theme = theme_from_headers(&headers);
     let data_dir = state.config.storage.data_dir.clone();
     if let Err(err) = tokio::fs::create_dir_all(&data_dir).await {
@@ -266,22 +265,32 @@ async fn sync_import_handler(
     let mut saw_file_field = false;
 
     loop {
-        let next_field = match multipart.next_field().await {
-            Ok(Some(field)) => field,
-            Ok(None) => break,
-            Err(err) => {
-                let status = err.status();
-                let msg = if status == StatusCode::PAYLOAD_TOO_LARGE {
-                    format!(
-                        "Sync bundle exceeds the maximum allowed size of {} MiB.",
-                        MAX_SYNC_IMPORT_BYTES / (1024 * 1024)
-                    )
-                } else {
-                    "Could not read multipart .perg-delta upload form. Please try again.".to_owned()
-                };
-                return render_sync_notice(theme, status, "Sync Import Failed", &msg);
-            }
-        };
+        let next_field =
+            match tokio::time::timeout(MULTIPART_CHUNK_TIMEOUT, multipart.next_field()).await {
+                Ok(Ok(Some(field))) => field,
+                Ok(Ok(None)) => break,
+                Ok(Err(err)) => {
+                    let status = err.status();
+                    let msg = if status == StatusCode::PAYLOAD_TOO_LARGE {
+                        format!(
+                            "Sync bundle exceeds the maximum allowed size of {} MiB.",
+                            MAX_SYNC_IMPORT_BYTES / (1024 * 1024)
+                        )
+                    } else {
+                        "Could not read multipart .perg-delta upload form. Please try again."
+                            .to_owned()
+                    };
+                    return render_sync_notice(theme, status, "Sync Import Failed", &msg);
+                }
+                Err(_) => {
+                    return render_sync_notice(
+                        theme,
+                        StatusCode::REQUEST_TIMEOUT,
+                        "Sync Import Timed Out",
+                        "Upload timed out while waiting for .perg-delta form data.",
+                    );
+                }
+            };
 
         let field_name = next_field.name().unwrap_or("");
         if field_name != "file" && field_name != "bundle" {
@@ -312,8 +321,8 @@ async fn sync_import_handler(
 
         let mut field = next_field;
         loop {
-            match field.chunk().await {
-                Ok(Some(chunk)) => {
+            match tokio::time::timeout(MULTIPART_CHUNK_TIMEOUT, field.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
                     if written_bytes.saturating_add(chunk.len()) > MAX_SYNC_IMPORT_BYTES {
                         return render_sync_notice(
                             theme,
@@ -336,8 +345,8 @@ async fn sync_import_handler(
                     }
                     written_bytes = written_bytes.saturating_add(chunk.len());
                 }
-                Ok(None) => break,
-                Err(err) => {
+                Ok(Ok(None)) => break,
+                Ok(Err(err)) => {
                     let status = err.status();
                     let msg = if status == StatusCode::PAYLOAD_TOO_LARGE {
                         format!(
@@ -348,6 +357,14 @@ async fn sync_import_handler(
                         "Failed while reading uploaded .perg-delta bytes.".to_owned()
                     };
                     return render_sync_notice(theme, status, "Sync Import Failed", &msg);
+                }
+                Err(_) => {
+                    return render_sync_notice(
+                        theme,
+                        StatusCode::REQUEST_TIMEOUT,
+                        "Sync Import Timed Out",
+                        "Upload timed out while waiting for .perg-delta bytes.",
+                    );
                 }
             }
         }
@@ -371,6 +388,12 @@ async fn sync_import_handler(
             "Please choose a non-empty .perg-delta bundle file to import.",
         );
     }
+
+    // Acquire HeavyIoGate only after the .perg-delta stream is fully staged on disk.
+    let _permit = match gate {
+        Some(Extension(g)) => g.acquire().await,
+        None => None,
+    };
 
     let library = Arc::clone(&state.library);
     let uploads_dir = state.config.storage.data_dir.join("uploads");

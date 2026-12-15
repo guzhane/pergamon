@@ -19,8 +19,9 @@ use crate::error::{PergamonError, Result};
 use crate::pack::reader::decompress_lzma2;
 use crate::pack::schema;
 use crate::pack::types::{
-    BlobEncoding, BlockCodec, MAX_BLOB_RAW_BYTES, MAX_SOLID_BLOCK_RAW_BYTES, PackMeta,
-    VerifyReport, pack_stem_path,
+    BlobEncoding, BlockCodec, MAX_BLOB_RAW_BYTES, MAX_SOLID_BLOCK_RAW_BYTES,
+    MAX_STORED_BLOB_BYTES, MAX_ZSTD_DICT_BYTES, MAX_ZSTD_DICTS_TOTAL_BYTES, PackMeta, VerifyReport,
+    load_zstd_dicts_bounded, pack_stem_path,
 };
 
 /// SQLite page-cache budget (KiB) used when opening a pack for verification.
@@ -32,10 +33,6 @@ const HASH_CHUNK_BYTES: usize = 64 * 1024;
 /// Maximum stored byte length permitted for a `solid_blocks.data` cell before materializing
 /// it from SQLite (`MAX_SOLID_BLOCK_RAW_BYTES` + 64 KiB framing headroom).
 const MAX_STORED_SOLID_BLOCK_BYTES: usize = MAX_SOLID_BLOCK_RAW_BYTES + 64 * 1024;
-
-/// Maximum stored byte length permitted for a `blobs.data` cell before materializing
-/// it from SQLite (`MAX_BLOB_RAW_BYTES` + 64 KiB framing headroom).
-const MAX_STORED_BLOB_BYTES: usize = MAX_BLOB_RAW_BYTES + 64 * 1024;
 
 /// Required `table:*` targets that must exist in `integrity_chunks` for every `.perg` v1 pack.
 pub(crate) const REQUIRED_TABLE_TARGETS: [&str; 7] = [
@@ -142,12 +139,35 @@ pub(crate) fn compute_table_digest(conn: &Connection, target: &str) -> Result<[u
             hasher.update(&[0u8]);
         }
         "table:zstd_dicts" => {
-            let mut stmt = conn.prepare("SELECT dict_id, dict FROM zstd_dicts ORDER BY dict_id")?;
-            let mut rows = stmt.query([])?;
+            let max_dict_i64 = i64::try_from(MAX_ZSTD_DICT_BYTES).unwrap_or(i64::MAX);
+            let mut stmt = conn.prepare(
+                "SELECT dict_id, LENGTH(dict),
+                        CASE WHEN LENGTH(dict) <= ?1 THEN dict ELSE NULL END
+                 FROM zstd_dicts
+                 ORDER BY dict_id",
+            )?;
+            let mut rows = stmt.query(params![max_dict_i64])?;
+            let mut total_bytes: usize = 0;
             while let Some(row) = rows.next()? {
                 hasher.update(&[1u8]);
                 let dict_id: i64 = row.get(0)?;
-                let dict: Vec<u8> = row.get(1)?;
+                let dict_len_i64: i64 = row.get(1)?;
+                let dict_opt: Option<Vec<u8>> = row.get(2)?;
+                let Some(dict) = dict_opt else {
+                    return Err(PergamonError::InvalidPack(format!(
+                        "zstd dictionary {dict_id} length {dict_len_i64} exceeds maximum allowed {MAX_ZSTD_DICT_BYTES} bytes"
+                    )));
+                };
+                total_bytes = total_bytes.checked_add(dict.len()).ok_or_else(|| {
+                    PergamonError::InvalidPack(format!(
+                        "total zstd dictionary bytes exceeds maximum allowed {MAX_ZSTD_DICTS_TOTAL_BYTES} bytes"
+                    ))
+                })?;
+                if total_bytes > MAX_ZSTD_DICTS_TOTAL_BYTES {
+                    return Err(PergamonError::InvalidPack(format!(
+                        "total zstd dictionary bytes ({total_bytes}) exceeds maximum allowed {MAX_ZSTD_DICTS_TOTAL_BYTES} bytes"
+                    )));
+                }
                 hash_i64(&mut hasher, dict_id);
                 hash_bytes(&mut hasher, &dict);
             }
@@ -381,7 +401,7 @@ pub fn verify_pack(path: &Path) -> Result<VerifyReport> {
 
     let conn = schema::open_readonly(path, VERIFY_CACHE_KB)?;
     let meta = PackMeta::read_from_conn(&conn)?;
-    let dicts = load_dicts(&conn)?;
+    let dicts = load_zstd_dicts_bounded(&conn)?;
 
     let mut report = VerifyReport {
         path: path.to_path_buf(),
@@ -413,17 +433,6 @@ pub fn verify_pack(path: &Path) -> Result<VerifyReport> {
     Ok(report)
 }
 
-fn load_dicts(conn: &Connection) -> Result<Dicts> {
-    let mut stmt = conn.prepare("SELECT dict_id, dict FROM zstd_dicts")?;
-    let mut rows = stmt.query([])?;
-    let mut dicts = HashMap::new();
-    while let Some(row) = rows.next()? {
-        let dict_id: i64 = row.get(0)?;
-        let dict: Vec<u8> = row.get(1)?;
-        dicts.insert(dict_id, dict);
-    }
-    Ok(dicts)
-}
 
 /// Checks every `solid_blocks` row and returns `(raw_size, blake3_hash)` keyed by `block_id`.
 fn verify_solid_blocks(
@@ -900,7 +909,26 @@ fn media_root_for(path: &Path) -> PathBuf {
 }
 
 fn hash_file(path: &Path) -> io::Result<blake3::Hash> {
+    let link_meta = std::fs::symlink_metadata(path)?;
+    if link_meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to follow symlink '{}'", path.display()),
+        ));
+    }
+    if !link_meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("'{}' is not a regular file", path.display()),
+        ));
+    }
     let mut file = File::open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("'{}' is not a regular file", path.display()),
+        ));
+    }
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; HASH_CHUNK_BYTES];
     loop {
@@ -1658,6 +1686,78 @@ mod tests {
         assert!(
             matches!(hash_err, PergamonError::IntegrityMismatch { .. }),
             "expected IntegrityMismatch, got {hash_err:?}"
+        );
+    }
+
+    #[test]
+    fn oversized_zstd_dicts_rejected_without_oom_in_loader_and_verify_pack() {
+        use crate::pack::types::{MAX_ZSTD_DICT_BYTES, MAX_ZSTD_DICTS_TOTAL_BYTES};
+
+        let fx = Fixture::new("oversized_dicts");
+        build_valid_pack(&fx);
+
+        // Single dict exceeding MAX_ZSTD_DICT_BYTES via ZEROBLOB.
+        {
+            let conn = Connection::open(&fx.path).expect("open rw");
+            let too_big = (MAX_ZSTD_DICT_BYTES + 1) as i64;
+            conn.execute(
+                "INSERT OR REPLACE INTO zstd_dicts (dict_id, dict) VALUES (1, ZEROBLOB(?1))",
+                params![too_big],
+            )
+            .expect("insert oversized dict");
+        }
+
+        let err = verify_pack(&fx.path).expect_err("oversized single zstd_dict must fail");
+        assert!(matches!(err, PergamonError::InvalidPack(_)), "{err:?}");
+
+        // Multiple dicts each <= MAX_ZSTD_DICT_BYTES whose sum > MAX_ZSTD_DICTS_TOTAL_BYTES.
+        let fx2 = Fixture::new("oversized_dicts_total");
+        build_valid_pack(&fx2);
+        {
+            let conn = Connection::open(&fx2.path).expect("open rw");
+            let chunk = MAX_ZSTD_DICT_BYTES as i64;
+            let count = (MAX_ZSTD_DICTS_TOTAL_BYTES / MAX_ZSTD_DICT_BYTES) + 1;
+            for i in 1..=count {
+                conn.execute(
+                    "INSERT OR REPLACE INTO zstd_dicts (dict_id, dict) VALUES (?1, ZEROBLOB(?2))",
+                    params![i as i64, chunk],
+                )
+                .expect("insert dict chunk");
+            }
+            let digest_err = compute_table_digest(&conn, "table:zstd_dicts")
+                .expect_err("compute_table_digest must reject cumulative oversized dicts");
+            assert!(
+                matches!(digest_err, PergamonError::InvalidPack(_)),
+                "{digest_err:?}"
+            );
+        }
+
+        let err2 = verify_pack(&fx2.path).expect_err("cumulative oversized zstd_dicts must fail");
+        assert!(matches!(err2, PergamonError::InvalidPack(_)), "{err2:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_pack_rejects_symlinks_in_companion_media_and_map() {
+        let fx = Fixture::new("symlink_reject");
+        build_valid_pack(&fx);
+
+        // Replace companion media file with a symlink to a real file.
+        let target_file = fx.dir.join("real_target.bin");
+        fs::write(&target_file, b"symlink-target").expect("write target");
+        let media_file = media_root_for(&fx.path).join(MEDIA_REL);
+        fs::remove_file(&media_file).expect("remove original media");
+        std::os::unix::fs::symlink(&target_file, &media_file).expect("create media symlink");
+
+        let report = verify_pack(&fx.path).expect("verify_pack returns report");
+        assert!(!report.is_ok());
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("refusing to follow symlink")),
+            "expected symlink error, got: {:?}",
+            report.errors
         );
     }
 }
