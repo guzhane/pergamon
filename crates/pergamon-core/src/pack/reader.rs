@@ -222,6 +222,48 @@ pub struct PackSearchFilter<'a> {
 /// FTS5 `AND`) so punctuation such as `C++`, `first-aid`, `foo:bar`, or unmatched quotes
 /// never triggers SQLite FTS5 syntax errors. Returns `None` if no alphanumeric tokens remain.
 #[must_use]
+/// Extracts up to 6 distinct lowercase alphanumeric search terms from an FTS5 `MATCH`
+/// expression so `execute_fts_match` can rank exact/partial title matches ahead of
+/// body-only matches before `LIMIT` — critical for compact packs built with `detail=none`
+/// where SQLite FTS5 `bm25()` returns tied scores across matching rows.
+fn extract_title_ranking_terms(match_expr: &str) -> Vec<String> {
+    let mut terms: Vec<String> = Vec::new();
+    for raw_part in match_expr.split_whitespace() {
+        let trimmed = raw_part.trim_matches(|c: char| matches!(c, '(' | ')' | '"' | '*' | ','));
+        if trimmed.is_empty()
+            || matches!(trimmed, "AND" | "OR" | "NOT" | "NEAR")
+            || trimmed.starts_with("NEAR/")
+        {
+            continue;
+        }
+        // Strip optional FTS5 column qualifier such as `title:"foo"`.
+        let value_part = match trimmed.split_once(':') {
+            Some((col, rest))
+                if matches!(
+                    col.to_ascii_lowercase().as_str(),
+                    "title" | "summary" | "body_text" | "keywords" | "author"
+                ) =>
+            {
+                rest
+            }
+            _ => trimmed,
+        };
+        for tok in value_part.split(|c: char| !c.is_alphanumeric()) {
+            let lower = tok.to_ascii_lowercase();
+            if lower.len() < 2 || matches!(lower.as_str(), "and" | "or" | "not") {
+                continue;
+            }
+            if !terms.contains(&lower) {
+                terms.push(lower);
+                if terms.len() >= 6 {
+                    return terms;
+                }
+            }
+        }
+    }
+    terms
+}
+
 pub fn sanitize_fts_query(raw: &str) -> Option<String> {
     let mut out = String::new();
     let mut count = 0usize;
@@ -542,8 +584,32 @@ impl PackReader {
             bind_values.push(Value::Text(lang.to_owned()));
         }
 
+        let title_terms = extract_title_ranking_terms(match_expr);
+        let order_expr = if title_terms.is_empty() {
+            "score ASC".to_owned()
+        } else {
+            let full_phrase = title_terms.join(" ");
+            let p_full = bind_values.len() + 1;
+            bind_values.push(Value::Text(full_phrase));
+
+            let mut expr = format!(
+                "(CASE WHEN LOWER(d.title) = ?{p_full} THEN -100.0 \
+                 WHEN INSTR(LOWER(d.title), ?{p_full}) > 0 THEN -40.0 \
+                 ELSE 0.0 END"
+            );
+            for term in &title_terms {
+                let p_term = bind_values.len() + 1;
+                bind_values.push(Value::Text(term.clone()));
+                expr.push_str(&format!(
+                    " + CASE WHEN INSTR(LOWER(d.title), ?{p_term}) > 0 THEN -15.0 ELSE 0.0 END"
+                ));
+            }
+            expr.push_str(" + score) ASC");
+            expr
+        };
+
         let limit_param = bind_values.len() + 1;
-        sql.push_str(&format!(" ORDER BY score ASC LIMIT ?{limit_param}"));
+        sql.push_str(&format!(" ORDER BY {order_expr} LIMIT ?{limit_param}"));
         bind_values.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
 
         let conn = self.lock_conn();
@@ -2519,5 +2585,59 @@ mod tests {
             .get_asset_by_path("assets/over-stored.bin")
             .expect_err("blob > MAX_STORED_BLOB_BYTES must be rejected");
         assert!(matches!(err, PergamonError::InvalidPack(_)), "{err:?}");
+    }
+
+    #[test]
+    fn fts_detail_none_ranks_exact_title_ahead_of_alphabetical_body_matches() {
+        use crate::pack::types::FtsDetail;
+
+        let guard = TempFileGuard::new("fts_detail_none_title_order");
+        let meta_input = PackMetaInput {
+            pack_id: "compact-med".to_owned(),
+            title: "Compact Medical Pack".to_owned(),
+            description: "Tests detail=none title ranking before LIMIT".to_owned(),
+            source_url: "https://example.org/med".to_owned(),
+            license: "CC0-1.0".to_owned(),
+            language: "en".to_owned(),
+            media_tier: MediaTier::Text,
+            created_at: "2026-12-16T00:00:00Z".to_owned(),
+        };
+        let config = SolidBlockConfig {
+            target_block_bytes: 4096,
+            compression_level: 3,
+            train_dict: false,
+            dict_max_bytes: 0,
+            fts_detail: FtsDetail::None,
+            ..SolidBlockConfig::default()
+        };
+
+        let mut writer =
+            PackWriter::create(&guard.path, meta_input, config).expect("create writer");
+        // Insert 15 alphabetically earlier body-only mentions before the canonical article.
+        for i in 0..15 {
+            writer.add_document(make_doc(
+                &format!("a-drug-{i:02}"),
+                &format!("Acne Drug {i:02}"),
+                "Rare adverse reactions include anaphylaxis and skin rash.",
+                &["medicine"],
+                false,
+            ));
+        }
+        writer.add_document(make_doc(
+            "anaphylaxis",
+            "Anaphylaxis",
+            "Anaphylaxis is a severe allergic reaction treated with epinephrine.",
+            &["medicine"],
+            false,
+        ));
+        writer.finish().expect("finish pack");
+
+        let reader = PackReader::open(&guard.path, 2048, 4).expect("open pack");
+        let hits = reader.search_fts("anaphylaxis", 3).expect("search");
+        assert_eq!(hits.len(), 3);
+        assert_eq!(
+            hits[0].slug, "anaphylaxis",
+            "exact title match must outrank earlier rowid body-only matches on detail=none packs"
+        );
     }
 }
