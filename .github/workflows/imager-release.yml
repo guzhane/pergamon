@@ -1,0 +1,526 @@
+name: Imager Release
+
+on:
+  push:
+    tags:
+      - "imager-v*"
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional release tag (e.g. imager-v0.1.0) to publish a GitHub Release"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build ${{ matrix.platform }} (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            rust_targets: x86_64-pc-windows-msvc
+          - platform: macos
+            os: macos-latest
+            target: universal-apple-darwin
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+          - platform: linux
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            rust_targets: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri system dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libfuse2 \
+            file \
+            wget
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: ${{ matrix.rust_targets }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/pergamon-imager/src-tauri -> target"
+          key: imager-${{ matrix.platform }}-${{ matrix.target }}
+
+      - name: Check formatting
+        working-directory: apps/pergamon-imager/src-tauri
+        run: cargo fmt --check
+
+      - name: Clippy (warnings are errors)
+        working-directory: apps/pergamon-imager/src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test
+        working-directory: apps/pergamon-imager/src-tauri
+        run: cargo test
+
+      - uses: taiki-e/install-action@cargo-binstall
+
+      - name: Install Tauri CLI v2
+        run: cargo binstall -y --locked "tauri-cli@^2"
+
+      - name: Build, optionally sign, and stage Windows installers and helper
+        if: matrix.platform == 'windows'
+        working-directory: apps/pergamon-imager/src-tauri
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sidecarDir = Join-Path $env:RUNNER_TEMP "sidecars"
+          $configPath = Join-Path $env:RUNNER_TEMP "tauri-release-config.json"
+          $pfxPath = Join-Path $env:RUNNER_TEMP "pergamon-codesign.pfx"
+          $signScript = Join-Path $env:RUNNER_TEMP "pergamon-sign.ps1"
+          $distDir = Join-Path $env:GITHUB_WORKSPACE "dist"
+          $targetDir = "target\x86_64-pc-windows-msvc\release"
+
+          New-Item -ItemType Directory -Force -Path $sidecarDir, $distDir | Out-Null
+
+          try {
+            cargo build --release --target x86_64-pc-windows-msvc --bin pergamon-imager-helper
+            if ($LASTEXITCODE -ne 0) {
+              throw "cargo build pergamon-imager-helper failed with exit code $LASTEXITCODE"
+            }
+
+            $helperSidecar = Join-Path $sidecarDir "pergamon-imager-helper-x86_64-pc-windows-msvc.exe"
+            Copy-Item "$targetDir\pergamon-imager-helper.exe" $helperSidecar
+
+            $bundleConfig = @{
+              externalBin = @((Join-Path $sidecarDir "pergamon-imager-helper"))
+            }
+
+            $hasCert = -not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE)
+            $hasPass = -not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_PASSWORD)
+            if ($hasCert -and $hasPass) {
+              $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+                Sort-Object FullName -Descending |
+                Select-Object -First 1 -ExpandProperty FullName
+              if (-not $signtool) {
+                throw "signtool.exe not found in Windows Kits"
+              }
+
+              [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE.Trim()))
+              $env:PERGAMON_SIGNTOOL = $signtool
+              $env:PERGAMON_PFX_PATH = $pfxPath
+
+              @'
+          param([Parameter(Mandatory = $true)][string]$TargetFile)
+          $ErrorActionPreference = "Stop"
+          & $env:PERGAMON_SIGNTOOL sign /f $env:PERGAMON_PFX_PATH /p $env:WINDOWS_CERTIFICATE_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $TargetFile
+          if ($LASTEXITCODE -ne 0) {
+            throw "signtool failed for $TargetFile with exit code $LASTEXITCODE"
+          }
+          '@ | Set-Content -Path $signScript -Encoding utf8
+
+              # Sign the staged helper binary so both the bundled sidecar and standalone release asset are signed.
+              & pwsh -NoProfile -NonInteractive -File $signScript $helperSidecar
+              if ($LASTEXITCODE -ne 0) {
+                throw "Failed to sign $helperSidecar with exit code $LASTEXITCODE"
+              }
+
+              $bundleConfig["windows"] = @{
+                signCommand = @{
+                  cmd  = "pwsh"
+                  args = @("-NoProfile", "-NonInteractive", "-File", $signScript, "%1")
+                }
+              }
+            } else {
+              Write-Host "WINDOWS_CERTIFICATE / WINDOWS_CERTIFICATE_PASSWORD not both configured; skipping Authenticode signing."
+            }
+
+            @{ bundle = $bundleConfig } | ConvertTo-Json -Depth 10 | Set-Content -Path $configPath -Encoding utf8
+
+            cargo tauri build --target x86_64-pc-windows-msvc --bundles nsis,msi --config $configPath
+            if ($LASTEXITCODE -ne 0) {
+              throw "cargo tauri build failed with exit code $LASTEXITCODE"
+            }
+
+            Copy-Item $helperSidecar (Join-Path $distDir "pergamon-imager-helper-x86_64-pc-windows-msvc.exe")
+
+            $nsisFiles = Get-ChildItem -Path "$targetDir\bundle\nsis" -Filter "*.exe" -File
+            $msiFiles = Get-ChildItem -Path "$targetDir\bundle\msi" -Filter "*.msi" -File
+            if ($nsisFiles.Count -eq 0 -or $msiFiles.Count -eq 0) {
+              throw "Expected both NSIS .exe and .msi installers to be generated"
+            }
+            foreach ($file in ($nsisFiles + $msiFiles)) {
+              $normalized = $file.Name -replace ' ', '-'
+              Copy-Item $file.FullName (Join-Path $distDir $normalized)
+            }
+          } finally {
+            foreach ($tmp in @($pfxPath, $signScript, $configPath)) {
+              if (Test-Path $tmp) {
+                Remove-Item -Force $tmp
+              }
+            }
+          }
+
+      - name: Build macOS universal DMG and helper (with optional signing and notarization)
+        if: matrix.platform == 'macos'
+        working-directory: apps/pergamon-imager/src-tauri
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${APPLE_CERTIFICATE:-}" || -z "${APPLE_CERTIFICATE_PASSWORD:-}" || -z "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+            echo "Apple Developer ID signing tuple incomplete; disabling macOS signing and notarization."
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+          elif [[ -z "${APPLE_ID:-}" || -z "${APPLE_PASSWORD:-}" || -z "${APPLE_TEAM_ID:-}" ]]; then
+            echo "Apple notarization tuple incomplete; signing without notarization."
+            unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+          fi
+
+          sidecar_dir="${RUNNER_TEMP}/sidecars"
+          config_file="${RUNNER_TEMP}/tauri-release-config.json"
+          trap 'rm -f "${config_file}"' EXIT
+          mkdir -p "${sidecar_dir}"
+
+          cargo build --release --target aarch64-apple-darwin --bin pergamon-imager-helper
+          cargo build --release --target x86_64-apple-darwin --bin pergamon-imager-helper
+
+          cp target/aarch64-apple-darwin/release/pergamon-imager-helper \
+            "${sidecar_dir}/pergamon-imager-helper-aarch64-apple-darwin"
+          cp target/x86_64-apple-darwin/release/pergamon-imager-helper \
+            "${sidecar_dir}/pergamon-imager-helper-x86_64-apple-darwin"
+          lipo -create \
+            target/aarch64-apple-darwin/release/pergamon-imager-helper \
+            target/x86_64-apple-darwin/release/pergamon-imager-helper \
+            -output "${sidecar_dir}/pergamon-imager-helper-universal-apple-darwin"
+          chmod +x \
+            "${sidecar_dir}/pergamon-imager-helper-aarch64-apple-darwin" \
+            "${sidecar_dir}/pergamon-imager-helper-x86_64-apple-darwin" \
+            "${sidecar_dir}/pergamon-imager-helper-universal-apple-darwin"
+
+          python3 - "${sidecar_dir}/pergamon-imager-helper" "${config_file}" <<'PY'
+          import json
+          import sys
+
+          config = {"bundle": {"externalBin": [sys.argv[1]]}}
+          with open(sys.argv[2], "w", encoding="utf-8") as fh:
+              json.dump(config, fh, indent=2)
+          PY
+
+          cargo tauri build --target universal-apple-darwin --bundles dmg --config "${config_file}"
+
+      - name: Stage macOS artifacts
+        if: matrix.platform == 'macos'
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p dist
+
+          dmg_files=(apps/pergamon-imager/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg)
+          if (( ${#dmg_files[@]} == 0 )); then
+            echo "No macOS .dmg bundle found" >&2
+            exit 1
+          fi
+          for f in "${dmg_files[@]}"; do
+            base="$(basename "${f}")"
+            cp "${f}" "dist/${base// /-}"
+          done
+
+          bundled_helper="apps/pergamon-imager/src-tauri/target/universal-apple-darwin/release/bundle/macos/Pergamon Imager.app/Contents/MacOS/pergamon-imager-helper"
+          if [[ ! -f "${bundled_helper}" ]]; then
+            echo "Expected bundled universal helper at ${bundled_helper}" >&2
+            exit 1
+          fi
+          cp "${bundled_helper}" dist/pergamon-imager-helper-universal-apple-darwin
+          chmod +x dist/pergamon-imager-helper-universal-apple-darwin
+
+      - name: Build Linux AppImage, DEB, and helper
+        if: matrix.platform == 'linux'
+        working-directory: apps/pergamon-imager/src-tauri
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          set -euo pipefail
+          sidecar_dir="${RUNNER_TEMP}/sidecars"
+          config_file="${RUNNER_TEMP}/tauri-release-config.json"
+          trap 'rm -f "${config_file}"' EXIT
+          mkdir -p "${sidecar_dir}"
+
+          cargo build --release --target x86_64-unknown-linux-gnu --bin pergamon-imager-helper
+          cp target/x86_64-unknown-linux-gnu/release/pergamon-imager-helper \
+            "${sidecar_dir}/pergamon-imager-helper-x86_64-unknown-linux-gnu"
+          chmod +x "${sidecar_dir}/pergamon-imager-helper-x86_64-unknown-linux-gnu"
+
+          python3 - "${sidecar_dir}/pergamon-imager-helper" "${config_file}" <<'PY'
+          import json
+          import sys
+
+          config = {
+              "bundle": {
+                  "externalBin": [sys.argv[1]],
+                  "linux": {
+                      "deb": {
+                          "files": {
+                              "/usr/share/polkit-1/actions/org.pergamon.imager.policy": "../packaging/linux/org.pergamon.imager.policy"
+                          }
+                      }
+                  },
+              }
+          }
+          with open(sys.argv[2], "w", encoding="utf-8") as fh:
+              json.dump(config, fh, indent=2)
+          PY
+
+          cargo tauri build --target x86_64-unknown-linux-gnu --bundles appimage,deb --config "${config_file}"
+
+      - name: Stage Linux artifacts
+        if: matrix.platform == 'linux'
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p dist
+
+          target_dir="apps/pergamon-imager/src-tauri/target/x86_64-unknown-linux-gnu/release"
+          appimages=("${target_dir}/bundle/appimage/"*.AppImage)
+          debs=("${target_dir}/bundle/deb/"*.deb)
+          if (( ${#appimages[@]} == 0 || ${#debs[@]} == 0 )); then
+            echo "Expected both .AppImage and .deb bundles" >&2
+            exit 1
+          fi
+          for f in "${appimages[@]}" "${debs[@]}"; do
+            base="$(basename "${f}")"
+            cp "${f}" "dist/${base// /-}"
+          done
+
+          cp "${target_dir}/pergamon-imager-helper" dist/pergamon-imager-helper-x86_64-unknown-linux-gnu
+          chmod +x dist/pergamon-imager-helper-x86_64-unknown-linux-gnu
+          cp apps/pergamon-imager/packaging/linux/org.pergamon.imager.policy dist/org.pergamon.imager.policy
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: imager-${{ matrix.platform }}-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: publish imager release
+    needs: [build]
+    if: >-
+      (github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/imager-v') || startsWith(github.ref, 'refs/tags/v'))) ||
+      (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve and validate release tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            tag="$(printf '%s' "${INPUT_TAG}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          else
+            tag="${REF_NAME}"
+          fi
+          if [[ ! "${tag}" =~ ^(imager-)?v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: '${tag}'" >&2
+            exit 1
+          fi
+          echo "tag_name=${tag}" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate IMAGER-SHA256SUMS.txt and IMAGER-BLAKE3SUMS.txt
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(
+            *.exe
+            *.msi
+            *.dmg
+            *.AppImage
+            *.deb
+            pergamon-imager-helper-*
+            org.pergamon.imager.policy
+          )
+          if (( ${#files[@]} == 0 )); then
+            echo "No release artifacts found in dist/" >&2
+            exit 1
+          fi
+          sha256sum "${files[@]}" > IMAGER-SHA256SUMS.txt
+          cat IMAGER-SHA256SUMS.txt
+
+          if command -v b3sum >/dev/null 2>&1; then
+            b3sum "${files[@]}" > IMAGER-BLAKE3SUMS.txt
+          else
+            python3 - "${files[@]}" > IMAGER-BLAKE3SUMS.txt <<'PY'
+          import struct
+          import sys
+
+          IV = [
+              0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+              0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+          ]
+          MSG_PERM = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+          CHUNK_START, CHUNK_END, PARENT, ROOT = 1, 2, 4, 8
+
+          def rotr(x, n):
+              return ((x >> n) | (x << (32 - n))) & 0xFFFFFFFF
+
+          def g(s, a, b, c, d, mx, my):
+              s[a] = (s[a] + s[b] + mx) & 0xFFFFFFFF
+              s[d] = rotr(s[d] ^ s[a], 16)
+              s[c] = (s[c] + s[d]) & 0xFFFFFFFF
+              s[b] = rotr(s[b] ^ s[c], 12)
+              s[a] = (s[a] + s[b] + my) & 0xFFFFFFFF
+              s[d] = rotr(s[d] ^ s[a], 8)
+              s[c] = (s[c] + s[d]) & 0xFFFFFFFF
+              s[b] = rotr(s[b] ^ s[c], 7)
+
+          def compress(cv, block, counter, block_len, flags):
+              m = list(struct.unpack("<16I", block.ljust(64, b"\x00")))
+              s = [
+                  cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+                  IV[0], IV[1], IV[2], IV[3],
+                  counter & 0xFFFFFFFF, (counter >> 32) & 0xFFFFFFFF, block_len, flags,
+              ]
+              for r in range(7):
+                  g(s, 0, 4, 8, 12, m[0], m[1]); g(s, 1, 5, 9, 13, m[2], m[3])
+                  g(s, 2, 6, 10, 14, m[4], m[5]); g(s, 3, 7, 11, 15, m[6], m[7])
+                  g(s, 0, 5, 10, 15, m[8], m[9]); g(s, 1, 6, 11, 12, m[10], m[11])
+                  g(s, 2, 7, 8, 13, m[12], m[13]); g(s, 3, 4, 9, 14, m[14], m[15])
+                  if r < 6:
+                      m = [m[i] for i in MSG_PERM]
+              return [(s[i] ^ s[i + 8]) & 0xFFFFFFFF for i in range(8)] + [
+                  (s[i + 8] ^ cv[i]) & 0xFFFFFFFF for i in range(8)
+              ]
+
+          def blake3_file(path):
+              stack = []
+              chunk_idx = 0
+              with open(path, "rb") as fh:
+                  first = fh.read(1024)
+                  if not first:
+                      out = compress(IV, b"", 0, 0, CHUNK_START | CHUNK_END | ROOT)
+                      return struct.pack("<8I", *out[:8]).hex()
+                  chunk = first
+                  while chunk:
+                      nxt = fh.read(1024)
+                      cv = list(IV)
+                      blocks = [chunk[i:i + 64] for i in range(0, len(chunk), 64)]
+                      for bi, blk in enumerate(blocks):
+                          flags = (CHUNK_START if bi == 0 else 0) | (CHUNK_END if bi == len(blocks) - 1 else 0)
+                          is_root = (not nxt) and (chunk_idx == 0) and (bi == len(blocks) - 1)
+                          if is_root:
+                              flags |= ROOT
+                          cv = compress(cv, blk, chunk_idx, len(blk), flags)[:8]
+                      total_chunks = chunk_idx + 1
+                      if not nxt and chunk_idx > 0:
+                          while len(stack) > 1:
+                              blk = struct.pack("<8I8I", *stack.pop(), *cv)
+                              cv = compress(IV, blk, 0, 64, PARENT)[:8]
+                          if stack:
+                              blk = struct.pack("<8I8I", *stack.pop(), *cv)
+                              cv = compress(IV, blk, 0, 64, PARENT | ROOT)[:8]
+                      elif nxt:
+                          while total_chunks & 1 == 0:
+                              left = stack.pop()
+                              blk = struct.pack("<8I8I", *left, *cv)
+                              cv = compress(IV, blk, 0, 64, PARENT)[:8]
+                              total_chunks >>= 1
+                          stack.append(cv)
+                      chunk_idx += 1
+                      chunk = nxt
+              return struct.pack("<8I", *cv).hex()
+
+          for path in sys.argv[1:]:
+              print(f"{blake3_file(path)}  {path}")
+          PY
+          fi
+          cat IMAGER-BLAKE3SUMS.txt
+
+      - name: Sign release checksums with Ed25519 (if configured)
+        working-directory: dist
+        env:
+          SIGNING_KEY: ${{ secrets.PERGAMON_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${SIGNING_KEY}" ]]; then
+            echo "PERGAMON_RELEASE_SIGNING_KEY not configured; skipping Ed25519 signing."
+            exit 0
+          fi
+          key_file="${RUNNER_TEMP}/pergamon-release-signing.key"
+          trap 'rm -f "${key_file}"' EXIT
+          if [[ "${SIGNING_KEY}" == *"BEGIN PRIVATE KEY"* ]]; then
+            printf '%s\n' "${SIGNING_KEY}" > "${key_file}"
+            keyform="PEM"
+          else
+            python3 - "${key_file}" <<'PY'
+          import os
+          import sys
+
+          raw = os.environ["SIGNING_KEY"].strip()
+          seed = bytes.fromhex(raw)
+          if len(seed) != 32:
+              raise SystemExit(f"Expected 32-byte hex Ed25519 seed, got {len(seed)} bytes")
+          # PKCS#8 v1 Ed25519 private key DER prefix (RFC 8410)
+          der = bytes.fromhex("302e020100300506032b657004220420") + seed
+          with open(sys.argv[1], "wb") as fh:
+              fh.write(der)
+          PY
+            keyform="DER"
+          fi
+          chmod 0600 "${key_file}"
+          for target in "IMAGER-BLAKE3SUMS.txt" "IMAGER-SHA256SUMS.txt"; do
+            if [[ -f "${target}" ]]; then
+              openssl pkeyutl -sign -inkey "${key_file}" -keyform "${keyform}" -rawin -in "${target}" -out "${target}.sig"
+            fi
+          done
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag_name }}
+          target_commitish: ${{ github.sha }}
+          files: |
+            dist/*.exe
+            dist/*.msi
+            dist/*.dmg
+            dist/*.AppImage
+            dist/*.deb
+            dist/pergamon-imager-helper-*
+            dist/org.pergamon.imager.policy
+            dist/IMAGER-SHA256SUMS.txt
+            dist/IMAGER-BLAKE3SUMS.txt
+            dist/IMAGER-SHA256SUMS.txt.sig
+            dist/IMAGER-BLAKE3SUMS.txt.sig

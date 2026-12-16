@@ -577,7 +577,7 @@ Companion specifications: [docs/IMAGER.md](./docs/IMAGER.md) and [docs/LIVE_USB.
   - Clicking a `pergamon://` link or pasting a Vault Code into the Imager reproduces the exact region, language, pack, and Keeper selections configured on the website.
   - Malformed or unknown Vault Codes show a friendly error and fall back safely to the default 256 GB preset.
 
-### `[ ]` PGM-1008 — Cross-Platform Packaging, Code Signing & Release Workflow
+### `[x]` PGM-1008 — Cross-Platform Packaging, Code Signing & Release Workflow
 - **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-1003`, `PGM-1004`
 - **Scope**: Add a GitHub Actions release matrix building signed Pergamon Imager installers for Windows (`x86_64` NSIS `.exe` / `.msi`), macOS (universal `arm64` + `x86_64` `.dmg`), and Linux (`x86_64` `.AppImage` + `.deb` with polkit policy), publishing BLAKE3 checksums and Ed25519 signatures alongside `pergamon-live.img.zst`. Wire optional Authenticode (Windows) and Apple Developer ID + notarization (macOS) secrets.
 - **Acceptance Criteria**:
