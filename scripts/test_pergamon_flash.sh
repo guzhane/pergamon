@@ -52,6 +52,80 @@ if PERGAMON_ROOT_DISK_OVERRIDE=/dev/sda \
 fi
 pass "pergamon-flash refuses root disk /dev/sda and /dev/sda1"
 
+# 3b. LUKS+btrfs root-disk rejection (/dev/mapper/root[/@] -> /dev/nvme0n1),
+#     /dev/loop1 vs /dev/loop10 non-collision, and part_path by-id symlink resolution
+MOCK_BIN="${TMP_DIR}/mock_bin"
+mkdir -p "${MOCK_BIN}"
+cat > "${MOCK_BIN}/findmnt" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  *"--mountpoint /") printf '/dev/mapper/root[/@]\n' ;;
+  *) exit 1 ;;
+esac
+EOF
+cat > "${MOCK_BIN}/lsblk" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  "-nrpo NAME,TYPE -s /dev/mapper/root")
+    printf '/dev/mapper/root crypt\n'
+    printf '/dev/nvme0n1p2 part\n'
+    printf '/dev/nvme0n1 disk\n'
+    ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "${MOCK_BIN}/findmnt" "${MOCK_BIN}/lsblk"
+
+if PATH="${MOCK_BIN}:${PATH}" \
+  PERGAMON_DEV_MODEL_OVERRIDE="NVMe SSD" \
+  PERGAMON_DEV_SIZE_OVERRIDE="1T" \
+  "${FLASH_SCRIPT}" --device /dev/nvme0n1 --image /tmp/fake.img.zst --dry-run --yes-i-know-what-i-am-doing >/dev/null 2>&1; then
+  fail "pergamon-flash must reject LUKS+btrfs backing disk /dev/nvme0n1"
+fi
+
+if PATH="${MOCK_BIN}:${PATH}" \
+  PERGAMON_DEV_MODEL_OVERRIDE="NVMe SSD" \
+  PERGAMON_DEV_SIZE_OVERRIDE="1T" \
+  "${FLASH_SCRIPT}" --device /dev/nvme0n1p2 --image /tmp/fake.img.zst --dry-run --yes-i-know-what-i-am-doing >/dev/null 2>&1; then
+  fail "pergamon-flash must reject LUKS+btrfs backing partition /dev/nvme0n1p2"
+fi
+
+PATH="${MOCK_BIN}:${PATH}" \
+PERGAMON_DEV_MODEL_OVERRIDE="USB Flash" \
+PERGAMON_DEV_SIZE_OVERRIDE="238G" \
+  "${FLASH_SCRIPT}" --device /dev/sdb --image /tmp/fake.img.zst --dry-run --yes-i-know-what-i-am-doing >/dev/null 2>&1 \
+  || fail "pergamon-flash should allow /dev/sdb when root is LUKS+btrfs on /dev/nvme0n1"
+pass "pergamon-flash rejects LUKS+btrfs root backing disk (/dev/mapper/root[/@] -> /dev/nvme0n1)"
+
+if PERGAMON_ROOT_DISK_OVERRIDE=/dev/loop1 \
+  PERGAMON_DEV_MODEL_OVERRIDE="Loop" \
+  PERGAMON_DEV_SIZE_OVERRIDE="238G" \
+  "${FLASH_SCRIPT}" --device /dev/loop1p1 --image /tmp/fake.img.zst --dry-run --yes-i-know-what-i-am-doing >/dev/null 2>&1; then
+  fail "pergamon-flash must reject /dev/loop1p1 when root disk is /dev/loop1"
+fi
+
+PERGAMON_ROOT_DISK_OVERRIDE=/dev/loop1 \
+PERGAMON_DEV_MODEL_OVERRIDE="Loop" \
+PERGAMON_DEV_SIZE_OVERRIDE="238G" \
+  "${FLASH_SCRIPT}" --device /dev/loop10 --image /tmp/fake.img.zst --dry-run --yes-i-know-what-i-am-doing >/dev/null 2>&1 \
+  || fail "pergamon-flash must NOT collide /dev/loop10 with protected /dev/loop1"
+pass "pergamon-flash distinguishes /dev/loop1 from /dev/loop10 without prefix collision"
+
+BY_ID_DIR="${TMP_DIR}/dev/disk/by-id"
+FAKE_DEV_DIR="${TMP_DIR}/dev"
+mkdir -p "${BY_ID_DIR}"
+touch "${FAKE_DEV_DIR}/sdb" "${FAKE_DEV_DIR}/nvme0n1"
+ln -sf "../../sdb" "${BY_ID_DIR}/usb-SanDisk_Extreme-0:0"
+ln -sf "../../nvme0n1" "${BY_ID_DIR}/nvme-Test_Drive-0:0"
+(
+  # shellcheck source=scripts/pergamon-flash
+  source "${FLASH_SCRIPT}"
+  [[ "$(part_path "${BY_ID_DIR}/usb-SanDisk_Extreme-0:0" 4)" == "${FAKE_DEV_DIR}/sdb4" ]] || exit 1
+  [[ "$(part_path "${BY_ID_DIR}/nvme-Test_Drive-0:0" 5)" == "${FAKE_DEV_DIR}/nvme0n1p5" ]] || exit 1
+  [[ "$(parse_size_to_bytes "238,5G")" == "256087425024" ]] || exit 1
+) || fail "part_path by-id symlink resolution or comma decimal parsing failed"
+pass "part_path resolves /dev/disk/by-id/...-0:0 symlinks and parse_size_to_bytes handles locale commas"
+
 # 4. Rejects wrong interactive confirmation string and accepts exact 'FLASH /dev/sdb 238G'
 if printf 'FLASH /dev/sdb 128G\n' | \
   PERGAMON_ROOT_DISK_OVERRIDE=/dev/sda \
@@ -100,8 +174,43 @@ flash_dry_out="$(
   "${FLASH_SCRIPT}" --device /dev/sdb --image /tmp/fake.img.zst --preset 256gb --scratch "${SCRATCH_HOST}" --country TR --lang en --dry-run --yes-i-know-what-i-am-doing 2>&1
 )"
 printf '%s\n' "${flash_dry_out}" | grep -q "download_corpus.sh" || fail "Flash dry-run missing download_corpus.sh invocation"
-printf '%s\n' "${flash_dry_out}" | grep -q "PERGAMON" || fail "Flash dry-run missing PERGAMON partition"
+printf '%s\n' "${flash_dry_out}" | grep -q "Option A, 5-partition GPT" || fail "Flash dry-run missing Option A 5-partition GPT header"
+printf '%s\n' "${flash_dry_out}" | grep -q "p4 PERGAMON.*exFAT.*0700.*EBD0A0A2" || fail "Flash dry-run missing Option A p4 PERGAMON exFAT (0700)"
+printf '%s\n' "${flash_dry_out}" | grep -q "p5 PERG-DATA.*8 GiB ext4.*8300.*0FC63DAF" || fail "Flash dry-run missing Option A p5 PERG-DATA 8 GiB ext4 (8300)"
 printf '%s\n' "${flash_dry_out}" | grep -q "pergamon verify" || fail "Flash dry-run missing pergamon verify"
+
+# 6b. Verify proportional PERG-DATA sizing across <384 GB, <768 GB, and >=768 GB
+flash_512_out="$(
+  PERGAMON_ROOT_DISK_OVERRIDE=/dev/sda \
+  PERGAMON_DEV_MODEL_OVERRIDE="USB Flash" \
+  PERGAMON_DEV_SIZE_OVERRIDE="476G" \
+  "${FLASH_SCRIPT}" --device /dev/sdb --image /tmp/fake.img.zst --dry-run --yes-i-know-what-i-am-doing 2>&1
+)"
+printf '%s\n' "${flash_512_out}" | grep -q "p5 PERG-DATA.*16 GiB ext4" || fail "512 GB stick should size PERG-DATA to 16 GiB"
+
+flash_1tb_out="$(
+  PERGAMON_ROOT_DISK_OVERRIDE=/dev/sda \
+  PERGAMON_DEV_MODEL_OVERRIDE="USB Flash" \
+  PERGAMON_DEV_SIZE_OVERRIDE="931G" \
+  "${FLASH_SCRIPT}" --device /dev/sdb --image /tmp/fake.img.zst --dry-run --yes-i-know-what-i-am-doing 2>&1
+)"
+printf '%s\n' "${flash_1tb_out}" | grep -q "p5 PERG-DATA.*32 GiB ext4" || fail "1 TB stick should size PERG-DATA to 32 GiB"
+
+# Direct unit tests for perg_data_size_gib exact boundaries
+(
+  # shellcheck source=scripts/pergamon-flash
+  source "${FLASH_SCRIPT}"
+  [[ "$(perg_data_size_gib 128000000000)" == "8" ]] || exit 1
+  [[ "$(perg_data_size_gib 256000000000)" == "8" ]] || exit 1
+  [[ "$(perg_data_size_gib 383999999999)" == "8" ]] || exit 1
+  [[ "$(perg_data_size_gib 384000000000)" == "16" ]] || exit 1
+  [[ "$(perg_data_size_gib 512000000000)" == "16" ]] || exit 1
+  [[ "$(perg_data_size_gib 767999999999)" == "16" ]] || exit 1
+  [[ "$(perg_data_size_gib 768000000000)" == "32" ]] || exit 1
+  [[ "$(perg_data_size_gib 1000000000000)" == "32" ]] || exit 1
+  [[ "$(perg_data_size_gib 2000000000000)" == "32" ]] || exit 1
+) || fail "perg_data_size_gib boundary math failed"
+pass "Option A 5-partition layout and proportional PERG-DATA sizing (8/16/32 GiB)"
 
 clone_dry_out="$(
   PERGAMON_ROOT_DISK_OVERRIDE=/dev/sda \
@@ -109,15 +218,18 @@ clone_dry_out="$(
   PERGAMON_DEV_SIZE_OVERRIDE="238G" \
   "${FLASH_SCRIPT}" --device /dev/sdb --clone-from /mnt/source-stick --dry-run --yes-i-know-what-i-am-doing 2>&1
 )"
+printf '%s\n' "${clone_dry_out}" | grep -q "p4 exFAT (0700)" || fail "Clone dry-run missing Option A p4 exFAT (0700)"
+printf '%s\n' "${clone_dry_out}" | grep -q "p5 ext4 (8300), label PERG-DATA (8 GiB)" || fail "Clone dry-run missing Option A p5 PERG-DATA (8 GiB)"
 printf '%s\n' "${clone_dry_out}" | grep -q "data/live/pergamon.toml" || fail "Clone dry-run missing data/live/pergamon.toml exclusion"
 printf '%s\n' "${clone_dry_out}" | grep -q "empty" || fail "Clone dry-run without --with-data should state data/ is empty"
 
 clone_with_data_out="$(
   PERGAMON_ROOT_DISK_OVERRIDE=/dev/sda \
   PERGAMON_DEV_MODEL_OVERRIDE="USB Flash" \
-  PERGAMON_DEV_SIZE_OVERRIDE="238G" \
+  PERGAMON_DEV_SIZE_OVERRIDE="512GB" \
   "${FLASH_SCRIPT}" --device /dev/sdb --clone-from /mnt/source-stick --with-data --dry-run --yes-i-know-what-i-am-doing 2>&1
 )"
+printf '%s\n' "${clone_with_data_out}" | grep -q "p5 ext4 (8300), label PERG-DATA (16 GiB)" || fail "Clone dry-run on 512GB stick should size PERG-DATA to 16 GiB"
 printf '%s\n' "${clone_with_data_out}" | grep -q "copied (--with-data)" || fail "Clone dry-run with --with-data should state data/ is copied"
 printf '%s\n' "${clone_with_data_out}" | grep -q "excluding data/live/pergamon.toml" || fail "Clone dry-run with --with-data must still exclude data/live/pergamon.toml"
 
@@ -128,8 +240,242 @@ update_dry_out="$(
   "${FLASH_SCRIPT}" --device /dev/sdb --update-os /tmp/update.img.zst --dry-run --yes-i-know-what-i-am-doing 2>&1
 )"
 printf '%s\n' "${update_dry_out}" | grep -q "PERGAMON is untouched" || fail "Update-os dry-run must state PERGAMON is untouched"
+printf '%s\n' "${update_dry_out}" | grep -q "PERG-DATA is untouched" || fail "Update-os dry-run must state PERG-DATA is untouched"
 printf '%s\n' "${update_dry_out}" | grep -q "Fallback slot:" || fail "Update-os dry-run must state fallback slot is preserved"
 pass "pergamon-flash --dry-run succeeds for flash, --clone-from, and --update-os"
+
+# 6c. Unit-test --clone-from <MOUNTED_DIR> --with-data and --clone-from <BLOCK_DEV> --with-data
+#     source resolution + data payload copying (p5 mounted at <dir>/data, p5 mounted elsewhere,
+#     p5 unmounted ext4, and legacy single-partition fallback without p5).
+CLONE_TEST_DIR="${TMP_DIR}/clone_with_data"
+mkdir -p \
+  "${CLONE_TEST_DIR}/bin" \
+  "${CLONE_TEST_DIR}/src_perg/packs" \
+  "${CLONE_TEST_DIR}/src_perg/data" \
+  "${CLONE_TEST_DIR}/p5_elsewhere/live" \
+  "${CLONE_TEST_DIR}/p5_ro_payload/live"
+
+# Put a decoy stub file inside <src_perg>/data so we can prove Partition 5 is used instead of the p4 stub.
+printf 'p4-stub-should-not-be-copied\n' > "${CLONE_TEST_DIR}/src_perg/data/from_p4_stub.txt"
+printf 'pack-bytes' > "${CLONE_TEST_DIR}/src_perg/packs/sample.perg"
+
+printf 'from-elsewhere-p5\n' > "${CLONE_TEST_DIR}/p5_elsewhere/bookmarks.json"
+printf 'admin_token = "11111111111111111111111111111111"\n' > "${CLONE_TEST_DIR}/p5_elsewhere/live/pergamon.toml"
+
+printf 'from-ro-mounted-p5\n' > "${CLONE_TEST_DIR}/p5_ro_payload/bookmarks.json"
+printf 'admin_token = "22222222222222222222222222222222"\n' > "${CLONE_TEST_DIR}/p5_ro_payload/live/pergamon.toml"
+
+cat > "${CLONE_TEST_DIR}/bin/mountpoint" <<'EOF'
+#!/usr/bin/env bash
+target="${2:-$1}"
+case ":${MOCK_MOUNTPOINTS:-}:" in
+  *":${target}:"*) exit 0 ;;
+  *) exit 1 ;;
+esac
+EOF
+
+cat > "${CLONE_TEST_DIR}/bin/findmnt" <<EOF
+#!/usr/bin/env bash
+case "\$*" in
+  "-vno SOURCE --target ${CLONE_TEST_DIR}/src_perg")
+    printf '/dev/sdc4\n'
+    ;;
+  "-rn -o TARGET -S /dev/sdc4")
+    if [[ -n "\${MOCK_P4_TARGET:-}" ]]; then
+      printf '%s\n' "\${MOCK_P4_TARGET}"
+      exit 0
+    fi
+    exit 1
+    ;;
+  "-rn -o TARGET -S /dev/sdc5")
+    if [[ -n "\${MOCK_P5_TARGET:-}" ]]; then
+      printf '%s\n' "\${MOCK_P5_TARGET}"
+      exit 0
+    fi
+    exit 1
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+EOF
+
+cat > "${CLONE_TEST_DIR}/bin/lsblk" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  "-nrpo NAME,TYPE -s /dev/sdc4"|"-nrpo NAME,TYPE -s /dev/sdc")
+    printf '/dev/sdc4 part\n'
+    printf '/dev/sdc disk\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+EOF
+
+cat > "${CLONE_TEST_DIR}/bin/blkid" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  "-p -D -o export /dev/sdc5")
+    if [[ "${MOCK_P5_TYPE:-ext4}" == "none" ]]; then
+      exit 2
+    fi
+    printf 'TYPE=%s\n' "${MOCK_P5_TYPE:-ext4}"
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+EOF
+
+cat > "${CLONE_TEST_DIR}/bin/mount" <<EOF
+#!/usr/bin/env bash
+printf 'mount %s\n' "\$*" >> "${CLONE_TEST_DIR}/calls.log"
+# Populate temporary ro mount directory when mounting /dev/sdc4 or /dev/sdc5
+last_arg="\${!#}"
+if [[ "\$*" == *"/dev/sdc5 "* ]]; then
+  cp -a "${CLONE_TEST_DIR}/p5_ro_payload/." "\${last_arg}/"
+elif [[ "\$*" == *"/dev/sdc4 "* ]]; then
+  cp -a "${CLONE_TEST_DIR}/src_perg/." "\${last_arg}/"
+fi
+exit 0
+EOF
+
+chmod +x \
+  "${CLONE_TEST_DIR}/bin/mountpoint" \
+  "${CLONE_TEST_DIR}/bin/findmnt" \
+  "${CLONE_TEST_DIR}/bin/lsblk" \
+  "${CLONE_TEST_DIR}/bin/blkid" \
+  "${CLONE_TEST_DIR}/bin/mount"
+
+ORIG_PATH="${PATH}"
+PATH="${CLONE_TEST_DIR}/bin:${ORIG_PATH}"
+
+# Case 1: --clone-from <MOUNTED_DIR>/ --with-data when <MOUNTED_DIR>/data is NOT mounted
+#         and /dev/sdc5 is unmounted ext4 -> mounts /dev/sdc5 -t ext4 -o ro and copies p5 data.
+: > "${CLONE_TEST_DIR}/calls.log"
+(
+  PERGAMON_TEST_BLOCK_DEVS="/dev/sdc:/dev/sdc4:/dev/sdc5"
+  # shellcheck source=scripts/pergamon-flash
+  source "${FLASH_SCRIPT}"
+  CLONE_FROM="${CLONE_TEST_DIR}/src_perg/"
+  DEVICE="/dev/sdb"
+  WITH_DATA=1
+  wdir="${CLONE_TEST_DIR}/work_case1"
+  dst="${CLONE_TEST_DIR}/dst_case1"
+  mkdir -p "${wdir}" "${dst}/packs" "${dst}/models" "${dst}/bin" "${dst}/data"
+  resolve_clone_sources "${wdir}"
+  [[ "${src_dev}" == "/dev/sdc" ]] || exit 1
+  [[ "${src_perg_mnt}" == "${CLONE_TEST_DIR}/src_perg" ]] || exit 1
+  [[ "${src_data_mnt}" == "${wdir}/src-data" ]] || exit 1
+  (( cleanup_src_mnt == 0 && cleanup_src_data_mnt == 1 )) || exit 1
+  copy_clone_payload "${src_perg_mnt}" "${src_data_mnt}" "${dst}"
+  [[ -f "${dst}/packs/sample.perg" ]] || exit 1
+  [[ "$(cat "${dst}/data/bookmarks.json")" == "from-ro-mounted-p5" ]] || exit 1
+  [[ ! -e "${dst}/data/from_p4_stub.txt" ]] || exit 1
+  [[ ! -e "${dst}/data/live/pergamon.toml" ]] || exit 1
+  [[ -d "${dst}/data/live" ]] || exit 1
+) || fail "Directory --clone-from --with-data failed to mount unmounted ext4 Partition 5"
+grep -qx "mount -t ext4 -o ro /dev/sdc5 ${CLONE_TEST_DIR}/work_case1/src-data" "${CLONE_TEST_DIR}/calls.log" \
+  || fail "Expected mount -t ext4 -o ro /dev/sdc5 for unmounted Partition 5"
+
+# Case 2: --clone-from <MOUNTED_DIR> --with-data when /dev/sdc5 is already mounted elsewhere -> reuses findmnt target.
+: > "${CLONE_TEST_DIR}/calls.log"
+(
+  PERGAMON_TEST_BLOCK_DEVS="/dev/sdc:/dev/sdc4:/dev/sdc5"
+  MOCK_P5_TARGET="${CLONE_TEST_DIR}/p5_elsewhere"
+  export MOCK_P5_TARGET
+  # shellcheck source=scripts/pergamon-flash
+  source "${FLASH_SCRIPT}"
+  CLONE_FROM="${CLONE_TEST_DIR}/src_perg"
+  DEVICE="/dev/sdb"
+  WITH_DATA=1
+  wdir="${CLONE_TEST_DIR}/work_case2"
+  dst="${CLONE_TEST_DIR}/dst_case2"
+  mkdir -p "${wdir}" "${dst}/packs" "${dst}/models" "${dst}/bin" "${dst}/data"
+  resolve_clone_sources "${wdir}"
+  [[ "${src_data_mnt}" == "${CLONE_TEST_DIR}/p5_elsewhere" ]] || exit 1
+  (( cleanup_src_mnt == 0 && cleanup_src_data_mnt == 0 )) || exit 1
+  copy_clone_payload "${src_perg_mnt}" "${src_data_mnt}" "${dst}"
+  [[ "$(cat "${dst}/data/bookmarks.json")" == "from-elsewhere-p5" ]] || exit 1
+  [[ ! -e "${dst}/data/from_p4_stub.txt" ]] || exit 1
+  [[ ! -e "${dst}/data/live/pergamon.toml" ]] || exit 1
+) || fail "Directory --clone-from --with-data failed to reuse Partition 5 mounted elsewhere"
+if grep -q '^mount ' "${CLONE_TEST_DIR}/calls.log"; then
+  fail "Directory --clone-from --with-data must not re-mount Partition 5 when already mounted elsewhere"
+fi
+
+# Case 3: --clone-from <MOUNTED_DIR> --with-data when <MOUNTED_DIR>/data is ALREADY a mountpoint -> uses <MOUNTED_DIR>/data directly.
+: > "${CLONE_TEST_DIR}/calls.log"
+mkdir -p "${CLONE_TEST_DIR}/src_perg/data/live"
+printf 'admin_token = "33333333333333333333333333333333"\n' > "${CLONE_TEST_DIR}/src_perg/data/live/pergamon.toml"
+(
+  PERGAMON_TEST_BLOCK_DEVS="/dev/sdc:/dev/sdc4:/dev/sdc5"
+  MOCK_MOUNTPOINTS="${CLONE_TEST_DIR}/src_perg/data"
+  export MOCK_MOUNTPOINTS
+  # shellcheck source=scripts/pergamon-flash
+  source "${FLASH_SCRIPT}"
+  CLONE_FROM="${CLONE_TEST_DIR}/src_perg"
+  DEVICE="/dev/sdb"
+  WITH_DATA=1
+  wdir="${CLONE_TEST_DIR}/work_case3"
+  dst="${CLONE_TEST_DIR}/dst_case3"
+  mkdir -p "${wdir}" "${dst}/packs" "${dst}/models" "${dst}/bin" "${dst}/data"
+  resolve_clone_sources "${wdir}"
+  [[ "${src_data_mnt}" == "${CLONE_TEST_DIR}/src_perg/data" ]] || exit 1
+  (( cleanup_src_mnt == 0 && cleanup_src_data_mnt == 0 )) || exit 1
+  copy_clone_payload "${src_perg_mnt}" "${src_data_mnt}" "${dst}"
+  [[ -f "${dst}/data/from_p4_stub.txt" ]] || exit 1
+  [[ ! -e "${dst}/data/live/pergamon.toml" ]] || exit 1
+) || fail "Directory --clone-from --with-data failed when <dir>/data is already a mountpoint"
+if grep -q '^mount ' "${CLONE_TEST_DIR}/calls.log"; then
+  fail "Directory --clone-from --with-data must not mount /dev/sdc5 when <dir>/data is already a mountpoint"
+fi
+
+# Case 4: --clone-from <MOUNTED_DIR> --with-data on legacy single-partition stick (no /dev/sdc5) -> falls back to <MOUNTED_DIR>/data.
+: > "${CLONE_TEST_DIR}/calls.log"
+(
+  PERGAMON_TEST_BLOCK_DEVS="/dev/sdc:/dev/sdc4"
+  # shellcheck source=scripts/pergamon-flash
+  source "${FLASH_SCRIPT}"
+  CLONE_FROM="${CLONE_TEST_DIR}/src_perg"
+  DEVICE="/dev/sdb"
+  WITH_DATA=1
+  wdir="${CLONE_TEST_DIR}/work_case4"
+  dst="${CLONE_TEST_DIR}/dst_case4"
+  mkdir -p "${wdir}" "${dst}/packs" "${dst}/models" "${dst}/bin" "${dst}/data"
+  resolve_clone_sources "${wdir}"
+  [[ "${src_data_mnt}" == "${CLONE_TEST_DIR}/src_perg/data" ]] || exit 1
+  (( cleanup_src_mnt == 0 && cleanup_src_data_mnt == 0 )) || exit 1
+  copy_clone_payload "${src_perg_mnt}" "${src_data_mnt}" "${dst}"
+  [[ -f "${dst}/data/from_p4_stub.txt" ]] || exit 1
+  [[ ! -e "${dst}/data/live/pergamon.toml" ]] || exit 1
+) || fail "Directory --clone-from --with-data failed legacy single-partition fallback"
+
+# Case 5: --clone-from <BLOCK_DEV> --with-data shares the same src_p5 resolution/mount logic.
+: > "${CLONE_TEST_DIR}/calls.log"
+(
+  PERGAMON_TEST_BLOCK_DEVS="/dev/sdc:/dev/sdc4:/dev/sdc5"
+  # shellcheck source=scripts/pergamon-flash
+  source "${FLASH_SCRIPT}"
+  CLONE_FROM="/dev/sdc"
+  DEVICE="/dev/sdb"
+  WITH_DATA=1
+  wdir="${CLONE_TEST_DIR}/work_case5"
+  dst="${CLONE_TEST_DIR}/dst_case5"
+  mkdir -p "${wdir}" "${dst}/packs" "${dst}/models" "${dst}/bin" "${dst}/data"
+  resolve_clone_sources "${wdir}"
+  [[ "${src_perg_mnt}" == "${wdir}/src-pergamon" ]] || exit 1
+  [[ "${src_data_mnt}" == "${wdir}/src-data" ]] || exit 1
+  (( cleanup_src_mnt == 1 && cleanup_src_data_mnt == 1 )) || exit 1
+  copy_clone_payload "${src_perg_mnt}" "${src_data_mnt}" "${dst}"
+  [[ "$(cat "${dst}/data/bookmarks.json")" == "from-ro-mounted-p5" ]] || exit 1
+  [[ ! -e "${dst}/data/from_p4_stub.txt" ]] || exit 1
+  [[ ! -e "${dst}/data/live/pergamon.toml" ]] || exit 1
+) || fail "Block-device --clone-from --with-data failed shared Partition 5 mount path"
+
+PATH="${ORIG_PATH}"
+pass "pergamon-flash --clone-from <DIR|DEV> --with-data resolves Partition 5 (mounted, elsewhere, ro-mount, legacy)"
 
 # 7. Test deploy/live/assets/run.sh with PERGAMON_RUN_DRY_RUN=1
 STICK_WRITABLE="${TMP_DIR}/stick_writable"

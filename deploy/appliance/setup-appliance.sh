@@ -23,6 +23,7 @@ PERGAMON_PORT="8080"
 PERGAMON_BIND="0.0.0.0"
 PERGAMON_PROFILE="pi3"
 DRIVE_LABEL="PERGAMON"
+DATA_LABEL="PERG-DATA"
 MOUNT_POINT="/mnt/pergamon"
 SERVICE_USER="pergamon"
 SERVICE_UID="950"
@@ -48,6 +49,7 @@ Options:
   --wifi-country <CC>    2-letter ISO 3166-1 Wi-Fi regulatory domain for hostapd (default: US or $ARK_WIFI_COUNTRY)
   --port <N>             TCP port for Pergamon HTTP server (default: 8080)
   --drive-label <LABEL>  Filesystem label to auto-mount at /mnt/pergamon (default: PERGAMON)
+  --data-label <LABEL>   Optional ext4 data partition label for /mnt/pergamon/data (default: PERG-DATA)
   --bind <ADDR>          Bind address for Pergamon server (default: 0.0.0.0)
   --profile <PROFILE>    Hardware profile: pi-zero, pi3, pi4, pi5, desktop, auto (default: pi3)
   --stage <STAGE>        Setup stage: 1 (packages), 2 (static config), 3 (device secrets), all (default: all)
@@ -106,6 +108,15 @@ parse_args() {
         DRIVE_LABEL="${1#*=}"
         shift
         ;;
+      --data-label)
+        [[ $# -ge 2 ]] || die "--data-label requires a value"
+        DATA_LABEL="$2"
+        shift 2
+        ;;
+      --data-label=*)
+        DATA_LABEL="${1#*=}"
+        shift
+        ;;
       --bind)
         [[ $# -ge 2 ]] || die "--bind requires a value"
         PERGAMON_BIND="$2"
@@ -162,6 +173,10 @@ parse_args() {
     die "Invalid --drive-label '${DRIVE_LABEL}': must be non-empty without whitespace"
   fi
 
+  if [[ -z "${DATA_LABEL}" ]] || [[ "${DATA_LABEL}" =~ [[:space:]] ]]; then
+    die "Invalid --data-label '${DATA_LABEL}': must be non-empty without whitespace"
+  fi
+
   MOUNT_POINT="${MOUNT_POINT%/}"
   if [[ -z "${MOUNT_POINT}" ]] || ! [[ "${MOUNT_POINT}" =~ ^/[A-Za-z0-9._/-]+$ ]] || [[ "${MOUNT_POINT}" =~ (^|/)\.\.(/|$) ]]; then
     die "Invalid --mount-point '${MOUNT_POINT}': must be a non-root absolute path matching ^/[A-Za-z0-9._/-]+$ without '..' path segments"
@@ -207,6 +222,9 @@ install_packages() {
   fi
 
   local pkgs=()
+  if (( LIVE_MODE == 0 )); then
+    pkgs+=(e2fsprogs exfatprogs)
+  fi
   if (( ENABLE_KIOSK == 1 )); then
     pkgs+=(cage xinit xserver-xorg curl)
     if apt-cache show chromium >/dev/null 2>&1; then
@@ -314,8 +332,25 @@ ensure_directories() {
   # Never create packs/data/models directly on the microSD rootfs when the USB
   # library drive is not mounted; pergamon.service checks mountpoint before start.
   if mountpoint -q "${MOUNT_POINT}"; then
-    install -d -m 0755 -o "${SERVICE_USER}" -g "${SERVICE_USER}" \
-      "${MOUNT_POINT}/packs" "${MOUNT_POINT}/data" "${MOUNT_POINT}/models"
+    local mount_fs data_fs
+    mount_fs="$(findmnt -rn -o FSTYPE --mountpoint "${MOUNT_POINT}" 2>/dev/null | tail -n1 || true)"
+    if [[ "${mount_fs}" == "exfat" || "${mount_fs}" == "vfat" ]]; then
+      mkdir -p "${MOUNT_POINT}/packs" "${MOUNT_POINT}/data" "${MOUNT_POINT}/models"
+    else
+      install -d -m 0755 -o root -g "${SERVICE_USER}" \
+        "${MOUNT_POINT}/packs" "${MOUNT_POINT}/models"
+      install -d -m 0755 -o "${SERVICE_USER}" -g "${SERVICE_USER}" \
+        "${MOUNT_POINT}/data"
+    fi
+    data_fs="$(findmnt -rn -o FSTYPE --target "${MOUNT_POINT}/data" 2>/dev/null | tail -n1 || true)"
+    if [[ -n "${data_fs}" && "${data_fs}" != "exfat" && "${data_fs}" != "vfat" ]]; then
+      install -d -m 0755 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${MOUNT_POINT}/data"
+      chown -R "${SERVICE_USER}:${SERVICE_USER}" "${MOUNT_POINT}/data"
+      if [[ -f "${MOUNT_POINT}/data/live/pergamon.toml" ]]; then
+        chown "root:${SERVICE_USER}" "${MOUNT_POINT}/data/live/pergamon.toml"
+        chmod 0640 "${MOUNT_POINT}/data/live/pergamon.toml"
+      fi
+    fi
   else
     log "Note: ${MOUNT_POINT} is not mounted yet; skipping subdirectory creation to avoid writing to microSD rootfs."
   fi
@@ -327,7 +362,11 @@ install_assets() {
   install -m 0755 "${SCRIPT_DIR}/kiosk-launch.sh" "${LIBEXEC_DIR}/kiosk-launch.sh"
 
   if (( LIVE_MODE == 0 )); then
-    log "Installing hotspot scripts and configs..."
+    log "Installing mount helper and hotspot scripts/configs..."
+    local mount_helper="${SCRIPT_DIR}/../live/overlay/usr/local/libexec/pergamon/mount-pergamon.sh"
+    [[ -f "${mount_helper}" ]] || die "Missing ${mount_helper}"
+    install -m 0755 "${mount_helper}" "${LIBEXEC_DIR}/mount-pergamon.sh"
+
     [[ -f "${SCRIPT_DIR}/ark-hotspot-fallback.sh" ]] || die "Missing ${SCRIPT_DIR}/ark-hotspot-fallback.sh"
     [[ -f "${SCRIPT_DIR}/hostapd.conf" ]] || die "Missing ${SCRIPT_DIR}/hostapd.conf"
     [[ -f "${SCRIPT_DIR}/dnsmasq-captive.conf" ]] || die "Missing ${SCRIPT_DIR}/dnsmasq-captive.conf"
@@ -340,30 +379,44 @@ install_assets() {
 
 configure_fstab() {
   if (( LIVE_MODE == 1 )); then
-    log "Live mode enabled; skipping /etc/fstab configuration."
+    log "Live mode enabled; skipping /etc/fstab cleanup."
     return 0
   fi
-  local fstab="/etc/fstab"
-  local marker="# pergamon-appliance-mount"
-  local entry="LABEL=${DRIVE_LABEL}  ${MOUNT_POINT}  auto  defaults,nofail,noatime,x-systemd.device-timeout=10s  0  2"
+  local fstab="${PERGAMON_FSTAB_PATH:-/etc/fstab}"
+  local marker_start="# pergamon-appliance-mount"
+  local marker_end="# /pergamon-appliance-mount"
 
-  log "Configuring ${fstab} to auto-mount LABEL=${DRIVE_LABEL} at ${MOUNT_POINT}..."
-  touch "${fstab}"
-  if grep -qF "${marker}" "${fstab}"; then
-    local tmp
+  if [[ ! -f "${fstab}" ]]; then
+    return 0
+  fi
+
+  if grep -qF "${marker_start}" "${fstab}"; then
+    local tmp has_end=0
+    if grep -qF "${marker_end}" "${fstab}"; then
+      has_end=1
+    fi
     tmp="$(mktemp)"
-    awk -v m="${marker}" '
-      $0 == m { skip_next = 1; next }
-      skip_next { skip_next = 0; next }
+    awk -v ms="${marker_start}" -v me="${marker_end}" -v has_end="${has_end}" '
+      BEGIN { in_block = 0; skip_next = 0 }
+      $0 == ms {
+        if (has_end == 1) { in_block = 1 } else { skip_next = 1 }
+        next
+      }
+      in_block == 1 {
+        if ($0 == me) { in_block = 0 }
+        next
+      }
+      skip_next == 1 {
+        skip_next = 0
+        next
+      }
       { print }
     ' "${fstab}" > "${tmp}"
-    printf '%s\n%s\n' "${marker}" "${entry}" >> "${tmp}"
     install -m 0644 "${tmp}" "${fstab}"
     rm -f "${tmp}"
-  elif awk -v mp="${MOUNT_POINT}" '!/^[[:space:]]*#/ && NF >= 2 && $2 == mp { found = 1 } END { exit !found }' "${fstab}"; then
-    log "Existing fstab entry for ${MOUNT_POINT} already present; preserving."
+    log "Removed legacy # pergamon-appliance-mount block from ${fstab} (mounts are now managed by pergamon-data-mount.service)."
   else
-    printf '%s\n%s\n' "${marker}" "${entry}" >> "${fstab}"
+    log "No legacy # pergamon-appliance-mount block in ${fstab}; preserving unrelated entries."
   fi
 }
 
@@ -493,22 +546,31 @@ profile_memory_limits() {
 }
 
 write_systemd_units() {
-  log "Writing systemd units (pergamon.service, pergamon-kiosk.service, pergamon-ark-hotspot.service)..."
+  log "Writing systemd units (pergamon.service, pergamon-kiosk.service, pergamon-data-mount.service, pergamon-ark-hotspot.service)..."
 
-  local mount_unit
+  local unit_dir="${PERGAMON_SYSTEMD_DIR:-/etc/systemd/system}"
+  mkdir -p "${unit_dir}"
+
+  local mount_unit data_mount_unit
   if command -v systemd-escape >/dev/null 2>&1; then
     mount_unit="$(systemd-escape --path --suffix=mount "${MOUNT_POINT}")"
+    data_mount_unit="$(systemd-escape --path --suffix=mount "${MOUNT_POINT}/data")"
   else
     mount_unit="$(printf '%s' "${MOUNT_POINT#/}" | tr '/' '-').mount"
+    data_mount_unit="$(printf '%s' "${MOUNT_POINT#/}/data" | tr '/' '-').mount"
   fi
+
+  local svc_uid svc_gid
+  svc_uid="$(id -u "${SERVICE_USER}" 2>/dev/null || printf '%s' "${SERVICE_UID}")"
+  svc_gid="$(id -g "${SERVICE_USER}" 2>/dev/null || printf '%s' "${SERVICE_GID}")"
 
   profile_memory_limits
 
-  cat > /etc/systemd/system/pergamon.service <<EOF
+  cat > "${unit_dir}/pergamon.service" <<EOF
 [Unit]
 Description=Pergamon Offline Survival & Reference Library Server
 Documentation=https://github.com/guzhane/pergamon
-After=local-fs.target network.target ${mount_unit}
+After=local-fs.target network.target pergamon-data-mount.service ${mount_unit} ${data_mount_unit}
 RequiresMountsFor=${MOUNT_POINT}
 ConditionPathIsMountPoint=${MOUNT_POINT}
 
@@ -517,7 +579,7 @@ Type=simple
 User=${SERVICE_USER}
 Group=${SERVICE_USER}
 EnvironmentFile=-${CONFIG_DIR}/appliance.env
-ExecStartPre=+/bin/sh -c 'mountpoint -q "${MOUNT_POINT}" && /usr/bin/install -d -m 0755 -o root -g ${SERVICE_USER} "${MOUNT_POINT}/packs" "${MOUNT_POINT}/models" && /usr/bin/install -d -m 0755 -o ${SERVICE_USER} -g ${SERVICE_USER} "${MOUNT_POINT}/data" && chown -R ${SERVICE_USER}:${SERVICE_USER} "${MOUNT_POINT}/data"'
+ExecStartPre=+/bin/sh -ec 'mountpoint -q "${MOUNT_POINT}"; fs=\$(findmnt -rn -o FSTYPE --mountpoint "${MOUNT_POINT}" 2>/dev/null | tail -n1 || true); if [ "\$fs" = "exfat" ] || [ "\$fs" = "vfat" ]; then mkdir -p "${MOUNT_POINT}/packs" "${MOUNT_POINT}/models" "${MOUNT_POINT}/data"; else /usr/bin/install -d -m 0755 -o root -g ${SERVICE_USER} "${MOUNT_POINT}/packs" "${MOUNT_POINT}/models"; /usr/bin/install -d -m 0755 -o ${SERVICE_USER} -g ${SERVICE_USER} "${MOUNT_POINT}/data"; fi; data_fs=\$(findmnt -rn -o FSTYPE --target "${MOUNT_POINT}/data" 2>/dev/null | tail -n1 || true); if [ -n "\$data_fs" ] && [ "\$data_fs" != "exfat" ] && [ "\$data_fs" != "vfat" ]; then /usr/bin/install -d -m 0755 -o ${SERVICE_USER} -g ${SERVICE_USER} "${MOUNT_POINT}/data"; chown -R ${SERVICE_USER}:${SERVICE_USER} "${MOUNT_POINT}/data"; if [ -f "${MOUNT_POINT}/data/live/pergamon.toml" ]; then chown root:${SERVICE_USER} "${MOUNT_POINT}/data/live/pergamon.toml"; chmod 0640 "${MOUNT_POINT}/data/live/pergamon.toml"; fi; fi'
 ExecStart=${PERGAMON_BIN} serve --config ${CONFIG_DIR}/pergamon.toml
 Restart=on-failure
 RestartSec=3
@@ -541,7 +603,7 @@ ReadWritePaths=-${MOUNT_POINT}/data
 WantedBy=multi-user.target
 EOF
 
-  cat > /etc/systemd/system/pergamon-kiosk.service <<EOF
+  cat > "${unit_dir}/pergamon-kiosk.service" <<EOF
 [Unit]
 Description=Pergamon Dedicated Full-Screen Kiosk Browser
 After=pergamon.service systemd-user-sessions.service getty@tty1.service
@@ -576,7 +638,31 @@ WantedBy=multi-user.target
 EOF
 
   if (( LIVE_MODE == 0 )); then
-    cat > /etc/systemd/system/pergamon-ark-hotspot.service <<EOF
+    cat > "${unit_dir}/pergamon-data-mount.service" <<EOF
+[Unit]
+Description=Check and Mount Pergamon Partitions (LABEL=${DRIVE_LABEL} and LABEL=${DATA_LABEL})
+DefaultDependencies=no
+After=systemd-udevd.service local-fs-pre.target
+Before=local-fs.target pergamon.service
+Conflicts=umount.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=PERGAMON_MOUNT_POINT=${MOUNT_POINT}
+Environment=PERGAMON_LABEL=${DRIVE_LABEL}
+Environment=PERGAMON_DATA_LABEL=${DATA_LABEL}
+Environment=PERGAMON_UID=${svc_uid}
+Environment=PERGAMON_GID=${svc_gid}
+Environment=PERGAMON_ALLOW_MISSING=1
+ExecStart=${LIBEXEC_DIR}/mount-pergamon.sh mount
+ExecStop=${LIBEXEC_DIR}/mount-pergamon.sh umount
+
+[Install]
+WantedBy=local-fs.target
+EOF
+
+    cat > "${unit_dir}/pergamon-ark-hotspot.service" <<EOF
 [Unit]
 Description=Pergamon Off-Grid Ark Hotspot Fallback (PERGAMON-LIBRARY)
 After=network.target pergamon.service
@@ -597,13 +683,14 @@ WantedBy=multi-user.target
 EOF
 
     chmod 0644 \
-      /etc/systemd/system/pergamon.service \
-      /etc/systemd/system/pergamon-kiosk.service \
-      /etc/systemd/system/pergamon-ark-hotspot.service
+      "${unit_dir}/pergamon.service" \
+      "${unit_dir}/pergamon-kiosk.service" \
+      "${unit_dir}/pergamon-data-mount.service" \
+      "${unit_dir}/pergamon-ark-hotspot.service"
   else
     chmod 0644 \
-      /etc/systemd/system/pergamon.service \
-      /etc/systemd/system/pergamon-kiosk.service
+      "${unit_dir}/pergamon.service" \
+      "${unit_dir}/pergamon-kiosk.service"
   fi
 }
 
@@ -617,6 +704,11 @@ enable_services() {
 
   if systemctl list-unit-files avahi-daemon.service >/dev/null 2>&1; then
     systemctl enable avahi-daemon.service >/dev/null 2>&1 || true
+  fi
+
+  if (( LIVE_MODE == 0 )); then
+    log "Enabling pergamon-data-mount.service..."
+    systemctl enable pergamon-data-mount.service
   fi
 
   log "Enabling pergamon.service (serving LAN on ${PERGAMON_BIND}:${PERGAMON_PORT})..."
@@ -669,9 +761,9 @@ main() {
   log "Pergamon appliance setup complete (stage=${STAGE})."
   log "  Server:      http://pergamon.local:${PERGAMON_PORT}/ (bind=${PERGAMON_BIND}, profile=${PERGAMON_PROFILE}, MemoryMax=${MEMORY_MAX})"
   if (( LIVE_MODE == 1 )); then
-    log "  Drive mount: live-mode (handled by pergamon-data-mount.service -> ${MOUNT_POINT})"
+    log "  Drive mount: live-mode (handled by pergamon-data-mount.service -> ${MOUNT_POINT} and ${MOUNT_POINT}/data)"
   else
-    log "  Drive mount: LABEL=${DRIVE_LABEL} -> ${MOUNT_POINT}"
+    log "  Drive mount: LABEL=${DRIVE_LABEL} -> ${MOUNT_POINT} (+ optional LABEL=${DATA_LABEL} -> ${MOUNT_POINT}/data)"
   fi
   log "  Kiosk mode:  $( (( ENABLE_KIOSK == 1 )) && echo enabled || echo disabled )"
   log "  Ark Hotspot: $( (( LIVE_MODE == 0 && ENABLE_HOTSPOT == 1 )) && echo "enabled (country=${ARK_WIFI_COUNTRY})" || echo disabled )"
@@ -689,4 +781,6 @@ main() {
   fi
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

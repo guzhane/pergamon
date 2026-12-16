@@ -32,5 +32,6 @@ zstd
 xz-utils
 curl
 e2fsprogs
+exfatprogs
 dosfstools
 gdisk

@@ -43,9 +43,9 @@ Usage:
   pergamon-flash --device <DEV> --update-os <pergamon-live.img.zst> [OPTIONS]
 
 Modes (mutually exclusive):
-  --image <PATH>              Flash a new Live USB from a compressed .img.zst
+  --image <PATH>              Flash a new Live USB from a compressed .img.zst (Option A 5-partition layout)
   --clone-from <MOUNT_OR_DEV> Clone an existing stick offline (excludes data/live/pergamon.toml)
-  --update-os <PATH>          A/B OS-only update on PERG-EFI/PERG-SYS (never touches PERGAMON)
+  --update-os <PATH>          A/B OS-only update on PERG-EFI/PERG-SYS (never touches PERGAMON or PERG-DATA)
 
 Flash options:
   --corpus-from <DIR>         Copy existing packs/ and models/ from <DIR>
@@ -233,6 +233,9 @@ parse_args() {
 part_path() {
   local dev="$1"
   local part_num="$2"
+  if [[ -L "${dev}" ]]; then
+    dev="$(readlink -f "${dev}")"
+  fi
   if [[ "${dev}" =~ [0-9]$ ]]; then
     printf '%sp%s\n' "${dev}" "${part_num}"
   else
@@ -240,24 +243,176 @@ part_path() {
   fi
 }
 
-resolve_root_disk() {
-  if [[ -n "${PERGAMON_ROOT_DISK_OVERRIDE:-}" ]]; then
-    printf '%s\n' "${PERGAMON_ROOT_DISK_OVERRIDE}"
+is_block_dev() {
+  local p="${1:-}"
+  [[ -n "${p}" ]] || return 1
+  if [[ -b "${p}" ]]; then
+    return 0
+  fi
+  if [[ -n "${PERGAMON_TEST_BLOCK_DEVS:-}" ]]; then
+    case ":${PERGAMON_TEST_BLOCK_DEVS}:" in
+      *":${p}:"*) return 0 ;;
+    esac
+  fi
+  return 1
+}
+
+parse_size_to_bytes() {
+  local raw="${1:-}"
+  raw="$(printf '%s' "${raw}" | LC_ALL=C tr -d '[:space:]' | LC_ALL=C tr ',' '.' | LC_ALL=C tr '[:lower:]' '[:upper:]')"
+  [[ -n "${raw}" ]] || return 1
+
+  if [[ "${raw}" =~ ^([0-9]+(\.[0-9]+)?)$ ]]; then
+    LC_ALL=C awk -v val="${BASH_REMATCH[1]}" 'BEGIN { printf "%.0f\n", val }'
     return 0
   fi
 
-  local root_src pkname
-  root_src="$(findmnt -no SOURCE / 2>/dev/null || true)"
-  if [[ -z "${root_src}" ]]; then
-    printf '\n'
+  if [[ "${raw}" =~ ^([0-9]+(\.[0-9]+)?)([KMGTPE])(I?B)?$ ]]; then
+    local val="${BASH_REMATCH[1]}"
+    local unit="${BASH_REMATCH[3]}"
+    local suffix="${BASH_REMATCH[4]:-}"
+    local base=1024
+    # Decimal SI when explicitly KB/MB/GB/TB/PB/EB; binary IEC for K/M/G/T or KiB/GiB/TiB.
+    if [[ "${suffix}" == "B" ]]; then
+      base=1000
+    fi
+    LC_ALL=C awk -v val="${val}" -v unit="${unit}" -v base="${base}" '
+      BEGIN {
+        if (unit == "K") mult = base
+        else if (unit == "M") mult = base * base
+        else if (unit == "G") mult = base * base * base
+        else if (unit == "T") mult = base * base * base * base
+        else if (unit == "P") mult = base * base * base * base * base
+        else if (unit == "E") mult = base * base * base * base * base * base
+        else exit 1
+        printf "%.0f\n", val * mult
+      }
+    '
     return 0
   fi
 
-  pkname="$(lsblk -no PKNAME "${root_src}" 2>/dev/null | head -n1 | xargs || true)"
-  if [[ -n "${pkname}" ]]; then
-    printf '/dev/%s\n' "${pkname}"
+  return 1
+}
+
+# Proportional Partition 5 (PERG-DATA) size per docs/LIVE_USB.md §5:
+#   < 384 GB  ->  8 GiB
+#   < 768 GB  -> 16 GiB
+#   >= 768 GB -> 32 GiB
+perg_data_size_gib() {
+  local disk_bytes="${1:-0}"
+  if ! [[ "${disk_bytes}" =~ ^[0-9]+$ ]] || (( disk_bytes <= 0 )); then
+    printf '8\n'
+    return 0
+  fi
+  local gb_384=384000000000
+  local gb_768=768000000000
+  if (( disk_bytes < gb_384 )); then
+    printf '8\n'
+  elif (( disk_bytes < gb_768 )); then
+    printf '16\n'
   else
-    printf '%s\n' "${root_src}"
+    printf '32\n'
+  fi
+}
+
+resolve_device_size_bytes() {
+  if [[ -n "${PERGAMON_DEV_SIZE_BYTES_OVERRIDE:-}" ]]; then
+    printf '%s\n' "${PERGAMON_DEV_SIZE_BYTES_OVERRIDE}"
+    return 0
+  fi
+  if [[ -n "${PERGAMON_DEV_SIZE_OVERRIDE:-}" ]]; then
+    local parsed
+    if parsed="$(parse_size_to_bytes "${PERGAMON_DEV_SIZE_OVERRIDE}")"; then
+      printf '%s\n' "${parsed}"
+      return 0
+    fi
+  fi
+  if [[ -b "${DEVICE}" ]]; then
+    local bytes=""
+    if command -v blockdev >/dev/null 2>&1; then
+      bytes="$(blockdev --getsize64 "${DEVICE}" 2>/dev/null || true)"
+    fi
+    if [[ -z "${bytes}" ]] && command -v lsblk >/dev/null 2>&1; then
+      bytes="$(lsblk -bdn -o SIZE "${DEVICE}" 2>/dev/null | head -n1 | tr -dc '0-9' || true)"
+    fi
+    if [[ -n "${bytes}" ]]; then
+      printf '%s\n' "${bytes}"
+      return 0
+    fi
+  fi
+  printf '0\n'
+}
+
+partition_option_a_tail() {
+  local dev="$1"
+  local data_gib="$2"
+
+  log "Creating Option A partitions on ${dev}: p4 PERGAMON (0700 exFAT, remainder - ${data_gib} GiB) + p5 PERG-DATA (8300 ext4, ${data_gib} GiB)..."
+  sgdisk -e "${dev}"
+  sgdisk -d 5 "${dev}" 2>/dev/null || true
+  sgdisk -d 4 "${dev}" 2>/dev/null || true
+  sgdisk -n 4:0:-"${data_gib}G" -t 4:0700 -c 4:"PERGAMON" "${dev}"
+  sgdisk -n 5:0:0               -t 5:8300 -c 5:"PERG-DATA" "${dev}"
+  partprobe "${dev}" || true
+  udevadm settle 2>/dev/null || sleep 2
+}
+
+unmount_device_partitions() {
+  local dev="$1"
+  local mnt
+  while IFS= read -r mnt; do
+    [[ -n "${mnt}" ]] || continue
+    log "Unmounting active mountpoint ${mnt} on ${dev}..."
+    umount "${mnt}" || die "Failed to unmount ${mnt} on ${dev}; close open files and retry"
+  done < <(lsblk -nr -o MOUNTPOINT "${dev}" 2>/dev/null | awk 'NF' | LC_ALL=C sort -r || true)
+}
+
+is_same_or_partition_of() {
+  local target="$1"
+  local disk="$2"
+  [[ -n "${target}" && -n "${disk}" ]] || return 1
+  if [[ "${target}" == "${disk}" ]]; then
+    return 0
+  fi
+  if [[ "${disk}" =~ [0-9]$ ]]; then
+    [[ "${target}" =~ ^"${disk}"p[0-9]+$ ]] && return 0
+  else
+    [[ "${target}" =~ ^"${disk}"[0-9]+$ ]] && return 0
+  fi
+  return 1
+}
+
+collect_protected_disks() {
+  local -a disks=()
+  if [[ -n "${PERGAMON_ROOT_DISK_OVERRIDE:-}" ]]; then
+    disks+=("${PERGAMON_ROOT_DISK_OVERRIDE}")
+    printf '%s\n' "${disks[@]}"
+    return 0
+  fi
+
+  local mp src name dev_type found_disk
+  for mp in / /boot /boot/efi /usr /var /home /run/live/medium; do
+    src="$(findmnt -vno SOURCE --mountpoint "${mp}" 2>/dev/null | tail -n1 || true)"
+    [[ -n "${src}" ]] || continue
+    # Strip any btrfs/bind subvolume suffix (e.g. /dev/mapper/root[/@]) defensively.
+    src="${src%%\[*}"
+    [[ -n "${src}" ]] || continue
+
+    found_disk=0
+    while read -r name dev_type; do
+      if [[ "${dev_type}" == "disk" && -n "${name}" ]]; then
+        disks+=("${name}")
+        found_disk=1
+      fi
+    done < <(lsblk -nrpo NAME,TYPE -s "${src}" 2>/dev/null || true)
+
+    if (( found_disk == 0 )); then
+      disks+=("${src}")
+    fi
+  done
+
+  if (( ${#disks[@]} > 0 )); then
+    printf '%s\n' "${disks[@]}" | awk '!seen[$0]++'
   fi
 }
 
@@ -266,20 +421,20 @@ check_target_device_safety() {
     die "Target device '${DEVICE}' is not a block device"
   fi
 
-  local root_disk
-  root_disk="$(resolve_root_disk)"
-  if [[ -n "${root_disk}" ]]; then
-    if [[ "${DEVICE}" == "${root_disk}" || "${DEVICE}" == "${root_disk}"* ]]; then
-      die "Refusing to operate on '${DEVICE}': matches running root disk '${root_disk}'"
-    fi
+  local dev_real
+  dev_real="$(readlink -f "${DEVICE}" 2>/dev/null || printf '%s' "${DEVICE}")"
 
-    local dev_real root_real
-    dev_real="$(readlink -f "${DEVICE}" 2>/dev/null || printf '%s' "${DEVICE}")"
-    root_real="$(readlink -f "${root_disk}" 2>/dev/null || printf '%s' "${root_disk}")"
-    if [[ -n "${root_real}" && ( "${dev_real}" == "${root_real}" || "${dev_real}" == "${root_real}"* ) ]]; then
-      die "Refusing to operate on '${DEVICE}' (${dev_real}): matches running root disk '${root_real}'"
+  local protected prot_real
+  while IFS= read -r protected; do
+    [[ -n "${protected}" ]] || continue
+    if is_same_or_partition_of "${DEVICE}" "${protected}"; then
+      die "Refusing to operate on '${DEVICE}': matches protected system disk '${protected}'"
     fi
-  fi
+    prot_real="$(readlink -f "${protected}" 2>/dev/null || printf '%s' "${protected}")"
+    if [[ -n "${prot_real}" ]] && is_same_or_partition_of "${dev_real}" "${prot_real}"; then
+      die "Refusing to operate on '${DEVICE}' (${dev_real}): matches protected system disk '${prot_real}'"
+    fi
+  done < <(collect_protected_disks)
 }
 
 confirm_target_device() {
@@ -333,8 +488,9 @@ check_scratch_safety() {
   check_path="$(nearest_existing_dir "${SCRATCH_DIR}")"
 
   local scratch_src
-  scratch_src="$(findmnt -no SOURCE --target "${check_path}" 2>/dev/null || true)"
-  if [[ -n "${scratch_src}" && ( "${scratch_src}" == "${DEVICE}" || "${scratch_src}" == "${DEVICE}"* ) ]]; then
+  scratch_src="$(findmnt -vno SOURCE --target "${check_path}" 2>/dev/null | tail -n1 || true)"
+  scratch_src="${scratch_src%%\[*}"
+  if [[ -n "${scratch_src}" ]] && is_same_or_partition_of "${scratch_src}" "${DEVICE}"; then
     die "--scratch '${SCRATCH_DIR}' is located on target stick '${DEVICE}' (${scratch_src}); must be on host disk"
   fi
 
@@ -370,13 +526,13 @@ install_host_assets() {
     for target in "${SUPPORTED_TARGETS[@]}"; do
       if [[ -d "${BINS_DIR}/${target}" ]]; then
         mkdir -p "${perg_mnt}/bin/${target}"
-        cp -a "${BINS_DIR}/${target}/." "${perg_mnt}/bin/${target}/"
+        cp -rL "${BINS_DIR}/${target}/." "${perg_mnt}/bin/${target}/"
       fi
     done
   fi
 
-  install -m 0755 "${ASSETS_DIR}/run.sh" "${perg_mnt}/bin/run.sh"
-  install -m 0644 "${ASSETS_DIR}/README.txt" "${perg_mnt}/README.txt"
+  cp -f "${ASSETS_DIR}/run.sh" "${perg_mnt}/bin/run.sh"
+  cp -f "${ASSETS_DIR}/README.txt" "${perg_mnt}/README.txt"
 }
 
 verify_packs() {
@@ -434,17 +590,22 @@ run_flash() {
     check_scratch_safety
   fi
 
+  local disk_bytes data_gib
+  disk_bytes="$(resolve_device_size_bytes)"
+  data_gib="$(perg_data_size_gib "${disk_bytes}")"
+
   if (( DRY_RUN == 1 )); then
     cat <<EOF
 Pergamon Flash Plan (dry-run)
   Mode:               flash
   Target device:      ${DEVICE}
   OS image:           ${IMAGE_PATH}
-  Partition layout:
-    p1 BIOS-BOOT      1 MiB (ef02)
-    p2 PERG-EFI       512 MiB FAT32 (ef00)
-    p3 PERG-SYS       2 GiB ext4
-    p4 PERGAMON       expanded to remainder of ${DEVICE} (ext4 -m 0, 0% reserved blocks)
+  Partition layout (Option A, 5-partition GPT):
+    p1 BIOS-BOOT      1 MiB (ef02 / 21686148-6449-6E6F-744E-656564454649)
+    p2 PERG-EFI       512 MiB FAT32 (ef00 / C12A7328-F81F-11D2-BA4B-00A0C93EC93B)
+    p3 PERG-SYS       2 GiB ext4 (8300 / 0FC63DAF-8483-4772-8E79-3D69D8477DE4)
+    p4 PERGAMON       remainder minus ${data_gib} GiB exFAT (0700 / EBD0A0A2-B9E5-4433-87C0-68B6B72699C7)
+    p5 PERG-DATA      ${data_gib} GiB ext4 (8300 / 0FC63DAF-8483-4772-8E79-3D69D8477DE4)
   Assets:
     bin/<target>/     from ${BINS_DIR:-<none>}
     bin/run.sh        from ${ASSETS_DIR}/run.sh
@@ -468,10 +629,17 @@ EOF
   [[ -f "${IMAGE_PATH}" ]] || die "OS image not found: ${IMAGE_PATH}"
   (( EUID == 0 )) || die "Flashing a block device requires root (or pass --dry-run)"
 
+  local min_bytes=$(( (data_gib + 4) * 1073741824 ))
+  if (( disk_bytes > 0 && disk_bytes < min_bytes )); then
+    die "Target device '${DEVICE}' (${disk_bytes} bytes) is too small for Option A layout (need >= $(( data_gib + 4 )) GiB)"
+  fi
+
   local cmd
-  for cmd in zstd dd sgdisk partprobe e2fsck resize2fs mkfs.ext4 mount umount; do
+  for cmd in zstd dd sgdisk partprobe mkfs.exfat mkfs.ext4 mount umount lsblk; do
     command -v "${cmd}" >/dev/null 2>&1 || die "Required tool not found: ${cmd}"
   done
+
+  unmount_device_partitions "${DEVICE}"
 
   log "Writing OS image ${IMAGE_PATH} to ${DEVICE} (partitions 1-3: BIOS-BOOT, PERG-EFI, PERG-SYS)..."
   zstd -dc "${IMAGE_PATH}" | dd of="${DEVICE}" bs=4M conv=fsync status=progress
@@ -479,32 +647,38 @@ EOF
   partprobe "${DEVICE}" || true
   udevadm settle 2>/dev/null || sleep 2
 
-  log "Expanding partition 4 (PERGAMON) to fill remaining space on ${DEVICE}..."
-  sgdisk -e "${DEVICE}"
-  sgdisk -d 4 -n 4:0:0 -t 4:8300 -c 4:"PERGAMON" "${DEVICE}"
-  partprobe "${DEVICE}" || true
-  udevadm settle 2>/dev/null || sleep 2
+  partition_option_a_tail "${DEVICE}" "${data_gib}"
 
-  local p4
+  local p4 p5
   p4="$(part_path "${DEVICE}" 4)"
-  mkfs.ext4 -F -m 0 -L "PERGAMON" "${p4}"
+  p5="$(part_path "${DEVICE}" 5)"
+  [[ -b "${p4}" && -b "${p5}" ]] || die "Partition nodes '${p4}' and '${p5}' did not appear after partitioning ${DEVICE}"
+
+  if command -v wipefs >/dev/null 2>&1; then
+    wipefs -a "${p4}" "${p5}"
+  fi
+  mkfs.exfat -L "PERGAMON" "${p4}"
+  mkfs.ext4 -F -L "PERG-DATA" "${p5}"
 
   local workdir perg_mnt
   workdir="$(mktemp -d /tmp/pergamon-flash.XXXXXX)"
   perg_mnt="${workdir}/pergamon"
   mkdir -p "${perg_mnt}"
-  trap 'umount "${perg_mnt}" 2>/dev/null || true; rm -rf "${workdir}"' EXIT
+  trap 'umount "${perg_mnt}/data" 2>/dev/null || true; umount "${perg_mnt}" 2>/dev/null || true; rm -rf "${workdir}"' EXIT
 
-  mount "${p4}" "${perg_mnt}"
+  mount -t exfat -o umask=022 "${p4}" "${perg_mnt}"
+  mkdir -p "${perg_mnt}/data"
+  mount -t ext4 "${p5}" "${perg_mnt}/data"
+  mkdir -p "${perg_mnt}/data/live"
   install_host_assets "${perg_mnt}"
 
   if [[ -n "${CORPUS_FROM}" ]]; then
     [[ -d "${CORPUS_FROM}" ]] || die "--corpus-from directory not found: ${CORPUS_FROM}"
     if [[ -d "${CORPUS_FROM}/packs" ]]; then
-      cp -a "${CORPUS_FROM}/packs/." "${perg_mnt}/packs/"
+      cp -rL "${CORPUS_FROM}/packs/." "${perg_mnt}/packs/"
     fi
     if [[ -d "${CORPUS_FROM}/models" ]]; then
-      cp -a "${CORPUS_FROM}/models/." "${perg_mnt}/models/"
+      cp -rL "${CORPUS_FROM}/models/." "${perg_mnt}/models/"
     fi
   elif [[ -n "${PRESET}" ]]; then
     local -a dl_cmd=()
@@ -514,11 +688,126 @@ EOF
 
   verify_packs "${perg_mnt}"
   sync
+  umount "${perg_mnt}/data"
   umount "${perg_mnt}"
   log "Flash complete: ${DEVICE}"
 }
 
+resolve_clone_sources() {
+  local workdir="$1"
+  src_dev=""
+  src_perg_mnt=""
+  src_data_mnt=""
+  cleanup_src_mnt=0
+  cleanup_src_data_mnt=0
+
+  if is_block_dev "${CLONE_FROM}"; then
+    local resolved_src_disk=""
+    resolved_src_disk="$(lsblk -nrpo NAME,TYPE -s "${CLONE_FROM}" 2>/dev/null | awk '$2 == "disk" { print $1; exit }' || true)"
+    if [[ -n "${resolved_src_disk}" ]]; then
+      src_dev="${resolved_src_disk}"
+    else
+      src_dev="${CLONE_FROM}"
+    fi
+  else
+    [[ -d "${CLONE_FROM}" ]] || die "--clone-from must be a mounted directory or block device: ${CLONE_FROM}"
+    src_perg_mnt="${CLONE_FROM%/}"
+    [[ -n "${src_perg_mnt}" ]] || src_perg_mnt="/"
+    local mnt_src
+    mnt_src="$(findmnt -vno SOURCE --target "${src_perg_mnt}" 2>/dev/null | tail -n1 || true)"
+    mnt_src="${mnt_src%%\[*}"
+    if [[ -n "${mnt_src}" ]]; then
+      src_dev="$(lsblk -nrpo NAME,TYPE -s "${mnt_src}" 2>/dev/null | awk '$2 == "disk" { print $1; exit }' || true)"
+    fi
+  fi
+
+  if [[ -z "${src_dev}" ]] || ! is_block_dev "${src_dev}"; then
+    die "Unable to resolve source block device from '${CLONE_FROM}' to copy OS partitions 1-3"
+  fi
+
+  local src_real dst_real
+  src_real="$(readlink -f "${src_dev}" 2>/dev/null || printf '%s' "${src_dev}")"
+  dst_real="$(readlink -f "${DEVICE}" 2>/dev/null || printf '%s' "${DEVICE}")"
+  if [[ "${src_real}" == "${dst_real}" ]]; then
+    die "Refusing to clone source device '${src_dev}' (${src_real}) onto itself ('${DEVICE}')"
+  fi
+
+  if is_block_dev "${CLONE_FROM}"; then
+    local src_p4 existing_p4_mnt
+    src_p4="$(part_path "${src_dev}" 4)"
+    existing_p4_mnt="$(findmnt -rn -o TARGET -S "${src_p4}" 2>/dev/null | head -n1 || true)"
+    if [[ -n "${existing_p4_mnt}" ]]; then
+      src_perg_mnt="${existing_p4_mnt}"
+    else
+      src_perg_mnt="${workdir}/src-pergamon"
+      mkdir -p "${src_perg_mnt}"
+      mount -o ro "${src_p4}" "${src_perg_mnt}"
+      cleanup_src_mnt=1
+    fi
+  fi
+
+  if (( WITH_DATA == 1 )); then
+    if mountpoint -q "${src_perg_mnt}/data"; then
+      src_data_mnt="${src_perg_mnt}/data"
+    else
+      local src_p5
+      src_p5="$(part_path "${src_dev}" 5)"
+      if is_block_dev "${src_p5}"; then
+        local existing_p5_mnt
+        existing_p5_mnt="$(findmnt -rn -o TARGET -S "${src_p5}" 2>/dev/null | head -n1 || true)"
+        if [[ -n "${existing_p5_mnt}" ]]; then
+          src_data_mnt="${existing_p5_mnt}"
+        else
+          local src_p5_probe="" src_p5_rc=0 src_p5_type=""
+          src_p5_probe="$(blkid -p -D -o export "${src_p5}" 2>/dev/null)" || src_p5_rc=$?
+          if (( src_p5_rc == 0 )); then
+            src_p5_type="$(printf '%s\n' "${src_p5_probe}" | sed -n 's/^TYPE=//p' | head -n1)"
+          fi
+          if [[ "${src_p5_type}" == "ext4" ]]; then
+            src_data_mnt="${workdir}/src-data"
+            mkdir -p "${src_data_mnt}"
+            mount -t ext4 -o ro "${src_p5}" "${src_data_mnt}"
+            cleanup_src_data_mnt=1
+          else
+            log "Note: source Partition 5 (${src_p5}) is not formatted ext4 (TYPE='${src_p5_type:-none}'); skipping Partition 5 data copy."
+          fi
+        fi
+      else
+        src_data_mnt="${src_perg_mnt}/data"
+      fi
+    fi
+  fi
+}
+
+copy_clone_payload() {
+  local src_perg="$1"
+  local src_data="$2"
+  local dst_perg="$3"
+
+  local item
+  for item in packs models bin; do
+    if [[ -d "${src_perg}/${item}" ]]; then
+      cp -rL "${src_perg}/${item}/." "${dst_perg}/${item}/"
+    fi
+  done
+  if [[ -f "${src_perg}/README.txt" ]]; then
+    cp -f "${src_perg}/README.txt" "${dst_perg}/README.txt"
+  else
+    cp -f "${ASSETS_DIR}/README.txt" "${dst_perg}/README.txt"
+  fi
+
+  if (( WITH_DATA == 1 )) && [[ -n "${src_data}" && -d "${src_data}" ]]; then
+    cp -a "${src_data}/." "${dst_perg}/data/"
+  fi
+  rm -f "${dst_perg}/data/live/pergamon.toml"
+  mkdir -p "${dst_perg}/data/live"
+}
+
 run_clone() {
+  local disk_bytes data_gib
+  disk_bytes="$(resolve_device_size_bytes)"
+  data_gib="$(perg_data_size_gib "${disk_bytes}")"
+
   if (( DRY_RUN == 1 )); then
     cat <<EOF
 Pergamon Clone Plan (dry-run)
@@ -526,14 +815,15 @@ Pergamon Clone Plan (dry-run)
   Source:             ${CLONE_FROM}
   Target device:      ${DEVICE}
   OS partitions:      copy BIOS-BOOT, PERG-EFI, PERG-SYS from ${CLONE_FROM} to ${DEVICE}
-  PERGAMON partition: ext4 -m 0, label PERGAMON
+  PERGAMON partition: p4 exFAT (0700), label PERGAMON (remainder minus ${data_gib} GiB)
+  PERG-DATA partition: p5 ext4 (8300), label PERG-DATA (${data_gib} GiB)
   Copied content:     packs/, models/, bin/, README.txt
   Excluded:           data/live/pergamon.toml (fresh admin_token generated on first boot)
 EOF
     if (( WITH_DATA == 1 )); then
-      printf '  User data/:         copied (--with-data), still excluding data/live/pergamon.toml\n'
+      printf '  User data/:         copied (--with-data) to PERG-DATA, still excluding data/live/pergamon.toml\n'
     else
-      printf '  User data/:         empty (pass --with-data to copy user data)\n'
+      printf '  User data/:         empty on PERG-DATA (pass --with-data to copy user data)\n'
     fi
     printf '  Verification:       pergamon verify across all .perg packs on PERGAMON\n'
     return 0
@@ -542,73 +832,66 @@ EOF
   [[ -e "${CLONE_FROM}" ]] || die "Clone source not found: ${CLONE_FROM}"
   (( EUID == 0 )) || die "Cloning to a block device requires root (or pass --dry-run)"
 
-  local src_dev="" src_perg_mnt="" cleanup_src_mnt=0
+  local min_bytes=$(( (data_gib + 4) * 1073741824 ))
+  if (( disk_bytes > 0 && disk_bytes < min_bytes )); then
+    die "Target device '${DEVICE}' (${disk_bytes} bytes) is too small for Option A layout (need >= $(( data_gib + 4 )) GiB)"
+  fi
+
+  local cmd
+  for cmd in dd sgdisk partprobe mkfs.exfat mkfs.ext4 mount umount mountpoint findmnt blkid lsblk; do
+    command -v "${cmd}" >/dev/null 2>&1 || die "Required tool not found: ${cmd}"
+  done
+
+  local src_dev="" src_perg_mnt="" src_data_mnt="" cleanup_src_mnt=0 cleanup_src_data_mnt=0
   local workdir
   workdir="$(mktemp -d /tmp/pergamon-clone.XXXXXX)"
   local dst_perg_mnt="${workdir}/dst-pergamon"
   mkdir -p "${dst_perg_mnt}"
-  trap 'umount "${dst_perg_mnt}" 2>/dev/null || true; if (( cleanup_src_mnt == 1 )); then umount "${src_perg_mnt}" 2>/dev/null || true; fi; rm -rf "${workdir}"' EXIT
+  trap 'umount "${dst_perg_mnt}/data" 2>/dev/null || true; umount "${dst_perg_mnt}" 2>/dev/null || true; if (( cleanup_src_data_mnt == 1 )); then umount "${src_data_mnt}" 2>/dev/null || true; fi; if (( cleanup_src_mnt == 1 )); then umount "${src_perg_mnt}" 2>/dev/null || true; fi; rm -rf "${workdir}"' EXIT
 
-  if [[ -b "${CLONE_FROM}" ]]; then
-    src_dev="${CLONE_FROM}"
-    src_perg_mnt="${workdir}/src-pergamon"
-    mkdir -p "${src_perg_mnt}"
-    mount -o ro "$(part_path "${src_dev}" 4)" "${src_perg_mnt}"
-    cleanup_src_mnt=1
-  else
-    [[ -d "${CLONE_FROM}" ]] || die "--clone-from must be a mounted directory or block device: ${CLONE_FROM}"
-    src_perg_mnt="${CLONE_FROM}"
-    local mnt_src pkname
-    mnt_src="$(findmnt -no SOURCE --target "${CLONE_FROM}" 2>/dev/null || true)"
-    if [[ -n "${mnt_src}" ]]; then
-      pkname="$(lsblk -no PKNAME "${mnt_src}" 2>/dev/null | head -n1 | xargs || true)"
-      if [[ -n "${pkname}" ]]; then
-        src_dev="/dev/${pkname}"
-      fi
-    fi
-  fi
+  resolve_clone_sources "${workdir}"
 
-  if [[ -n "${src_dev}" && -b "${src_dev}" ]]; then
-    log "Copying GPT and OS partitions (1-3: BIOS-BOOT, PERG-EFI, PERG-SYS) from ${src_dev} to ${DEVICE}..."
-    sgdisk --replicate="${DEVICE}" "${src_dev}"
-    sgdisk -G "${DEVICE}"
-    partprobe "${DEVICE}" || true
-    udevadm settle 2>/dev/null || sleep 2
+  unmount_device_partitions "${DEVICE}"
 
-    local p
-    for p in 1 2 3; do
-      dd if="$(part_path "${src_dev}" "${p}")" of="$(part_path "${DEVICE}" "${p}")" bs=4M conv=fsync status=progress
-    done
-  else
-    die "Unable to resolve source block device from '${CLONE_FROM}' to copy OS partitions 1-3"
-  fi
+  log "Creating fresh Option A GPT on ${DEVICE} and copying OS partitions (1-3: BIOS-BOOT, PERG-EFI, PERG-SYS) from ${src_dev}..."
+  sgdisk --zap-all "${DEVICE}"
+  sgdisk -n 1:2048:+1M   -t 1:ef02 -c 1:"BIOS-BOOT" "${DEVICE}"
+  sgdisk -n 2:0:+512M    -t 2:ef00 -c 2:"PERG-EFI"  "${DEVICE}"
+  sgdisk -n 3:0:+2048M   -t 3:8300 -c 3:"PERG-SYS"  "${DEVICE}"
+  partition_option_a_tail "${DEVICE}" "${data_gib}"
 
-  local dst_p4
-  dst_p4="$(part_path "${DEVICE}" 4)"
-  mkfs.ext4 -F -m 0 -L "PERGAMON" "${dst_p4}"
-  mount "${dst_p4}" "${dst_perg_mnt}"
+  # Copy the 440-byte BIOS MBR bootstrap code without touching the protective GPT table.
+  dd if="${src_dev}" of="${DEVICE}" bs=440 count=1 conv=notrunc
 
-  mkdir -p "${dst_perg_mnt}/packs" "${dst_perg_mnt}/models" "${dst_perg_mnt}/bin" "${dst_perg_mnt}/data"
-  local item
-  for item in packs models bin; do
-    if [[ -d "${src_perg_mnt}/${item}" ]]; then
-      cp -a "${src_perg_mnt}/${item}/." "${dst_perg_mnt}/${item}/"
-    fi
+  local p
+  for p in 1 2 3; do
+    dd if="$(part_path "${src_dev}" "${p}")" of="$(part_path "${DEVICE}" "${p}")" bs=4M conv=fsync status=progress
   done
-  if [[ -f "${src_perg_mnt}/README.txt" ]]; then
-    cp -f "${src_perg_mnt}/README.txt" "${dst_perg_mnt}/README.txt"
-  else
-    install -m 0644 "${ASSETS_DIR}/README.txt" "${dst_perg_mnt}/README.txt"
-  fi
 
-  if (( WITH_DATA == 1 )) && [[ -d "${src_perg_mnt}/data" ]]; then
-    cp -a "${src_perg_mnt}/data/." "${dst_perg_mnt}/data/"
+  local dst_p4 dst_p5
+  dst_p4="$(part_path "${DEVICE}" 4)"
+  dst_p5="$(part_path "${DEVICE}" 5)"
+  [[ -b "${dst_p4}" && -b "${dst_p5}" ]] || die "Partition nodes '${dst_p4}' and '${dst_p5}' did not appear after partitioning ${DEVICE}"
+
+  if command -v wipefs >/dev/null 2>&1; then
+    wipefs -a "${dst_p4}" "${dst_p5}"
   fi
-  rm -f "${dst_perg_mnt}/data/live/pergamon.toml"
+  mkfs.exfat -L "PERGAMON" "${dst_p4}"
+  mkfs.ext4 -F -L "PERG-DATA" "${dst_p5}"
+
+  mount -t exfat -o umask=022 "${dst_p4}" "${dst_perg_mnt}"
+  mkdir -p "${dst_perg_mnt}/packs" "${dst_perg_mnt}/models" "${dst_perg_mnt}/bin" "${dst_perg_mnt}/data"
+  mount -t ext4 "${dst_p5}" "${dst_perg_mnt}/data"
+
+  copy_clone_payload "${src_perg_mnt}" "${src_data_mnt}" "${dst_perg_mnt}"
 
   verify_packs "${dst_perg_mnt}"
   sync
+  umount "${dst_perg_mnt}/data"
   umount "${dst_perg_mnt}"
+  if (( cleanup_src_data_mnt == 1 )); then
+    umount "${src_data_mnt}"
+  fi
   if (( cleanup_src_mnt == 1 )); then
     umount "${src_perg_mnt}"
   fi
@@ -666,7 +949,7 @@ Pergamon A/B OS Update Plan (dry-run)
   Active slot:        ${active_slot} (detected on PERG-EFI/PERG-SYS)
   Target slot:        ${target_slot} (write squashfs to PERG-SYS:/live/${target_slot}/filesystem.squashfs and kernel/initrd to PERG-EFI:/${target_slot}/)
   Fallback slot:      ${active_slot} (preserved in GRUB config as fallback entry)
-  Partition 4:        PERGAMON is untouched
+  Partitions 4 & 5:   PERGAMON is untouched; PERG-DATA is untouched
 EOF
     return 0
   fi
@@ -702,7 +985,7 @@ EOF
     target_slot="slot-a"
   fi
 
-  log "Active slot: ${active_slot}; updating inactive slot: ${target_slot} (PERGAMON partition untouched)..."
+  log "Active slot: ${active_slot}; updating inactive slot: ${target_slot} (PERGAMON and PERG-DATA untouched)..."
 
   mkdir -p "${dst_efi}/${target_slot}" "${dst_sys}/live/${target_slot}"
   cp -f "${src_efi}/slot-a/vmlinuz" "${dst_efi}/${target_slot}/vmlinuz"
@@ -715,7 +998,7 @@ EOF
   umount "${src_efi}" "${src_sys}" "${dst_efi}" "${dst_sys}"
   losetup -d "${src_loop}"
   src_loop=""
-  log "A/B OS update complete: booted slot=${target_slot}, fallback=${active_slot} (PERGAMON untouched)"
+  log "A/B OS update complete: booted slot=${target_slot}, fallback=${active_slot} (PERGAMON and PERG-DATA untouched)"
 }
 
 main() {
@@ -739,4 +1022,6 @@ main() {
   esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

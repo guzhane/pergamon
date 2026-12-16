@@ -1,6 +1,6 @@
 [Unit]
 Description=Pergamon Offline Reference & Survival Library Server
-After=network-online.target local-fs.target
+After=network-online.target local-fs.target pergamon-data-mount.service mnt-pergamon.mount mnt-pergamon-data.mount
 Wants=network-online.target
 RequiresMountsFor=/mnt/pergamon
 ConditionPathIsMountPoint=/mnt/pergamon
@@ -9,7 +9,7 @@ ConditionPathIsMountPoint=/mnt/pergamon
 Type=simple
 User=pergamon
 Group=pergamon
-ExecStartPre=+/bin/sh -c 'mountpoint -q /mnt/pergamon && /usr/bin/install -d -m 0755 -o root -g pergamon /mnt/pergamon/packs /mnt/pergamon/models && /usr/bin/install -d -m 0755 -o pergamon -g pergamon /mnt/pergamon/data && chown -R pergamon:pergamon /mnt/pergamon/data'
+ExecStartPre=+/bin/sh -ec 'mountpoint -q /mnt/pergamon; fs=$(findmnt -rn -o FSTYPE --mountpoint /mnt/pergamon 2>/dev/null | tail -n1 || true); if [ "$fs" = "exfat" ] || [ "$fs" = "vfat" ]; then mkdir -p /mnt/pergamon/packs /mnt/pergamon/models /mnt/pergamon/data; else /usr/bin/install -d -m 0755 -o root -g pergamon /mnt/pergamon/packs /mnt/pergamon/models; /usr/bin/install -d -m 0755 -o pergamon -g pergamon /mnt/pergamon/data; fi; data_fs=$(findmnt -rn -o FSTYPE --target /mnt/pergamon/data 2>/dev/null | tail -n1 || true); if [ -n "$data_fs" ] && [ "$data_fs" != "exfat" ] && [ "$data_fs" != "vfat" ]; then /usr/bin/install -d -m 0755 -o pergamon -g pergamon /mnt/pergamon/data; chown -R pergamon:pergamon /mnt/pergamon/data; if [ -f /mnt/pergamon/data/live/pergamon.toml ]; then chown root:pergamon /mnt/pergamon/data/live/pergamon.toml; chmod 0640 /mnt/pergamon/data/live/pergamon.toml; fi; fi'
 ExecStart=/usr/local/bin/pergamon serve --config /etc/pergamon/pergamon.toml
 Restart=on-failure
 RestartSec=5

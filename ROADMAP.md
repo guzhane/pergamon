@@ -524,7 +524,7 @@ Companion specification: [docs/LIVE_USB.md](./docs/LIVE_USB.md). Scope covers Ph
 
 Companion specifications: [docs/IMAGER.md](./docs/IMAGER.md) and [docs/LIVE_USB.md](./docs/LIVE_USB.md#5-disk-layout). Replaces the manual `.toml` + terminal workflow for everyday users with a native-feeling Tauri v2 desktop utility (Windows, macOS, Linux) that flashes the 5-partition Option A layout (`PERGAMON` exFAT + `PERG-DATA` ext4) and streams resumable, BLAKE3-verified pack downloads directly onto the USB drive.
 
-### `[ ]` PGM-1001 — Option A 5-Partition Layout (`PERGAMON` exFAT + `PERG-DATA` ext4)
+### `[x]` PGM-1001 — Option A 5-Partition Layout (`PERGAMON` exFAT + `PERG-DATA` ext4)
 - **Priority**: `P0` · **Size**: `M` · **Depends on**: `PGM-903`, `PGM-908`
 - **Scope**: Update `deploy/live/`, `deploy/appliance/setup-appliance.sh`, `deploy/systemd/pergamon.service`, and `scripts/pergamon-flash` to support the 5-partition GPT layout: Partition 4 `PERGAMON` (`exFAT`, Microsoft Basic Data GUID) mounted at `/mnt/pergamon` with `uid=pergamon,gid=pergamon,umask=022`, and Partition 5 `PERG-DATA` (`ext4`, Linux Filesystem GUID `0FC63DAF-...`, sized `8/16/32 GiB` by drive class) auto-formatted on first boot if blank and mounted at `/mnt/pergamon/data`. Preserve full backwards compatibility with legacy single-partition `ext4` sticks.
 - **Acceptance Criteria**:
