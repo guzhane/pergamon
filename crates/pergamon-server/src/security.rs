@@ -33,8 +33,10 @@ pub const DEFAULT_HTML_CSP: &str = "default-src 'self'; img-src 'self' data:; me
 pub const SANDBOX_ASSET_CSP: &str =
     "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox";
 
-/// Maximum HTML response size (4 MiB) buffered for `<meta name="csrf-token">` and form action injection.
-const MAX_HTML_REWRITE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum HTML response size (32 MiB, matching `MAX_SOLID_BLOCK_RAW_BYTES`) buffered
+/// for `<meta name="csrf-token">` and form action injection so large standalone books
+/// (e.g. *Shakespeare's First Folio* or omnibus volumes) render with CSRF forms intact.
+const MAX_HTML_REWRITE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Number of consecutive failed admin authentication attempts allowed before exponential
 /// cooldown begins.

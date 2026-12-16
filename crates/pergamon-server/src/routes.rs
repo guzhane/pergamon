@@ -26,7 +26,7 @@ use pergamon_core::library::annotations::{Annotation, apply_inline_highlights};
 use pergamon_core::library::bookmarks::JumpBackInItem;
 use pergamon_core::library::wiki::LocalSearchHit;
 use pergamon_core::models::{DetectedModel, scan_models_dir, verify_model_blake3};
-use pergamon_core::pack::reader::PackReader;
+use pergamon_core::pack::reader::{PackReader, TopicQueryOptions, TopicSort};
 use pergamon_core::pack::types::{DocType, DocumentRecord};
 use pergamon_core::taxonomy::{CIVILIZATION_PILLARS, find_pillar};
 
@@ -211,8 +211,37 @@ struct DocCardView {
     href: String,
     title: String,
     author: String,
+    author_href: String,
     doc_type: String,
     summary: String,
+    language: String,
+    published_year: Option<i64>,
+    word_count: u64,
+    word_count_label: String,
+}
+
+fn format_word_count(wc: u64) -> String {
+    if wc == 0 {
+        String::new()
+    } else if wc >= 1_000_000 {
+        format!("{:.1}M words", wc as f64 / 1_000_000.0)
+    } else if wc >= 1_000 {
+        format!("{}k words", (wc + 500) / 1_000)
+    } else {
+        format!("{wc} words")
+    }
+}
+
+fn format_count_commas(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn unescape_html_entities(raw: &str) -> String {
@@ -250,8 +279,13 @@ impl From<FederatedHit> for DocCardView {
             href: hit.href,
             title,
             author,
+            author_href: String::new(),
             doc_type: hit.doc_type.to_string(),
             summary,
+            language: String::new(),
+            published_year: None,
+            word_count: 0,
+            word_count_label: String::new(),
         }
     }
 }
@@ -277,6 +311,9 @@ impl DocCardView {
             .map(unescape_html_entities)
             .unwrap_or_default();
         let summary = search::clean_list_excerpt(&title, &raw_summary, &heading_refs);
+        let language = doc.language.trim().to_ascii_uppercase();
+        let word_count = doc.word_count;
+        let word_count_label = format_word_count(word_count);
         Self {
             pack_id: entry.pack_id.clone(),
             pack_title: entry.meta.title.clone(),
@@ -284,8 +321,13 @@ impl DocCardView {
             href,
             title,
             author,
+            author_href: String::new(),
             doc_type: doc.doc_type.to_string(),
             summary,
+            language,
+            published_year: doc.published_year,
+            word_count,
+            word_count_label,
         }
     }
 
@@ -318,8 +360,13 @@ impl DocCardView {
             href,
             title: hit.title,
             author: hit.author,
+            author_href: String::new(),
             doc_type,
             summary,
+            language: String::new(),
+            published_year: None,
+            word_count: 0,
+            word_count_label: String::new(),
         }
     }
 }
@@ -332,11 +379,30 @@ struct TopicTemplate {
     keeper_available: bool,
     slug: String,
     title: String,
-    description: String,
+    pillar_title: String,
+    pillar_doc_count_label: String,
+    is_subtopic: bool,
     subtopics: Vec<SubtopicView>,
+    packs: Vec<TopicPackOption>,
+    languages: Vec<String>,
     docs: Vec<DocCardView>,
+    total_count: u64,
+    total_count_label: String,
+    showing_start: usize,
+    showing_end: usize,
     active_filter: &'static str,
-    filter_query_suffix: &'static str,
+    active_sort: &'static str,
+    selected_lang: String,
+    selected_pack: String,
+    selected_author: String,
+    clear_author_href: String,
+    search_query: String,
+    clear_search_href: String,
+    has_active_filters: bool,
+    clear_filters_href: String,
+    pillar_href: String,
+    filter_articles_href: String,
+    filter_all_href: String,
     page: usize,
     prev_href: String,
     next_href: String,
@@ -345,8 +411,15 @@ struct TopicTemplate {
 }
 
 struct SubtopicView {
-    slug: &'static str,
     title: &'static str,
+    href: String,
+    count_label: String,
+    active: bool,
+}
+
+struct TopicPackOption {
+    pack_id: String,
+    title: String,
 }
 
 #[derive(Template)]
@@ -530,12 +603,20 @@ struct SearchQueryParams {
 struct TopicQueryParams {
     page: Option<usize>,
     filter: Option<String>,
+    sort: Option<String>,
+    lang: Option<String>,
+    pack: Option<String>,
+    author: Option<String>,
+    letter: Option<String>,
+    q: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum TopicFilter {
     Books,
     Articles,
+    Qa,
+    Videos,
     All,
 }
 
@@ -543,6 +624,8 @@ impl TopicFilter {
     fn from_param(raw: Option<&str>) -> Self {
         match raw.map(str::trim) {
             Some("articles") => Self::Articles,
+            Some("qa") => Self::Qa,
+            Some("videos") => Self::Videos,
             Some("all") => Self::All,
             _ => Self::Books,
         }
@@ -552,6 +635,8 @@ impl TopicFilter {
         match self {
             Self::Books => "books",
             Self::Articles => "articles",
+            Self::Qa => "qa",
+            Self::Videos => "videos",
             Self::All => "all",
         }
     }
@@ -560,32 +645,168 @@ impl TopicFilter {
         match self {
             Self::Books => Some(&[DocType::Book, DocType::Manual]),
             Self::Articles => Some(&[DocType::Article]),
+            Self::Qa => Some(&[DocType::Qa]),
+            Self::Videos => Some(&[DocType::Video]),
             Self::All => None,
         }
     }
 
     fn includes_local_kind(self, kind: &str) -> bool {
         match self {
-            Self::Books => false,
+            Self::Books | Self::Qa | Self::Videos => false,
             Self::Articles => kind == "wiki",
             Self::All => true,
         }
     }
+}
 
-    const fn query_suffix(self) -> &'static str {
-        match self {
-            Self::Books => "",
-            Self::Articles => "?filter=articles",
-            Self::All => "?filter=all",
+fn topic_sort_from_param(raw: Option<&str>, has_search: bool) -> TopicSort {
+    match raw.map(str::trim) {
+        Some("featured") => TopicSort::Featured,
+        Some("relevance") => TopicSort::Relevance,
+        Some("title_asc") => TopicSort::TitleAsc,
+        Some("title_desc") => TopicSort::TitleDesc,
+        Some("author_asc") => TopicSort::AuthorAsc,
+        Some("longest") => TopicSort::Longest,
+        Some("shortest") => TopicSort::Shortest,
+        Some("year_desc") => TopicSort::YearDesc,
+        Some("year_asc") => TopicSort::YearAsc,
+        _ => {
+            if has_search {
+                TopicSort::Relevance
+            } else {
+                TopicSort::Featured
+            }
+        }
+    }
+}
+
+const fn topic_sort_as_str(sort: TopicSort) -> &'static str {
+    match sort {
+        TopicSort::Featured => "featured",
+        TopicSort::Relevance => "relevance",
+        TopicSort::TitleAsc => "title_asc",
+        TopicSort::TitleDesc => "title_desc",
+        TopicSort::AuthorAsc => "author_asc",
+        TopicSort::Longest => "longest",
+        TopicSort::Shortest => "shortest",
+        TopicSort::YearDesc => "year_desc",
+        TopicSort::YearAsc => "year_asc",
+    }
+}
+
+fn normalize_letter_param(raw: Option<&str>) -> String {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if trimmed == "#" {
+        "#".to_owned()
+    } else if trimmed.len() == 1 && trimmed.as_bytes()[0].is_ascii_alphabetic() {
+        trimmed.to_ascii_uppercase()
+    } else {
+        String::new()
+    }
+}
+
+fn url_encode_query_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            other => {
+                let _ = write!(&mut out, "%{other:02X}");
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone)]
+struct TopicUrlState {
+    filter: TopicFilter,
+    sort: TopicSort,
+    lang: String,
+    pack: String,
+    author: String,
+    letter: String,
+    q: String,
+}
+
+impl TopicUrlState {
+    fn build_query(&self, page: Option<usize>) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.filter != TopicFilter::Books {
+            parts.push(format!("filter={}", self.filter.as_str()));
+        }
+        let default_sort = if self.q.is_empty() {
+            TopicSort::Featured
+        } else {
+            TopicSort::Relevance
+        };
+        if self.sort != default_sort {
+            parts.push(format!("sort={}", topic_sort_as_str(self.sort)));
+        }
+        if !self.lang.is_empty() {
+            parts.push(format!("lang={}", url_encode_query_value(&self.lang)));
+        }
+        if !self.pack.is_empty() {
+            parts.push(format!("pack={}", url_encode_query_value(&self.pack)));
+        }
+        if !self.author.is_empty() {
+            parts.push(format!("author={}", url_encode_query_value(&self.author)));
+        }
+        if !self.letter.is_empty() {
+            parts.push(format!("letter={}", url_encode_query_value(&self.letter)));
+        }
+        if !self.q.is_empty() {
+            parts.push(format!("q={}", url_encode_query_value(&self.q)));
+        }
+        if let Some(p) = page
+            && p > 1
+        {
+            parts.push(format!("page={p}"));
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("?{}", parts.join("&"))
         }
     }
 
-    fn page_href(self, page: usize) -> String {
-        match self {
-            Self::Books => format!("?page={page}"),
-            Self::Articles => format!("?filter=articles&page={page}"),
-            Self::All => format!("?filter=all&page={page}"),
+    fn href_for_slug(&self, slug: &str, page: Option<usize>) -> String {
+        format!("/topic/{slug}{}", self.build_query(page))
+    }
+
+    fn with_filter(&self, filter: TopicFilter) -> Self {
+        let mut next = self.clone();
+        next.filter = filter;
+        next
+    }
+
+    fn without_search(&self) -> Self {
+        let mut next = self.clone();
+        next.q.clear();
+        if next.sort == TopicSort::Relevance {
+            next.sort = TopicSort::Featured;
         }
+        next
+    }
+
+    fn with_author(&self, author: &str) -> Self {
+        let mut next = self.clone();
+        next.author = author.to_owned();
+        next.q.clear();
+        if next.sort == TopicSort::Relevance {
+            next.sort = TopicSort::Featured;
+        }
+        next
+    }
+
+    fn without_author(&self) -> Self {
+        let mut next = self.clone();
+        next.author.clear();
+        next
     }
 }
 
@@ -780,7 +1001,7 @@ async fn search_handler(
             })
             .collect();
         if !selected_taxon_bg.is_empty() && !topics.iter().any(|t| t.slug == selected_taxon_bg) {
-            let (title, _, _) = resolve_topic_metadata(&selected_taxon_bg);
+            let (title, _, _, _, _, _) = resolve_topic_metadata(&selected_taxon_bg);
             topics.push(TopicOptionView {
                 slug: selected_taxon_bg,
                 title,
@@ -855,6 +1076,127 @@ fn clean_alpha_sort_key(title: &str) -> String {
     }
 }
 
+fn relevance_tier(card: &DocCardView, search_terms: &[String]) -> u8 {
+    if search_terms.is_empty() {
+        return 0;
+    }
+    let author_l = card.author.to_ascii_lowercase();
+    let title_l = card.title.to_ascii_lowercase();
+    if search_terms.iter().all(|t| author_l.contains(t.as_str())) {
+        0
+    } else if search_terms.iter().all(|t| title_l.contains(t.as_str())) {
+        1
+    } else if search_terms
+        .iter()
+        .any(|t| author_l.contains(t.as_str()) || title_l.contains(t.as_str()))
+    {
+        2
+    } else {
+        3
+    }
+}
+
+fn featured_rank_key(card: &DocCardView) -> (u8, u8, std::cmp::Reverse<u64>) {
+    let title_l = card.title.to_ascii_lowercase();
+    let author_t = card.author.trim();
+    let has_author = !author_t.is_empty() && !author_t.eq_ignore_ascii_case("unknown");
+    let starts_alpha = card
+        .title
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_alphabetic());
+    let is_boilerplate = title_l.contains("project gutenberg")
+        || title_l.contains("complete works")
+        || title_l.contains("works of ")
+        || title_l.contains("world factbook");
+    let tier = if card.word_count >= 15_000
+        && has_author
+        && card.title.len() <= 80
+        && starts_alpha
+        && !is_boilerplate
+    {
+        0
+    } else if card.word_count >= 3_000 {
+        1
+    } else {
+        2
+    };
+    let foundational = match card.published_year {
+        Some(y) if (1971..=2002).contains(&y) => 0,
+        _ => 1,
+    };
+    (tier, foundational, std::cmp::Reverse(card.word_count))
+}
+
+fn compare_topic_docs(
+    sort: TopicSort,
+    search_terms: &[String],
+    a: &(u8, bool, String, DocCardView),
+    b: &(u8, bool, String, DocCardView),
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let base = a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1));
+    if base != Ordering::Equal {
+        return base;
+    }
+    let primary = match sort {
+        TopicSort::Featured => featured_rank_key(&a.3).cmp(&featured_rank_key(&b.3)),
+        TopicSort::Relevance => {
+            relevance_tier(&a.3, search_terms).cmp(&relevance_tier(&b.3, search_terms))
+        }
+        TopicSort::TitleAsc => a.2.cmp(&b.2),
+        TopicSort::TitleDesc => b.2.cmp(&a.2),
+        TopicSort::AuthorAsc => {
+            let norm_author = |s: &str| {
+                let t = s.trim();
+                let missing = t.is_empty() || t.eq_ignore_ascii_case("unknown");
+                (missing, t.to_lowercase())
+            };
+            norm_author(&a.3.author).cmp(&norm_author(&b.3.author))
+        }
+        TopicSort::Longest => b.3.word_count.cmp(&a.3.word_count),
+        TopicSort::Shortest => {
+            let ka = (a.3.word_count == 0, a.3.word_count);
+            let kb = (b.3.word_count == 0, b.3.word_count);
+            ka.cmp(&kb)
+        }
+        TopicSort::YearDesc => match (a.3.published_year, b.3.published_year) {
+            (Some(ya), Some(yb)) => yb.cmp(&ya),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        },
+        TopicSort::YearAsc => match (a.3.published_year, b.3.published_year) {
+            (Some(ya), Some(yb)) => ya.cmp(&yb),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        },
+    };
+    primary
+        .then_with(|| a.2.cmp(&b.2))
+        .then_with(|| a.3.title.to_lowercase().cmp(&b.3.title.to_lowercase()))
+        .then_with(|| a.3.title.cmp(&b.3.title))
+        .then_with(|| a.3.pack_id.cmp(&b.3.pack_id))
+        .then_with(|| a.3.slug.cmp(&b.3.slug))
+}
+
+fn matches_letter(title: &str, letter: &str) -> bool {
+    if letter.is_empty() {
+        return true;
+    }
+    let first = title
+        .trim_start_matches(|c: char| matches!(c, '\'' | '"' | '(' | '[' | ' '))
+        .chars()
+        .next()
+        .map(|c| c.to_ascii_uppercase());
+    if letter == "#" {
+        !matches!(first, Some('A'..='Z'))
+    } else {
+        first == letter.chars().next().map(|c| c.to_ascii_uppercase())
+    }
+}
+
 async fn topic_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -865,30 +1207,106 @@ async fn topic_handler(
     let keeper_available = state.keeper.is_available().await;
     let slug = raw_slug.trim_matches('/').to_owned();
     let filter = TopicFilter::from_param(query.filter.as_deref());
+    let selected_lang = query
+        .lang
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let selected_pack = query.pack.as_deref().map(str::trim).unwrap_or("").to_owned();
+    let selected_author = query
+        .author
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let selected_letter = normalize_letter_param(query.letter.as_deref());
+    let search_query = query.q.as_deref().map(str::trim).unwrap_or("").to_owned();
+    let sort = topic_sort_from_param(query.sort.as_deref(), !search_query.is_empty());
+
+    let url_state = TopicUrlState {
+        filter,
+        sort,
+        lang: selected_lang.clone(),
+        pack: selected_pack.clone(),
+        author: selected_author.clone(),
+        letter: selected_letter.clone(),
+        q: search_query.clone(),
+    };
+
     let allowed_doc_types = filter.pack_doc_types();
     let page = query.page.unwrap_or(1).clamp(1, MAX_TOPIC_PAGE);
     let offset = (page - 1).saturating_mul(TOPIC_PAGE_SIZE);
     let per_source_fetch = offset.saturating_add(TOPIC_PAGE_SIZE).saturating_add(1);
 
-    let (title, description, subtopics) = resolve_topic_metadata(&slug);
+    let (title, _description, pillar_slug, pillar_title, is_subtopic, raw_subtopics) =
+        resolve_topic_metadata(&slug);
     let state_bg = Arc::clone(&state);
     let slug_bg = slug.clone();
+    let pillar_slug_bg = pillar_slug.clone();
+    let lang_bg = selected_lang.clone();
+    let pack_bg = selected_pack.clone();
+    let author_bg = selected_author.clone();
+    let letter_bg = selected_letter.clone();
+    let search_bg = search_query.clone();
 
     let loaded = tokio::task::spawn_blocking(move || {
         let active_profile = profiles_routes::active_profile_name(&state_bg, &headers);
         let requested_pillar = slug_bg.split('/').next().unwrap_or(slug_bg.as_str());
         let mut all_docs: Vec<(u8, bool, String, DocCardView)> = Vec::new();
+        let mut total_count: u64 = 0;
+
+        let catalog = state_bg.registry.list_catalog();
+
+        // Aggregate pillar/subtopic counts and available packs/languages for this pillar.
+        let use_filtered_counts = !search_bg.is_empty()
+            || !author_bg.is_empty()
+            || !lang_bg.is_empty()
+            || !pack_bg.is_empty()
+            || filter != TopicFilter::Books;
+        let mut pillar_doc_count: u64 = 0;
+        let mut subtopic_totals: HashMap<String, u64> = HashMap::new();
+        let mut available_packs: Vec<TopicPackOption> = Vec::new();
+        let mut lang_set: BTreeSet<String> = BTreeSet::new();
 
         let mut tier0_entries = Vec::new();
         let mut tier1_entries = Vec::new();
-        for entry in state_bg.registry.list_catalog() {
-            if entry.meta.document_count > 0
-                && entry.pillar_counts.get(requested_pillar).copied().unwrap_or(0) == 0
-            {
+        for entry in catalog {
+            let p_count = entry
+                .pillar_counts
+                .get(pillar_slug_bg.as_str())
+                .copied()
+                .unwrap_or(0);
+            if entry.meta.document_count > 0 && p_count == 0 {
+                continue;
+            }
+            if !use_filtered_counts {
+                pillar_doc_count = pillar_doc_count.saturating_add(p_count);
+                for (&sub_slug, &cnt) in &entry.subtopic_counts {
+                    if sub_slug.starts_with(pillar_slug_bg.as_str()) {
+                        *subtopic_totals.entry(sub_slug.to_owned()).or_insert(0) += cnt;
+                    }
+                }
+            }
+            available_packs.push(TopicPackOption {
+                pack_id: entry.pack_id.clone(),
+                title: entry.meta.title.clone(),
+            });
+            for lang in &entry.languages {
+                lang_set.insert(lang.clone());
+            }
+
+            if !pack_bg.is_empty() && entry.pack_id != pack_bg {
                 continue;
             }
             if let Some(types) = allowed_doc_types
                 && !entry.has_any_doc_type(types)
+            {
+                continue;
+            }
+            if !lang_bg.is_empty()
+                && !entry.languages.is_empty()
+                && !entry.languages.iter().any(|l| l == &lang_bg)
             {
                 continue;
             }
@@ -899,17 +1317,34 @@ async fn topic_handler(
             }
         }
 
+        let query_opts = TopicQueryOptions {
+            doc_types: allowed_doc_types,
+            language: (!lang_bg.is_empty()).then_some(lang_bg.as_str()),
+            author: (!author_bg.is_empty()).then_some(author_bg.as_str()),
+            letter: (!letter_bg.is_empty()).then_some(letter_bg.as_str()),
+            search: (!search_bg.is_empty()).then_some(search_bg.as_str()),
+            sort,
+        };
+
         for entry in &tier0_entries {
             let Some(reader) = state_bg.registry.get_reader(&entry.pack_id) else {
                 continue;
             };
-            match reader.list_documents_by_taxon_fast_filtered(
-                &slug_bg,
-                allowed_doc_types,
-                per_source_fetch,
-                0,
-            ) {
-                Ok(docs) => {
+            if use_filtered_counts
+                && let Ok(taxa_counts) =
+                    reader.count_taxa_under_pillar_filtered(&pillar_slug_bg, &query_opts)
+            {
+                for (t_slug, cnt) in taxa_counts {
+                    if t_slug == pillar_slug_bg {
+                        pillar_doc_count = pillar_doc_count.saturating_add(cnt);
+                    } else {
+                        *subtopic_totals.entry(t_slug).or_insert(0) += cnt;
+                    }
+                }
+            }
+            match reader.query_documents_by_taxon(&slug_bg, &query_opts, per_source_fetch, 0) {
+                Ok((docs, pack_total)) => {
+                    total_count = total_count.saturating_add(pack_total);
                     for doc in docs {
                         let is_qa = doc.doc_type == DocType::Qa;
                         let card = DocCardView::from_catalog_record(entry, doc);
@@ -922,24 +1357,46 @@ async fn topic_handler(
                         pack_id = %entry.pack_id,
                         taxon = %slug_bg,
                         error = %err,
-                        "failed to list documents by taxon; skipping pack"
+                        "failed to query documents by taxon; skipping pack"
                     );
                 }
             }
         }
 
         // Merge local Field Notes (wiki) and public uploads tagged with this taxon when
-        // enabled by the active filter.
-        if filter != TopicFilter::Books {
+        // enabled by the active filter and pack filter.
+        if filter != TopicFilter::Books
+            && filter != TopicFilter::Qa
+            && filter != TopicFilter::Videos
+            && (pack_bg.is_empty() || pack_bg == "wiki" || pack_bg == "uploads")
+            && lang_bg.is_empty()
+        {
             match state_bg
                 .library
                 .list_local_by_taxon(&slug_bg, per_source_fetch, 0)
             {
                 Ok(local_hits) => {
+                    let q_lower = search_bg.to_ascii_lowercase();
                     for hit in local_hits {
                         if !filter.includes_local_kind(&hit.kind) {
                             continue;
                         }
+                        if !pack_bg.is_empty()
+                            && ((pack_bg == "wiki" && hit.kind != "wiki")
+                                || (pack_bg == "uploads" && hit.kind != "upload"))
+                        {
+                            continue;
+                        }
+                        if !matches_letter(&hit.title, &letter_bg) {
+                            continue;
+                        }
+                        if !q_lower.is_empty()
+                            && !hit.title.to_ascii_lowercase().contains(&q_lower)
+                            && !hit.summary.to_ascii_lowercase().contains(&q_lower)
+                        {
+                            continue;
+                        }
+                        total_count = total_count.saturating_add(1);
                         let card = DocCardView::from_local_hit(hit);
                         let sort_key = clean_alpha_sort_key(&card.title);
                         all_docs.push((0, false, sort_key, card));
@@ -962,13 +1419,9 @@ async fn topic_handler(
                 let Some(reader) = state_bg.registry.get_reader(&entry.pack_id) else {
                     continue;
                 };
-                match reader.list_documents_by_taxon_fast_filtered(
-                    &slug_bg,
-                    allowed_doc_types,
-                    per_source_fetch,
-                    0,
-                ) {
-                    Ok(docs) => {
+                match reader.query_documents_by_taxon(&slug_bg, &query_opts, per_source_fetch, 0) {
+                    Ok((docs, pack_total)) => {
+                        total_count = total_count.saturating_add(pack_total);
                         for doc in docs {
                             let is_qa = doc.doc_type == DocType::Qa;
                             let card = DocCardView::from_catalog_record(entry, doc);
@@ -981,22 +1434,19 @@ async fn topic_handler(
                             pack_id = %entry.pack_id,
                             taxon = %slug_bg,
                             error = %err,
-                            "failed to list documents by taxon; skipping pack"
+                            "failed to query documents by taxon; skipping pack"
                         );
                     }
                 }
             }
         }
 
-        all_docs.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.cmp(&b.2))
-                .then_with(|| a.3.title.to_lowercase().cmp(&b.3.title.to_lowercase()))
-                .then_with(|| a.3.title.cmp(&b.3.title))
-                .then_with(|| a.3.pack_id.cmp(&b.3.pack_id))
-                .then_with(|| a.3.slug.cmp(&b.3.slug))
-        });
+        let search_terms: Vec<String> = search_bg
+            .split_whitespace()
+            .take(6)
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        all_docs.sort_by(|a, b| compare_topic_docs(sort, &search_terms, a, b));
 
         let has_next =
             page < MAX_TOPIC_PAGE && all_docs.len() > offset.saturating_add(TOPIC_PAGE_SIZE);
@@ -1007,36 +1457,116 @@ async fn topic_handler(
             .map(|(_, _, _, card)| card)
             .collect();
 
-        (active_profile, docs, has_next)
+        // Put "en" first in the language dropdown if present, followed by alphabetical order.
+        let mut languages: Vec<String> = Vec::with_capacity(lang_set.len());
+        if lang_set.remove("en") {
+            languages.push("en".to_owned());
+        }
+        languages.extend(lang_set);
+
+        (
+            active_profile,
+            docs,
+            has_next,
+            total_count,
+            pillar_doc_count,
+            subtopic_totals,
+            available_packs,
+            languages,
+        )
     })
     .await;
 
-    let (active_profile, docs, has_next) = match loaded {
-        Ok(triple) => triple,
+    let (
+        active_profile,
+        docs,
+        has_next,
+        total_count,
+        pillar_doc_count,
+        subtopic_totals,
+        packs,
+        languages,
+    ) = match loaded {
+        Ok(res) => res,
         Err(err) => {
             tracing::error!(error = %err, "blocking topic_handler task failed");
             return (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response();
         }
     };
 
+    let subtopics: Vec<SubtopicView> = raw_subtopics
+        .into_iter()
+        .map(|(sub_slug, sub_title)| {
+            let cnt = subtopic_totals.get(sub_slug).copied().unwrap_or(0);
+            SubtopicView {
+                title: sub_title,
+                href: url_state.href_for_slug(sub_slug, None),
+                count_label: format_count_commas(cnt),
+                active: slug == sub_slug,
+            }
+        })
+        .collect();
+
+    let mut docs = docs;
+    for card in &mut docs {
+        if !card.author.is_empty() && !card.author.eq_ignore_ascii_case("unknown") {
+            card.author_href = url_state.with_author(&card.author).href_for_slug(&slug, None);
+        }
+    }
+
     let has_prev = page > 1;
     let prev_page = page.saturating_sub(1).max(1);
     let next_page = page.saturating_add(1).min(MAX_TOPIC_PAGE);
+    let showing_start = if docs.is_empty() { 0 } else { offset + 1 };
+    let showing_end = offset + docs.len();
+    let default_sort = if search_query.is_empty() {
+        TopicSort::Featured
+    } else {
+        TopicSort::Relevance
+    };
+    let has_active_filters = filter != TopicFilter::Books
+        || sort != default_sort
+        || !selected_lang.is_empty()
+        || !selected_pack.is_empty()
+        || !selected_author.is_empty()
+        || !selected_letter.is_empty()
+        || !search_query.is_empty();
 
     render_template(&TopicTemplate {
         theme,
         active_profile,
         keeper_available,
-        slug,
+        slug: slug.clone(),
         title,
-        description,
+        pillar_title,
+        pillar_doc_count_label: format_count_commas(pillar_doc_count),
+        is_subtopic,
         subtopics,
+        packs,
+        languages,
         docs,
+        total_count,
+        total_count_label: format_count_commas(total_count),
+        showing_start,
+        showing_end,
         active_filter: filter.as_str(),
-        filter_query_suffix: filter.query_suffix(),
+        active_sort: topic_sort_as_str(sort),
+        selected_lang,
+        selected_pack,
+        selected_author,
+        clear_author_href: url_state.without_author().href_for_slug(&slug, None),
+        search_query,
+        clear_search_href: url_state.without_search().href_for_slug(&slug, None),
+        has_active_filters,
+        clear_filters_href: format!("/topic/{slug}"),
+        pillar_href: url_state.href_for_slug(&pillar_slug, None),
+        filter_articles_href: url_state
+            .with_filter(TopicFilter::Articles)
+            .href_for_slug(&slug, None),
+        filter_all_href: url_state.with_filter(TopicFilter::All).href_for_slug(&slug, None),
         page,
-        prev_href: filter.page_href(prev_page),
-        next_href: filter.page_href(next_page),
+        prev_href: url_state.href_for_slug(&slug, Some(prev_page)),
+        next_href: url_state.href_for_slug(&slug, Some(next_page)),
         has_prev,
         has_next,
     })
@@ -1938,34 +2468,58 @@ fn non_empty(s: &str) -> Option<String> {
     }
 }
 
-fn resolve_topic_metadata(slug: &str) -> (String, String, Vec<SubtopicView>) {
+fn resolve_topic_metadata(
+    slug: &str,
+) -> (
+    String,
+    String,
+    String,
+    String,
+    bool,
+    Vec<(&'static str, &'static str)>,
+) {
     if let Some(pillar) = find_pillar(slug) {
         let subtopics = pillar
             .subtopics
             .iter()
-            .map(|s| SubtopicView {
-                slug: s.slug,
-                title: s.title,
-            })
+            .map(|s| (s.slug, s.title))
             .collect();
         return (
             pillar.title.to_owned(),
             pillar.description.to_owned(),
+            pillar.slug.to_owned(),
+            pillar.title.to_owned(),
+            false,
             subtopics,
         );
     }
 
     for pillar in CIVILIZATION_PILLARS {
         if let Some(sub) = pillar.subtopics.iter().find(|s| s.slug == slug) {
+            let subtopics = pillar
+                .subtopics
+                .iter()
+                .map(|s| (s.slug, s.title))
+                .collect();
             return (
                 sub.title.to_owned(),
                 format!("{} · {}", pillar.title, pillar.description),
-                Vec::new(),
+                pillar.slug.to_owned(),
+                pillar.title.to_owned(),
+                true,
+                subtopics,
             );
         }
     }
 
-    (slug.to_owned(), String::new(), Vec::new())
+    (
+        slug.to_owned(),
+        String::new(),
+        slug.to_owned(),
+        slug.to_owned(),
+        false,
+        Vec::new(),
+    )
 }
 
 fn load_chapter_navigation(
@@ -4464,8 +5018,8 @@ mod tests {
         assert!(!default_html.contains("Aspirin Wiki Stub"));
         assert!(!default_html.contains("How to improvise a splint"));
         assert!(default_html.contains("href=\"/topic/medicine/first-aid\""));
-        assert!(default_html.contains("href=\"/topic/medicine?filter=articles\""));
-        assert!(default_html.contains("href=\"/topic/medicine?filter=all\""));
+        assert!(default_html.contains("value=\"articles\""));
+        assert!(default_html.contains("value=\"all\""));
 
         // 2. Wiki Articles filter (/topic/medicine?filter=articles): only Article is shown,
         //    and subtopic links preserve ?filter=articles.

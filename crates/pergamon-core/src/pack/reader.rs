@@ -304,6 +304,35 @@ pub struct PackReader {
     cache: SharedBlockCache,
 }
 
+/// Sort order for topic catalog browsing.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum TopicSort {
+    #[default]
+    Featured,
+    TitleAsc,
+    TitleDesc,
+    AuthorAsc,
+    Longest,
+    Shortest,
+    YearDesc,
+    YearAsc,
+    Relevance,
+}
+
+/// Filter and sort options for [`PackReader::query_documents_by_taxon`].
+#[derive(Clone, Debug, Default)]
+pub struct TopicQueryOptions<'a> {
+    pub doc_types: Option<&'a [DocType]>,
+    pub language: Option<&'a str>,
+    /// Optional author substring filter (all whitespace-separated terms must match `author`).
+    pub author: Option<&'a str>,
+    /// Optional single ASCII letter `"A"`..`"Z"` or `"#"` for non-alphabetic titles.
+    pub letter: Option<&'a str>,
+    /// Optional in-topic search text (uses FTS5 when sanitizable).
+    pub search: Option<&'a str>,
+    pub sort: TopicSort,
+}
+
 impl PackReader {
     /// Opens an existing `.perg` archive in read-only mode with bounded SQLite page cache
     /// and a private solid-block LRU cache sized to `block_lru_mb` megabytes.
@@ -801,7 +830,7 @@ impl PackReader {
         Ok(docs)
     }
 
-    /// Returns the distinct [`DocType`] values present in this pack via `idx_documents_type`.
+        /// Returns the distinct [`DocType`] values present in this pack via `idx_documents_type`.
     pub fn distinct_doc_types(&self) -> Result<Vec<DocType>> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare("SELECT DISTINCT doc_type FROM documents")?;
@@ -814,6 +843,391 @@ impl PackReader {
             }
         }
         Ok(types)
+    }
+
+    /// Returns the distinct non-empty language codes present in this pack, sorted ascending.
+    pub fn distinct_languages(&self) -> Result<Vec<String>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT LOWER(TRIM(language)) AS lang
+             FROM documents
+             WHERE language IS NOT NULL AND TRIM(language) != ''
+             ORDER BY lang ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut langs = Vec::new();
+        while let Some(row) = rows.next()? {
+            let lang: String = row.get(0)?;
+            if !lang.is_empty() {
+                langs.push(lang);
+            }
+        }
+        Ok(langs)
+    }
+
+    /// Queries documents matching `taxon_slug` (exact or subtopic prefix) with optional
+    /// document type, language, starting letter, in-topic search, and sort order.
+    ///
+    /// Returns `(page_docs, total_matching_count)`.
+    pub fn query_documents_by_taxon(
+        &self,
+        taxon_slug: &str,
+        opts: &TopicQueryOptions<'_>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<DocumentRecord>, u64)> {
+        if matches!(opts.doc_types, Some([])) {
+            return Ok((Vec::new(), 0));
+        }
+
+        let (range_start, range_end) = taxon_range_bounds(taxon_slug);
+        let conn = self.lock_conn();
+
+        // Fast O(1) probe on idx_documents_type when filtering by doc_types.
+        if let Some(types) = opts.doc_types {
+            let probe_placeholders = (1..=types.len())
+                .map(|idx| format!("?{idx}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let probe_sql = format!(
+                "SELECT 1 FROM documents WHERE doc_type IN ({probe_placeholders}) LIMIT 1"
+            );
+            let type_values: Vec<Value> = types
+                .iter()
+                .map(|dt| Value::Text(dt.to_string()))
+                .collect();
+            let has_any: Option<i64> = conn
+                .query_row(&probe_sql, params_from_iter(type_values.iter()), |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if has_any.is_none() {
+                return Ok((Vec::new(), 0));
+            }
+        }
+
+        let mut bind_values: Vec<Value> = vec![
+            Value::Text(taxon_slug.to_owned()),
+            Value::Text(range_start),
+            Value::Text(range_end),
+        ];
+        let mut clauses: Vec<String> = vec![
+            "d.doc_id IN (SELECT DISTINCT dt.doc_id FROM document_taxonomy dt \
+             WHERE dt.taxon_slug = ?1 OR (dt.taxon_slug >= ?2 AND dt.taxon_slug < ?3))"
+                .to_owned(),
+        ];
+
+        if let Some(types) = opts.doc_types {
+            let mut phs = Vec::with_capacity(types.len());
+            for dt in types {
+                bind_values.push(Value::Text(dt.to_string()));
+                phs.push(format!("?{}", bind_values.len()));
+            }
+            clauses.push(format!("d.doc_type IN ({})", phs.join(", ")));
+        }
+
+        if let Some(lang) = opts.language.map(str::trim).filter(|s| !s.is_empty()) {
+            bind_values.push(Value::Text(lang.to_ascii_lowercase()));
+            clauses.push(format!("LOWER(TRIM(d.language)) = ?{}", bind_values.len()));
+        }
+
+        if let Some(author_q) = opts.author.map(str::trim).filter(|s| !s.is_empty()) {
+            for term in author_q.split_whitespace() {
+                bind_values.push(Value::Text(format!("%{}%", term.to_ascii_lowercase())));
+                clauses.push(format!(
+                    "LOWER(COALESCE(d.author, '')) LIKE ?{}",
+                    bind_values.len()
+                ));
+            }
+        }
+
+        if let Some(letter) = opts.letter.map(str::trim).filter(|s| !s.is_empty()) {
+            if letter == "#" {
+                clauses.push(
+                    "UPPER(SUBSTR(LTRIM(d.title, '''\"([ '), 1, 1)) NOT BETWEEN 'A' AND 'Z'"
+                        .to_owned(),
+                );
+            } else if letter.len() == 1 && letter.as_bytes()[0].is_ascii_alphabetic() {
+                bind_values.push(Value::Text(letter.to_ascii_uppercase()));
+                clauses.push(format!(
+                    "UPPER(SUBSTR(LTRIM(d.title, '''\"([ '), 1, 1)) = ?{}",
+                    bind_values.len()
+                ));
+            }
+        }
+
+        if let Some(raw_q) = opts.search.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(fts_q) = sanitize_fts_query(raw_q) {
+                bind_values.push(Value::Text(fts_q));
+                clauses.push(format!(
+                    "d.doc_id IN (SELECT rowid FROM fts_documents WHERE fts_documents MATCH ?{})",
+                    bind_values.len()
+                ));
+            } else {
+                let pattern = format!("%{}%", raw_q.to_ascii_lowercase());
+                bind_values.push(Value::Text(pattern));
+                let idx = bind_values.len();
+                clauses.push(format!(
+                    "(LOWER(d.title) LIKE ?{idx} OR LOWER(COALESCE(d.author, '')) LIKE ?{idx})"
+                ));
+            }
+        }
+
+        let where_sql = clauses.join(" AND ");
+        let count_sql = format!("SELECT COUNT(*) FROM documents d WHERE {where_sql}");
+        let total: i64 = conn.query_row(
+            &count_sql,
+            params_from_iter(bind_values.iter()),
+            |r| r.get(0),
+        )?;
+        let total_u64 = u64::try_from(total).unwrap_or(0);
+
+        if limit == 0 || total_u64 == 0 {
+            return Ok((Vec::new(), total_u64));
+        }
+
+        let order_sql: String = match opts.sort {
+            TopicSort::Featured => {
+                "CASE \
+                 WHEN d.word_count >= 15000 \
+                  AND d.author IS NOT NULL AND TRIM(d.author) != '' AND LOWER(TRIM(d.author)) != 'unknown' \
+                  AND LENGTH(d.title) <= 80 \
+                  AND UPPER(SUBSTR(d.title, 1, 1)) BETWEEN 'A' AND 'Z' \
+                  AND LOWER(d.title) NOT LIKE '%project gutenberg%' \
+                  AND LOWER(d.title) NOT LIKE '%complete works%' \
+                  AND LOWER(d.title) NOT LIKE '%works of %' \
+                  AND LOWER(d.title) NOT LIKE '%world factbook%' \
+                 THEN 0 \
+                 WHEN d.word_count >= 3000 THEN 1 \
+                 ELSE 2 END ASC, \
+                 CASE WHEN d.published_year IS NOT NULL AND d.published_year BETWEEN 1971 AND 2002 THEN 0 ELSE 1 END ASC, \
+                 d.word_count DESC, LOWER(d.title) ASC, d.doc_id ASC"
+                    .to_owned()
+            }
+            TopicSort::TitleAsc => {
+                "LOWER(LTRIM(d.title, '''\"([ ')) ASC, LOWER(d.title) ASC, d.doc_id ASC".to_owned()
+            }
+            TopicSort::TitleDesc => {
+                "LOWER(LTRIM(d.title, '''\"([ ')) DESC, LOWER(d.title) DESC, d.doc_id DESC"
+                    .to_owned()
+            }
+            TopicSort::AuthorAsc => {
+                "CASE WHEN d.author IS NULL OR TRIM(d.author) = '' \
+                 OR LOWER(TRIM(d.author)) = 'unknown' THEN 1 ELSE 0 END ASC, \
+                 LOWER(COALESCE(d.author, '')) ASC, LOWER(d.title) ASC, d.doc_id ASC"
+                    .to_owned()
+            }
+            TopicSort::Longest => "d.word_count DESC, LOWER(d.title) ASC, d.doc_id ASC".to_owned(),
+            TopicSort::Shortest => {
+                "CASE WHEN d.word_count <= 0 THEN 1 ELSE 0 END ASC, \
+                 d.word_count ASC, LOWER(d.title) ASC, d.doc_id ASC"
+                    .to_owned()
+            }
+            TopicSort::YearDesc => {
+                "CASE WHEN d.published_year IS NULL THEN 1 ELSE 0 END ASC, \
+                 d.published_year DESC, LOWER(d.title) ASC, d.doc_id ASC"
+                    .to_owned()
+            }
+            TopicSort::YearAsc => {
+                "CASE WHEN d.published_year IS NULL THEN 1 ELSE 0 END ASC, \
+                 d.published_year ASC, LOWER(d.title) ASC, d.doc_id ASC"
+                    .to_owned()
+            }
+            TopicSort::Relevance => {
+                let terms: Vec<String> = opts
+                    .search
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .take(6)
+                    .map(|t| format!("%{}%", t.to_ascii_lowercase()))
+                    .collect();
+                if terms.is_empty() {
+                    "LOWER(LTRIM(d.title, '''\"([ ')) ASC, LOWER(d.title) ASC, d.doc_id ASC"
+                        .to_owned()
+                } else {
+                    let mut term_phs = Vec::with_capacity(terms.len());
+                    for t in terms {
+                        bind_values.push(Value::Text(t));
+                        term_phs.push(bind_values.len());
+                    }
+                    let all_author = term_phs
+                        .iter()
+                        .map(|i| format!("LOWER(COALESCE(d.author, '')) LIKE ?{i}"))
+                        .collect::<Vec<_>>()
+                        .join(" AND ");
+                    let all_title = term_phs
+                        .iter()
+                        .map(|i| format!("LOWER(d.title) LIKE ?{i}"))
+                        .collect::<Vec<_>>()
+                        .join(" AND ");
+                    let any_meta = term_phs
+                        .iter()
+                        .map(|i| {
+                            format!(
+                                "(LOWER(COALESCE(d.author, '')) LIKE ?{i} OR LOWER(d.title) LIKE ?{i})"
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" OR ");
+                    format!(
+                        "CASE WHEN ({all_author}) THEN 0 WHEN ({all_title}) THEN 1 \
+                         WHEN ({any_meta}) THEN 2 ELSE 3 END ASC, \
+                         LOWER(LTRIM(d.title, '''\"([ ')) ASC, LOWER(d.title) ASC, d.doc_id ASC"
+                    )
+                }
+            }
+        };
+
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
+        bind_values.push(Value::Integer(limit_i64));
+        let limit_idx = bind_values.len();
+        bind_values.push(Value::Integer(offset_i64));
+        let offset_idx = bind_values.len();
+
+        let sql = format!(
+            "SELECT d.doc_id, d.slug, d.parent_doc_id, d.doc_type, d.title, d.subtitle,
+                    d.author, d.published_year, d.language, d.summary, d.content_format,
+                    d.block_id, d.block_offset, d.block_length, d.toc_json,
+                    d.metadata_json, d.word_count
+             FROM documents d
+             WHERE {where_sql}
+             ORDER BY {order_sql}
+             LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+        );
+
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(bind_values.iter()))?;
+        let mut docs = Vec::new();
+        while let Some(row) = rows.next()? {
+            docs.push(raw_document_from_row(row)?.into_record()?);
+        }
+
+        Ok((docs, total_u64))
+    }
+
+    /// Counts distinct matching documents for `pillar_slug` and every subtopic under it
+    /// (`"{pillar_slug}/..."`), applying the same filters as [`Self::query_documents_by_taxon`].
+    ///
+    /// Returns a map from `taxon_slug` (including `pillar_slug` itself) to matching doc count.
+    pub fn count_taxa_under_pillar_filtered(
+        &self,
+        pillar_slug: &str,
+        opts: &TopicQueryOptions<'_>,
+    ) -> Result<HashMap<String, u64>> {
+        if matches!(opts.doc_types, Some([])) {
+            return Ok(HashMap::new());
+        }
+
+        let (range_start, range_end) = taxon_range_bounds(pillar_slug);
+        let conn = self.lock_conn();
+
+        if let Some(types) = opts.doc_types {
+            let probe_placeholders = (1..=types.len())
+                .map(|idx| format!("?{idx}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let probe_sql = format!(
+                "SELECT 1 FROM documents WHERE doc_type IN ({probe_placeholders}) LIMIT 1"
+            );
+            let type_values: Vec<Value> = types
+                .iter()
+                .map(|dt| Value::Text(dt.to_string()))
+                .collect();
+            let has_any: Option<i64> = conn
+                .query_row(&probe_sql, params_from_iter(type_values.iter()), |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if has_any.is_none() {
+                return Ok(HashMap::new());
+            }
+        }
+
+        let mut bind_values: Vec<Value> = vec![
+            Value::Text(pillar_slug.to_owned()),
+            Value::Text(range_start),
+            Value::Text(range_end),
+        ];
+        let mut clauses: Vec<String> = vec![
+            "(dt.taxon_slug = ?1 OR (dt.taxon_slug >= ?2 AND dt.taxon_slug < ?3))".to_owned(),
+        ];
+
+        if let Some(types) = opts.doc_types {
+            let mut phs = Vec::with_capacity(types.len());
+            for dt in types {
+                bind_values.push(Value::Text(dt.to_string()));
+                phs.push(format!("?{}", bind_values.len()));
+            }
+            clauses.push(format!("d.doc_type IN ({})", phs.join(", ")));
+        }
+
+        if let Some(lang) = opts.language.map(str::trim).filter(|s| !s.is_empty()) {
+            bind_values.push(Value::Text(lang.to_ascii_lowercase()));
+            clauses.push(format!("LOWER(TRIM(d.language)) = ?{}", bind_values.len()));
+        }
+
+        if let Some(author_q) = opts.author.map(str::trim).filter(|s| !s.is_empty()) {
+            for term in author_q.split_whitespace() {
+                bind_values.push(Value::Text(format!("%{}%", term.to_ascii_lowercase())));
+                clauses.push(format!(
+                    "LOWER(COALESCE(d.author, '')) LIKE ?{}",
+                    bind_values.len()
+                ));
+            }
+        }
+
+        if let Some(letter) = opts.letter.map(str::trim).filter(|s| !s.is_empty()) {
+            if letter == "#" {
+                clauses.push(
+                    "UPPER(SUBSTR(LTRIM(d.title, '''\"([ '), 1, 1)) NOT BETWEEN 'A' AND 'Z'"
+                        .to_owned(),
+                );
+            } else if letter.len() == 1 && letter.as_bytes()[0].is_ascii_alphabetic() {
+                bind_values.push(Value::Text(letter.to_ascii_uppercase()));
+                clauses.push(format!(
+                    "UPPER(SUBSTR(LTRIM(d.title, '''\"([ '), 1, 1)) = ?{}",
+                    bind_values.len()
+                ));
+            }
+        }
+
+        if let Some(raw_q) = opts.search.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(fts_q) = sanitize_fts_query(raw_q) {
+                bind_values.push(Value::Text(fts_q));
+                clauses.push(format!(
+                    "d.doc_id IN (SELECT rowid FROM fts_documents WHERE fts_documents MATCH ?{})",
+                    bind_values.len()
+                ));
+            } else {
+                let pattern = format!("%{}%", raw_q.to_ascii_lowercase());
+                bind_values.push(Value::Text(pattern));
+                let idx = bind_values.len();
+                clauses.push(format!(
+                    "(LOWER(d.title) LIKE ?{idx} OR LOWER(COALESCE(d.author, '')) LIKE ?{idx})"
+                ));
+            }
+        }
+
+        let where_sql = clauses.join(" AND ");
+        let sql = format!(
+            "SELECT dt.taxon_slug, COUNT(DISTINCT d.doc_id)
+             FROM documents d
+             JOIN document_taxonomy dt ON dt.doc_id = d.doc_id
+             WHERE {where_sql}
+             GROUP BY dt.taxon_slug"
+        );
+
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(bind_values.iter()))?;
+        let mut counts = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let slug: String = row.get(0)?;
+            let count: i64 = row.get(1)?;
+            counts.insert(slug, u64::try_from(count).unwrap_or(0));
+        }
+        Ok(counts)
     }
 
     /// Counts distinct documents matching exact `taxon_slug` or subtopic prefix `"{taxon_slug}/..."`

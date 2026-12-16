@@ -3,75 +3,220 @@
 {% block title %}{{ title }} · Pergamon{% endblock %}
 
 {% block content %}
-<div class="wrap wrap-text">
-  <div class="page-head">
-    <div>
+<div class="ws-shell">
+  <aside class="ws-sidebar" aria-label="Topic Filters">
+    <div class="sb-head sb-desktop-only">
+      <span class="sb-title">Browse &amp; Filter</span>
+    </div>
+
+    <input type="checkbox" id="topic-filters-toggle" class="sb-collapse-toggle sr-only">
+    <label for="topic-filters-toggle" class="sb-collapse-btn">Filters &amp; Subtopics</label>
+    <div class="sb-collapse-body">
+
+      {% if !subtopics.is_empty() %}
+      <div class="sb-section">
+        <div class="sb-label">Subtopics</div>
+        <nav class="topic-subnav" aria-label="Subtopics">
+          <a class="topic-subnav-link{% if !is_subtopic %} is-active{% endif %}" href="{{ pillar_href }}"{% if !is_subtopic %} aria-current="page"{% endif %}>
+            <span class="topic-subnav-title">All in Pillar</span>
+            <span class="topic-subnav-count">{{ pillar_doc_count_label }}</span>
+          </a>
+          {% for s in subtopics %}
+          <a class="topic-subnav-link{% if s.active %} is-active{% endif %}" href="{{ s.href }}"{% if s.active %} aria-current="page"{% endif %}>
+            <span class="topic-subnav-title">{{ s.title }}</span>
+            <span class="topic-subnav-count">{{ s.count_label }}</span>
+          </a>
+          {% endfor %}
+        </nav>
+      </div>
+      {% endif %}
+
+      <form action="/topic/{{ slug }}" method="get">
+        {% if active_sort != "featured" && active_sort != "relevance" %}
+        <input type="hidden" name="sort" value="{{ active_sort }}">
+        {% endif %}
+
+        <div class="sb-section">
+          <label class="sb-label" for="topic-q">Filter in Topic</label>
+          <div class="sb-input-wrap">
+            <input class="sb-input{% if !search_query.is_empty() %} has-clear{% endif %}" id="topic-q" type="text" name="q" value="{{ search_query }}" placeholder="Title, author, or keyword…">
+            {% if !search_query.is_empty() %}
+            <a class="sb-input-clear" href="{{ clear_search_href }}" title="Clear search filter" aria-label="Clear search filter">&times;</a>
+            {% endif %}
+          </div>
+        </div>
+
+        <div class="sb-section">
+          <label class="sb-label" for="topic-author">Author</label>
+          <div class="sb-input-wrap">
+            <input class="sb-input{% if !selected_author.is_empty() %} has-clear{% endif %}" id="topic-author" type="text" name="author" value="{{ selected_author }}" placeholder="e.g. Charles Dickens…">
+            {% if !selected_author.is_empty() %}
+            <a class="sb-input-clear" href="{{ clear_author_href }}" title="Clear author filter" aria-label="Clear author filter">&times;</a>
+            {% endif %}
+          </div>
+        </div>
+
+        <div class="sb-section">
+          <label class="sb-label" for="topic-filter">Document Type</label>
+          <select class="sb-select" id="topic-filter" name="filter">
+            <option value="books"{% if active_filter == "books" %} selected{% endif %}>Books &amp; Manuals</option>
+            <option value="articles"{% if active_filter == "articles" %} selected{% endif %}>Wiki Articles</option>
+            <option value="qa"{% if active_filter == "qa" %} selected{% endif %}>Q&amp;A</option>
+            <option value="videos"{% if active_filter == "videos" %} selected{% endif %}>Videos</option>
+            <option value="all"{% if active_filter == "all" %} selected{% endif %}>All Types</option>
+          </select>
+        </div>
+
+        {% if !languages.is_empty() %}
+        <div class="sb-section">
+          <label class="sb-label" for="topic-lang">Language</label>
+          <select class="sb-select" id="topic-lang" name="lang">
+            <option value="">All languages</option>
+            {% for l in languages %}
+            <option value="{{ l }}"{% if l.as_str() == selected_lang.as_str() %} selected{% endif %}>{{ l|upper }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        {% endif %}
+
+        {% if !packs.is_empty() %}
+        <div class="sb-section">
+          <label class="sb-label" for="topic-pack">Source / Pack</label>
+          <select class="sb-select" id="topic-pack" name="pack">
+            <option value="">All sources</option>
+            {% for p in packs %}
+            <option value="{{ p.pack_id }}"{% if p.pack_id == selected_pack %} selected{% endif %}>{{ p.title }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        {% endif %}
+
+        <div class="sb-filter-actions">
+          <button type="submit" class="btn btn-primary btn-sm">Apply filters</button>
+          {% if has_active_filters %}
+          <a class="btn btn-sm" href="{{ clear_filters_href }}">Reset filters</a>
+          {% endif %}
+        </div>
+      </form>
+    </div>
+  </aside>
+
+  <div class="ws-main">
+    {% if is_subtopic %}
+    <nav class="topic-breadcrumb" aria-label="Breadcrumb">
+      <a href="{{ pillar_href }}">&larr; {{ pillar_title }}</a>
+    </nav>
+    {% endif %}
+
+    <div class="topic-header">
       <h1 class="page-title">{{ title }}</h1>
-      {% if !description.is_empty() %}
-      <p class="page-sub">{{ description }}</p>
+      <div class="topic-toolbar">
+        <p class="topic-stats">
+          {% if total_count == 0 %}
+          0 matching documents
+          {% else %}
+          Showing {{ showing_start }}&ndash;{{ showing_end }} of <strong>{{ total_count_label }}</strong> documents
+          {% endif %}
+          {% if !selected_lang.is_empty() %} &middot; <strong>{{ selected_lang|upper }}</strong>{% endif %}
+          {% if !selected_author.is_empty() %} &middot; Author: <strong>{{ selected_author }}</strong>{% endif %}
+          {% if !search_query.is_empty() %} &middot; &ldquo;{{ search_query }}&rdquo;{% endif %}
+        </p>
+
+        <form class="topic-sort-form" action="/topic/{{ slug }}" method="get">
+          {% if active_filter != "books" %}
+          <input type="hidden" name="filter" value="{{ active_filter }}">
+          {% endif %}
+          {% if !selected_lang.is_empty() %}
+          <input type="hidden" name="lang" value="{{ selected_lang }}">
+          {% endif %}
+          {% if !selected_pack.is_empty() %}
+          <input type="hidden" name="pack" value="{{ selected_pack }}">
+          {% endif %}
+          {% if !selected_author.is_empty() %}
+          <input type="hidden" name="author" value="{{ selected_author }}">
+          {% endif %}
+          {% if !search_query.is_empty() %}
+          <input type="hidden" name="q" value="{{ search_query }}">
+          {% endif %}
+          <label class="topic-sort-label" for="topic-sort">Sort</label>
+          <select class="topic-sort-select" id="topic-sort" name="sort">
+            {% if !search_query.is_empty() %}
+            <option value="relevance"{% if active_sort == "relevance" %} selected{% endif %}>Relevance</option>
+            {% endif %}
+            <option value="featured"{% if active_sort == "featured" %} selected{% endif %}>Featured</option>
+            <option value="title_asc"{% if active_sort == "title_asc" %} selected{% endif %}>Title (A&ndash;Z)</option>
+            <option value="title_desc"{% if active_sort == "title_desc" %} selected{% endif %}>Title (Z&ndash;A)</option>
+            <option value="author_asc"{% if active_sort == "author_asc" %} selected{% endif %}>Author (A&ndash;Z)</option>
+            <option value="longest"{% if active_sort == "longest" %} selected{% endif %}>Length (Longest first)</option>
+            <option value="shortest"{% if active_sort == "shortest" %} selected{% endif %}>Length (Shortest first)</option>
+            <option value="year_desc"{% if active_sort == "year_desc" %} selected{% endif %}>Year (Newest first)</option>
+            <option value="year_asc"{% if active_sort == "year_asc" %} selected{% endif %}>Year (Oldest first)</option>
+          </select>
+          <button type="submit" class="btn btn-sm">Sort</button>
+        </form>
+      </div>
+    </div>
+
+    {% if docs.is_empty() %}
+    <div class="catalog-list">
+      {% if has_active_filters %}
+      <p class="empty-state">No documents match the current filters. <a href="{{ clear_filters_href }}">Reset filters</a> or <a href="{{ filter_all_href }}">show all document types</a>.</p>
+      {% elif active_filter == "books" %}
+      <p class="empty-state">No books or manuals in this topic yet. <a href="{{ filter_all_href }}">Show all documents</a> or <a href="{{ filter_articles_href }}">browse wiki articles</a>.</p>
+      {% elif active_filter == "articles" %}
+      <p class="empty-state">No wiki articles in this topic yet. <a href="{{ filter_all_href }}">Show all documents</a>.</p>
+      {% else %}
+      <p class="empty-state">No documents in this topic yet.</p>
       {% endif %}
     </div>
-  </div>
-
-  {% if !subtopics.is_empty() %}
-  <div class="section-label">Subtopics</div>
-  <div class="subtopic-strip">
-    {% for s in subtopics %}
-    <a class="pill" href="/topic/{{ s.slug }}{{ filter_query_suffix }}">{{ s.title }}</a>
-    {% endfor %}
-  </div>
-  {% endif %}
-
-  <div class="topic-toolbar">
-    <div class="section-label">Documents</div>
-    <nav class="topic-filter-strip" aria-label="Document type filter">
-      <a class="pill{% if active_filter == "books" %} pill-active{% endif %}" href="/topic/{{ slug }}"{% if active_filter == "books" %} aria-current="true"{% endif %}>Books &amp; Manuals</a>
-      <a class="pill{% if active_filter == "articles" %} pill-active{% endif %}" href="/topic/{{ slug }}?filter=articles"{% if active_filter == "articles" %} aria-current="true"{% endif %}>Wiki Articles</a>
-      <a class="pill{% if active_filter == "all" %} pill-active{% endif %}" href="/topic/{{ slug }}?filter=all"{% if active_filter == "all" %} aria-current="true"{% endif %}>All</a>
-    </nav>
-  </div>
-  {% if docs.is_empty() %}
-  <div class="catalog-list">
-    {% if active_filter == "books" %}
-    <p class="empty-state">No books or manuals in this topic yet. <a href="/topic/{{ slug }}?filter=all">Show all documents</a> or <a href="/topic/{{ slug }}?filter=articles">browse wiki articles</a>.</p>
-    {% elif active_filter == "articles" %}
-    <p class="empty-state">No wiki articles in this topic yet. <a href="/topic/{{ slug }}?filter=all">Show all documents</a>.</p>
     {% else %}
-    <p class="empty-state">No documents in this topic yet.</p>
-    {% endif %}
-  </div>
-  {% else %}
-  <div class="catalog-list">
-    {% for d in docs %}
-    <article class="catalog-item">
-      <div class="catalog-meta">
-        <span>{{ d.pack_title }}</span>
-        <span>&middot;</span>
-        <span>{{ d.doc_type }}</span>
-        {% if !d.author.is_empty() %}
-        <span>&middot;</span>
-        <span>{{ d.author }}</span>
+    <div class="catalog-list">
+      {% for d in docs %}
+      <article class="catalog-item">
+        <div class="catalog-meta">
+          <span>{{ d.pack_title }}</span>
+          <span>&middot;</span>
+          <span>{{ d.doc_type }}</span>
+          {% if !d.language.is_empty() %}
+          <span class="lang-badge">{{ d.language }}</span>
+          {% endif %}
+          {% if !d.author.is_empty() %}
+          <span>&middot;</span>
+          {% if !d.author_href.is_empty() %}
+          <a class="catalog-author-link" href="{{ d.author_href }}" title="Show all works by {{ d.author }}">{{ d.author }}</a>
+          {% else %}
+          <span>{{ d.author }}</span>
+          {% endif %}
+          {% endif %}
+          {% if let Some(year) = d.published_year %}
+          <span>&middot;</span>
+          <span>{{ year }}</span>
+          {% endif %}
+          {% if !d.word_count_label.is_empty() %}
+          <span>&middot;</span>
+          <span>{{ d.word_count_label }}</span>
+          {% endif %}
+        </div>
+        <h2 class="catalog-title"><a href="{{ d.href }}">{{ d.title }}</a></h2>
+        {% if !d.summary.is_empty() %}
+        <p class="catalog-excerpt">{{ d.summary }}</p>
         {% endif %}
-      </div>
-      <h2 class="catalog-title"><a href="{{ d.href }}">{{ d.title }}</a></h2>
-      {% if !d.summary.is_empty() %}
-      <p class="catalog-excerpt">{{ d.summary }}</p>
-      {% endif %}
-    </article>
-    {% endfor %}
-  </div>
-  {% endif %}
+      </article>
+      {% endfor %}
+    </div>
+    {% endif %}
 
-  {% if has_prev || has_next %}
-  <nav class="pagination" aria-label="Pagination">
-    {% if has_prev %}
-    <a class="btn btn-sm" href="{{ prev_href }}" rel="prev">&larr; Previous</a>
+    {% if has_prev || has_next %}
+    <nav class="pagination" aria-label="Pagination">
+      {% if has_prev %}
+      <a class="btn btn-sm" href="{{ prev_href }}" rel="prev">&larr; Previous</a>
+      {% endif %}
+      <span class="pill">Page {{ page }}</span>
+      {% if has_next %}
+      <a class="btn btn-sm" href="{{ next_href }}" rel="next">Next &rarr;</a>
+      {% endif %}
+    </nav>
     {% endif %}
-    <span class="pill">Page {{ page }}</span>
-    {% if has_next %}
-    <a class="btn btn-sm" href="{{ next_href }}" rel="next">Next &rarr;</a>
-    {% endif %}
-  </nav>
-  {% endif %}
+  </div>
 </div>
 {% endblock %}

@@ -39,7 +39,9 @@ pub struct PackCatalogEntry {
     pub modified_epoch_secs: u64,
     pub meta: PackMeta,
     pub pillar_counts: HashMap<&'static str, u64>,
+    pub subtopic_counts: HashMap<&'static str, u64>,
     pub doc_types: Vec<DocType>,
+    pub languages: Vec<String>,
     pub vec_sidecar_path: Option<PathBuf>,
     pub media_dir: Option<PathBuf>,
 }
@@ -262,12 +264,23 @@ impl PackRegistry {
                         continue;
                     }
                     let mut pillar_counts = HashMap::with_capacity(CIVILIZATION_PILLARS.len());
+                    let mut subtopic_counts = HashMap::new();
                     for pillar in CIVILIZATION_PILLARS {
                         let count = reader.count_documents_by_taxon(pillar.slug).unwrap_or(0);
                         pillar_counts.insert(pillar.slug, count);
+                        if count > 0 {
+                            for sub in pillar.subtopics {
+                                let sub_count =
+                                    reader.count_documents_by_taxon(sub.slug).unwrap_or(0);
+                                if sub_count > 0 {
+                                    subtopic_counts.insert(sub.slug, sub_count);
+                                }
+                            }
+                        }
                     }
 
                     let doc_types = reader.distinct_doc_types().unwrap_or_default();
+                    let languages = reader.distinct_languages().unwrap_or_default();
 
                     let entry = PackCatalogEntry {
                         pack_id: pack_id.clone(),
@@ -276,7 +289,9 @@ impl PackRegistry {
                         modified_epoch_secs,
                         meta,
                         pillar_counts,
+                        subtopic_counts,
                         doc_types,
+                        languages,
                         vec_sidecar_path,
                         media_dir,
                     };
