@@ -4,9 +4,9 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Pergamon: All of human knowledge. One USB drive.</title>
-  <meta name="description" content="Buy a 256 GB flash drive and load a bootable offline library of medicine, agriculture, engineering, Wikipedia, and maps with free open source software.">
+  <meta name="description" content="Buy a 256 GB flash drive and load a bootable offline library with a local RAG AI Keeper, offline vector maps, Field Notes wiki, and full text search.">
   <meta property="og:title" content="Pergamon: All of human knowledge. One USB drive.">
-  <meta property="og:description" content="Buy a 256 GB flash drive and load a bootable offline library of medicine, agriculture, engineering, Wikipedia, and maps with free open source software.">
+  <meta property="og:description" content="Buy a 256 GB flash drive and load a bootable offline library with a local RAG AI Keeper, offline vector maps, Field Notes wiki, and full text search.">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Pergamon">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Crect width='120' height='120' rx='24' fill='%23181818'/%3E%3Cpath fill='%23FFFFFF' fill-rule='evenodd' d='M 16 8 H 60 A 40 40 0 0 1 76 84.66 V 46.5 H 44 V 100 L 32 112 H 16 Z M 36 24 H 84 V 32 H 36 Z M 39 36 H 81 L 76 42.5 H 44 Z'/%3E%3Cpath fill='%23FFFFFF' d='M 50 93 L 50 55.5 A 3.5 3.5 0 0 1 57 55.5 L 57 87.5 Z M 63 85 L 63 55.5 A 3.5 3.5 0 0 1 70 55.5 L 70 85 Z'/%3E%3C/svg%3E">
@@ -37,6 +37,7 @@
 
           <nav class="head-nav" aria-label="Primary">
             <a class="head-link" href="#why">Why</a>
+            <a class="head-link" href="#inside">Inside</a>
             <a class="head-link" href="#setup">Setup</a>
             <a class="head-link" href="#faq">FAQ</a>
             <!-- Swap for final repository URL when ready -->
@@ -51,6 +52,7 @@
 
         <nav class="menu-drawer" id="menu-drawer" aria-label="Mobile" hidden>
           <a class="head-link" href="#why">Why</a>
+          <a class="head-link" href="#inside">Inside</a>
           <a class="head-link" href="#setup">Setup</a>
           <a class="head-link" href="#faq">FAQ</a>
           <!-- Swap for final repository URL when ready -->
@@ -62,7 +64,7 @@
       <div class="wrap hero-inner">
         <div class="hero-copy">
           <h1>All of human knowledge.<br>One USB drive.</h1>
-          <p class="hero-lead">Buy a 256 GB flash drive and load a bootable offline library with free open source software. Plug it into any computer and start reading in seconds.</p>
+          <p class="hero-lead">Buy a 256 GB flash drive and load a bootable offline library with free open source software. Search every manual, ask the local AI Keeper, browse offline maps, and write Field Notes in any browser.</p>
           <div class="hero-actions">
             <a class="btn btn-primary" href="../build-your-ark/index.html">Build your ark</a>
             <a class="text-link" href="#setup">See how it works</a>
@@ -126,7 +128,87 @@
       </div>
     </section>
 
-    <section id="setup" class="band band-paper">
+    <section id="inside" class="band band-paper">
+      <div class="wrap inside-wrap">
+        <div class="inside-head">
+          <h2>A complete offline app, not a folder of files</h2>
+          <p class="band-lead">Boot the drive and open a full web interface: ask a local AI grounded in your packs, browse offline topographic maps, search every manual in milliseconds, and keep your own Field Notes.</p>
+        </div>
+
+        <figure class="app-frame">
+          <div class="app-frame-bar" aria-hidden="true">
+            <span class="app-frame-url mono">pergamon.local</span>
+            <span class="app-frame-status mono">100% offline · zero external requests</span>
+          </div>
+          <div class="app-frame-media">
+            <img
+              class="app-frame-img"
+              src="assets/home-screen.png"
+              alt="Pergamon Home page showing the offline search bar, Emergency quick guides, navigation for Library, Field Notes, Maps, and Keeper, and the 10 Civilization Pillars"
+              width="1280"
+              height="785"
+              loading="lazy"
+            >
+          </div>
+        </figure>
+
+        <div class="rail-grid grid-2 inside-grid">
+          <article class="inside-cell inside-cell-keeper">
+            <div class="inside-cell-meta">
+              <svg class="inside-cell-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                <path d="M4 5h16v11H9l-5 4V5z"/>
+                <path d="M9 10h6"/>
+                <path d="M9 13h4"/>
+              </svg>
+              <span class="inside-cell-tag mono">01 · Local RAG and model</span>
+            </div>
+            <h3 class="inside-cell-title">Library Keeper AI</h3>
+            <p class="inside-cell-body">Ask questions in plain language to a local language model running straight off the drive. Retrieval augmented generation grounds every answer in your mounted packs and Field Notes, streaming clickable inline citations back to the primary source.</p>
+          </article>
+
+          <article class="inside-cell">
+            <div class="inside-cell-meta">
+              <svg class="inside-cell-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                <path d="M3 6l6-2 6 2 6-2v14l-6 2-6-2-6 2V6z"/>
+                <path d="M9 4v14"/>
+                <path d="M15 6v14"/>
+              </svg>
+              <span class="inside-cell-tag mono">02 · Vector tiles and contours</span>
+            </div>
+            <h3 class="inside-cell-title">Offline Maps UI</h3>
+            <p class="inside-cell-body">Pan from a world overview down to streets, trails, and topographic contours with zero internet. Powered by MapLibre GL with an automatic 2D fallback for older laptops and Raspberry Pi boards.</p>
+          </article>
+
+          <article class="inside-cell">
+            <div class="inside-cell-meta">
+              <svg class="inside-cell-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                <path d="M4 4h11l5 5v11H4V4z"/>
+                <path d="M15 4v5h5"/>
+                <path d="M8 13h8"/>
+                <path d="M8 16h5"/>
+              </svg>
+              <span class="inside-cell-tag mono">03 · Living wiki and annotations</span>
+            </div>
+            <h3 class="inside-cell-title">Field Notes and local wiki</h3>
+            <p class="inside-cell-body">Write Markdown pages with full revision history, highlight passages, add margin notes, save bookmarks, and upload local files. Export and merge community edits between drives over USB.</p>
+          </article>
+
+          <article class="inside-cell">
+            <div class="inside-cell-meta">
+              <svg class="inside-cell-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                <circle cx="10.5" cy="10.5" r="6.5"/>
+                <path d="M15.5 15.5L21 21"/>
+              </svg>
+              <span class="inside-cell-tag mono">04 · Full text search and reader</span>
+            </div>
+            <h3 class="inside-cell-title">Instant search and archival reader</h3>
+            <p class="inside-cell-body">Search millions of pages across all 10 Civilization Pillars in milliseconds, with one click Emergency quick guides on the Home page. Works even without JavaScript, with Forest, White, Dark, and E Ink reading themes.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="setup" class="band band-vellum">
       <div class="wrap split-4-8 setup-split">
         <div class="band-intro setup-intro">
           <h2>Three steps to your own drive</h2>
@@ -187,7 +269,7 @@
       </div>
     </section>
 
-    <section id="faq" class="band band-vellum">
+    <section id="faq" class="band band-paper">
       <div class="wrap split-4-8 faq-split">
         <div class="band-intro">
           <h2>Questions</h2>
@@ -195,6 +277,30 @@
         </div>
 
         <div class="faq-list">
+          <details class="disclosure">
+            <summary>
+              <span>How does the Library Keeper AI work offline?</span>
+              <svg class="disclosure-chevron" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                <path d="m6 9 6 6 6-6"/>
+              </svg>
+            </summary>
+            <div class="disclosure-body">
+              <p>Keeper pairs a local GGUF language model with retrieval augmented generation across your mounted packs and Field Notes. Every answer includes clickable citations to the exact source passage, plus safety verification banners for medical and emergency topics. You can scale from a compact model on a Raspberry Pi to a larger model on a laptop, or turn Keeper off completely.</p>
+            </div>
+          </details>
+
+          <details class="disclosure">
+            <summary>
+              <span>Can I add my own notes and use maps without the internet?</span>
+              <svg class="disclosure-chevron" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                <path d="m6 9 6 6 6-6"/>
+              </svg>
+            </summary>
+            <div class="disclosure-body">
+              <p>Yes. Field Notes gives you a local Markdown wiki with revision history, bookmarks, highlights, and file uploads stored right on the drive. The Maps view renders offline vector tiles and topographic contours straight from your regional map pack.</p>
+            </div>
+          </details>
+
           <details class="disclosure">
             <summary>
               <span>What computers can run the drive?</span>

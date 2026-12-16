@@ -181,6 +181,114 @@ html.js .reveal-word.is-lit {
   font-size: var(--text-sm);
 }
 
+/* --------------------------------------------------------------------------
+   2b. Library Interface Showcase & Home Screenshot (#inside)
+   -------------------------------------------------------------------------- */
+.inside-wrap {
+  display: grid;
+  gap: 40px;
+}
+
+.inside-head {
+  display: grid;
+  gap: 12px;
+  max-width: 680px;
+}
+
+.app-frame {
+  margin: 0;
+  border: 1px solid var(--border);
+  background-color: var(--surface);
+}
+
+.app-frame-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  background-color: var(--cmd-bg);
+  border-bottom: 1px solid var(--border);
+  font-size: var(--text-xs);
+  color: var(--fg-soft);
+}
+
+.app-frame-url {
+  color: var(--fg);
+  font-weight: var(--weight-medium);
+}
+
+.app-frame-status {
+  letter-spacing: 0.02em;
+}
+
+.app-frame-media {
+  overflow: hidden;
+  background-color: var(--forest);
+}
+
+.app-frame-img {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.inside-cell {
+  display: grid;
+  align-content: start;
+  gap: 12px;
+  background-color: var(--bg);
+}
+
+.inside-cell-keeper {
+  background-color: var(--surface);
+}
+
+.inside-cell-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--fg-soft);
+}
+
+.inside-cell-keeper .inside-cell-meta {
+  color: var(--accent);
+}
+
+.inside-cell-icon {
+  flex-shrink: 0;
+}
+
+.inside-cell-tag {
+  font-size: var(--text-xs);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.inside-cell-title {
+  font-size: var(--text-h3);
+  font-weight: var(--weight-regular);
+  line-height: var(--leading-heading);
+  letter-spacing: var(--tracking-h3);
+}
+
+.inside-cell-body {
+  color: var(--fg-muted);
+  font-size: var(--text-sm);
+  max-width: 56ch;
+}
+
+@media (min-width: 900px) {
+  .inside-wrap {
+    gap: 48px;
+  }
+
+  .inside-grid > * {
+    padding: 32px;
+  }
+}
+
 /* Scroll-Drawn Vertical Rail (#setup) */
 .setup-split {
   align-items: start;
@@ -242,7 +350,7 @@ html.js .setup-rail-item.is-reached {
   top: 5px;
   width: 7px;
   height: 7px;
-  background-color: var(--paper);
+  background-color: var(--bg);
   border: 1px solid var(--border);
   transition: background-color var(--dur-med) var(--ease), border-color var(--dur-med) var(--ease);
 }
