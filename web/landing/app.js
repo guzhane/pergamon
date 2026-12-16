@@ -1024,6 +1024,88 @@
   }
 
   /**
+   * Interactive retro CRT monitor screen switcher in #inside.
+   */
+  function initInsidePreview() {
+    const tabs = Array.from(document.querySelectorAll('.inside-cell[role="tab"]'));
+    const img = document.getElementById('inside-screen-img');
+    const urlEl = document.getElementById('inside-screen-url');
+    const statusEl = document.getElementById('inside-screen-status');
+    const panel = document.getElementById('inside-screen-panel');
+    if (!tabs.length || !img) return;
+
+    // Preload all preview screenshots so switching tabs feels instant.
+    tabs.forEach((tab) => {
+      const src = tab.getAttribute('data-screen-src');
+      if (!src) return;
+      const preload = new Image();
+      preload.src = src;
+    });
+
+    let swapTimer = null;
+
+    const activate = (tab, moveFocus) => {
+      const nextSrc = tab.getAttribute('data-screen-src');
+      const nextUrl = tab.getAttribute('data-screen-url');
+      const nextStatus = tab.getAttribute('data-screen-status');
+      const nextAlt = tab.getAttribute('data-screen-alt');
+
+      tabs.forEach((item) => {
+        const active = item === tab;
+        item.classList.toggle('is-active', active);
+        item.setAttribute('aria-selected', active ? 'true' : 'false');
+        item.setAttribute('tabindex', active ? '0' : '-1');
+      });
+
+      if (panel && tab.id) panel.setAttribute('aria-labelledby', tab.id);
+      if (urlEl && nextUrl) urlEl.textContent = nextUrl;
+      if (statusEl && nextStatus) statusEl.textContent = nextStatus;
+
+      if (nextSrc && img.getAttribute('src') !== nextSrc) {
+        if (swapTimer) {
+          window.clearTimeout(swapTimer);
+          swapTimer = null;
+        }
+        if (prefersReducedMotion()) {
+          img.src = nextSrc;
+          if (nextAlt) img.alt = nextAlt;
+        } else {
+          img.classList.add('is-swapping');
+          swapTimer = window.setTimeout(() => {
+            img.src = nextSrc;
+            if (nextAlt) img.alt = nextAlt;
+            img.classList.remove('is-swapping');
+            swapTimer = null;
+          }, 90);
+        }
+      }
+
+      if (moveFocus) tab.focus();
+    };
+
+    tabs.forEach((tab, index) => {
+      tab.addEventListener('click', () => activate(tab, false));
+
+      tab.addEventListener('keydown', (e) => {
+        let nextIndex = null;
+        if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+          nextIndex = (index + 1) % tabs.length;
+        } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+          nextIndex = (index - 1 + tabs.length) % tabs.length;
+        } else if (e.key === 'Home') {
+          nextIndex = 0;
+        } else if (e.key === 'End') {
+          nextIndex = tabs.length - 1;
+        }
+        if (nextIndex !== null) {
+          e.preventDefault();
+          activate(tabs[nextIndex], true);
+        }
+      });
+    });
+  }
+
+  /**
    * Copy CLI command buttons (.cmd-copy).
    */
   function initCopyButtons() {
@@ -1284,6 +1366,7 @@
     initPergamonHillScene();
     initPillarArt();
     initCtaHorizon();
+    initInsidePreview();
     initSetupSwitcher();
     initTaglineReveal();
     initMobileMenu();

@@ -142,75 +142,167 @@
           </div>
         </div>
 
-        <figure class="app-frame">
-          <div class="app-frame-bar" aria-hidden="true">
-            <span class="app-frame-url mono">pergamon.local</span>
-            <span class="app-frame-status mono">100% offline · zero external requests</span>
-          </div>
-          <div class="app-frame-media">
-            <img
-              class="app-frame-img"
-              src="assets/home-screen.png"
-              alt="Pergamon Home page showing the offline search bar, Emergency quick guides, navigation for Library, Field Notes, Maps, and Keeper, and the 10 Civilization Pillars"
-              width="1280"
-              height="785"
-              loading="lazy"
+        <div class="inside-stage">
+          <div class="inside-tabs" role="tablist" aria-orientation="vertical" aria-label="Select a Pergamon screen to preview">
+            <button
+              type="button"
+              class="inside-cell is-active"
+              id="inside-tab-home"
+              role="tab"
+              aria-selected="true"
+              aria-controls="inside-screen-panel"
+              data-screen-src="assets/home-screen.png"
+              data-screen-url="pergamon.local/"
+              data-screen-status="10 packs mounted · 32 documents · 100% offline"
+              data-screen-alt="Pergamon Home page showing the offline search bar, Emergency quick guides, navigation for Library, Field Notes, Maps, and Keeper, and the 10 Civilization Pillars"
             >
+              <span class="inside-cell-head">
+                <span class="inside-cell-meta">
+                  <svg class="inside-cell-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                    <circle cx="10.5" cy="10.5" r="6.5"/>
+                    <path d="M15.5 15.5L21 21"/>
+                  </svg>
+                  <span class="inside-cell-tag mono">01 · Home and search</span>
+                </span>
+                <span class="inside-cell-state mono" aria-hidden="true">Live</span>
+              </span>
+              <span class="inside-cell-title">Instant search and reader</span>
+              <span class="inside-cell-body">Search across all 10 Civilization Pillars in milliseconds with one click Emergency quick guides, plus Forest, White, Dark, and E Ink reading themes.</span>
+            </button>
+
+            <button
+              type="button"
+              class="inside-cell"
+              id="inside-tab-keeper"
+              role="tab"
+              aria-selected="false"
+              aria-controls="inside-screen-panel"
+              tabindex="-1"
+              data-screen-src="assets/keeper-screen.png"
+              data-screen-url="pergamon.local/keeper"
+              data-screen-status="Local RAG · Qwen2.5-7B-Q4 · 100% offline"
+              data-screen-alt="Pergamon Library Keeper AI answering a biosand water filter question offline with clickable source citations"
+            >
+              <span class="inside-cell-head">
+                <span class="inside-cell-meta">
+                  <svg class="inside-cell-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                    <path d="M4 5h16v11H9l-5 4V5z"/>
+                    <path d="M9 10h6"/>
+                    <path d="M9 13h4"/>
+                  </svg>
+                  <span class="inside-cell-tag mono">02 · Local RAG</span>
+                </span>
+                <span class="inside-cell-state mono" aria-hidden="true">Live</span>
+              </span>
+              <span class="inside-cell-title">Library Keeper AI</span>
+              <span class="inside-cell-body">Ask questions in plain language to a local language model running straight off the drive, grounded in your mounted packs with clickable inline citations.</span>
+            </button>
+
+            <button
+              type="button"
+              class="inside-cell"
+              id="inside-tab-maps"
+              role="tab"
+              aria-selected="false"
+              aria-controls="inside-screen-panel"
+              tabindex="-1"
+              data-screen-src="assets/maps-screen.png"
+              data-screen-url="pergamon.local/maps?q=Bergama"
+              data-screen-status="Verified PMTiles v3 · 25 m contours · 100% offline"
+              data-screen-alt="Pergamon Offline Maps showing topographic contours, Kestel Reservoir, and gazetteer pins around Bergama and Pergamon Acropolis"
+            >
+              <span class="inside-cell-head">
+                <span class="inside-cell-meta">
+                  <svg class="inside-cell-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                    <path d="M3 6l6-2 6 2 6-2v14l-6 2-6-2-6 2V6z"/>
+                    <path d="M9 4v14"/>
+                    <path d="M15 6v14"/>
+                  </svg>
+                  <span class="inside-cell-tag mono">03 · Topographic</span>
+                </span>
+                <span class="inside-cell-state mono" aria-hidden="true">Live</span>
+              </span>
+              <span class="inside-cell-title">Offline Maps UI</span>
+              <span class="inside-cell-body">Pan from a world overview down to streets, trails, and topographic contours with zero internet. Includes a 2D fallback for older laptops and Raspberry Pi boards.</span>
+            </button>
+
+            <button
+              type="button"
+              class="inside-cell"
+              id="inside-tab-notes"
+              role="tab"
+              aria-selected="false"
+              aria-controls="inside-screen-panel"
+              tabindex="-1"
+              data-screen-src="assets/field-notes-screen.png"
+              data-screen-url="pergamon.local/wiki/north-spring-biosand-log"
+              data-screen-status="Local wiki · rev 7f3a1c · 100% offline"
+              data-screen-alt="Pergamon Field Notes showing the North Spring Biosand Filter Log with sieve measurements and flow rate readings"
+            >
+              <span class="inside-cell-head">
+                <span class="inside-cell-meta">
+                  <svg class="inside-cell-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                    <path d="M4 4h11l5 5v11H4V4z"/>
+                    <path d="M15 4v5h5"/>
+                    <path d="M8 13h8"/>
+                    <path d="M8 16h5"/>
+                  </svg>
+                  <span class="inside-cell-tag mono">04 · Local wiki</span>
+                </span>
+                <span class="inside-cell-state mono" aria-hidden="true">Live</span>
+              </span>
+              <span class="inside-cell-title">Field Notes and wiki</span>
+              <span class="inside-cell-body">Write Markdown pages with revision history, highlight passages, add margin notes, save bookmarks, and merge edits between drives over USB.</span>
+            </button>
           </div>
-        </figure>
 
-        <div class="rail-grid grid-2 inside-grid">
-          <article class="inside-cell inside-cell-keeper">
-            <div class="inside-cell-meta">
-              <svg class="inside-cell-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
-                <path d="M4 5h16v11H9l-5 4V5z"/>
-                <path d="M9 10h6"/>
-                <path d="M9 13h4"/>
-              </svg>
-              <span class="inside-cell-tag mono">01 · Local RAG and model</span>
-            </div>
-            <h3 class="inside-cell-title">Library Keeper AI</h3>
-            <p class="inside-cell-body">Ask questions in plain language to a local language model running straight off the drive. Retrieval augmented generation grounds every answer in your mounted packs and Field Notes, streaming clickable inline citations back to the primary source.</p>
-          </article>
+          <figure class="crt-monitor" aria-label="Pergamon offline interface preview">
+            <div class="crt-chassis">
+              <div class="crt-bezel">
+                <div class="crt-screen" id="inside-screen-panel" role="tabpanel" aria-labelledby="inside-tab-home">
+                  <div class="app-frame-bar" aria-hidden="true">
+                    <span class="app-frame-url mono" id="inside-screen-url">pergamon.local/</span>
+                    <span class="app-frame-status mono" id="inside-screen-status">10 packs mounted · 32 documents · 100% offline</span>
+                  </div>
+                  <div class="app-frame-media">
+                    <img
+                      class="app-frame-img"
+                      id="inside-screen-img"
+                      src="assets/home-screen.png"
+                      alt="Pergamon Home page showing the offline search bar, Emergency quick guides, navigation for Library, Field Notes, Maps, and Keeper, and the 10 Civilization Pillars"
+                      width="1280"
+                      height="785"
+                    >
+                    <div class="crt-glass-overlay" aria-hidden="true"></div>
+                  </div>
+                </div>
+              </div>
 
-          <article class="inside-cell">
-            <div class="inside-cell-meta">
-              <svg class="inside-cell-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
-                <path d="M3 6l6-2 6 2 6-2v14l-6 2-6-2-6 2V6z"/>
-                <path d="M9 4v14"/>
-                <path d="M15 6v14"/>
-              </svg>
-              <span class="inside-cell-tag mono">02 · Vector tiles and contours</span>
-            </div>
-            <h3 class="inside-cell-title">Offline Maps UI</h3>
-            <p class="inside-cell-body">Pan from a world overview down to streets, trails, and topographic contours with zero internet. Powered by MapLibre GL with an automatic 2D fallback for older laptops and Raspberry Pi boards.</p>
-          </article>
+              <div class="crt-chin" aria-hidden="true">
+                <div class="crt-badge">
+                  <svg class="crt-badge-mark" width="14" height="14" viewBox="0 0 120 120" fill="none">
+                    <path fill="currentColor" fill-rule="evenodd" d="M 16 8 H 60 A 40 40 0 0 1 76 84.66 V 46.5 H 44 V 100 L 32 112 H 16 Z M 36 24 H 84 V 32 H 36 Z M 39 36 H 81 L 76 42.5 H 44 Z"/>
+                    <path fill="currentColor" d="M 50 93 L 50 55.5 A 3.5 3.5 0 0 1 57 55.5 L 57 87.5 Z M 63 85 L 63 55.5 A 3.5 3.5 0 0 1 70 55.5 L 70 85 Z"/>
+                  </svg>
+                  <span class="crt-badge-text mono">PERGAMON // CRT-14</span>
+                </div>
 
-          <article class="inside-cell">
-            <div class="inside-cell-meta">
-              <svg class="inside-cell-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
-                <path d="M4 4h11l5 5v11H4V4z"/>
-                <path d="M15 4v5h5"/>
-                <path d="M8 13h8"/>
-                <path d="M8 16h5"/>
-              </svg>
-              <span class="inside-cell-tag mono">03 · Living wiki and annotations</span>
+                <div class="crt-controls">
+                  <span class="crt-knob" title="Brightness"></span>
+                  <span class="crt-knob" title="Contrast"></span>
+                  <span class="crt-power">
+                    <span class="crt-led"></span>
+                    <span class="crt-power-label mono">PWR</span>
+                  </span>
+                </div>
+              </div>
             </div>
-            <h3 class="inside-cell-title">Field Notes and local wiki</h3>
-            <p class="inside-cell-body">Write Markdown pages with full revision history, highlight passages, add margin notes, save bookmarks, and upload local files. Export and merge community edits between drives over USB.</p>
-          </article>
 
-          <article class="inside-cell">
-            <div class="inside-cell-meta">
-              <svg class="inside-cell-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
-                <circle cx="10.5" cy="10.5" r="6.5"/>
-                <path d="M15.5 15.5L21 21"/>
-              </svg>
-              <span class="inside-cell-tag mono">04 · Full text search and reader</span>
+            <div class="crt-stand" aria-hidden="true">
+              <div class="crt-stand-neck"></div>
+              <div class="crt-stand-base"></div>
             </div>
-            <h3 class="inside-cell-title">Instant search and archival reader</h3>
-            <p class="inside-cell-body">Search millions of pages across all 10 Civilization Pillars in milliseconds, with one click Emergency quick guides on the Home page. Works even without JavaScript, with Forest, White, Dark, and E Ink reading themes.</p>
-          </article>
+          </figure>
         </div>
       </div>
     </section>
