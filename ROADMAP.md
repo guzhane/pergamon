@@ -14,6 +14,7 @@ Companion execution plan for [SPEC.md](./SPEC.md). All work is broken into **7 S
 | **M4 — Tiered "Library Keeper" AI** | Section 5 | Optional local AI librarian scaled from Pi 3 (0.5B) to Homelab (32B+) | Grounded RAG with mandatory citations works on Tier 1–4 hardware; gracefully hidden on Tier 0 |
 | **M5 — Plug-and-Play Distribution** | Section 6 | Anyone can build & boot an Ark with zero manual wrangling | "Build Your Ark" web configurator, `pergamon-get` BitTorrent/WebSeed downloader, Kiosk + Ark Hotspot Pi image recipe |
 | **M6 — Pergamon Live USB** | Section 9 | Single bootable 256 GB USB stick that also works in Pi (Mode B) & Linux host (Mode C) | Lean Debian + `cog` x86_64 image (`< 450 MiB`), `--profile auto`, portable Keeper sidecar, `--index-mode` hybrid FTS5, and `pergamon-flash` with offline cloning |
+| **M7 — Pergamon Imager** | Section 10 | Everyday-user cross-platform desktop flasher (Windows/macOS/Linux) with Option A exFAT+ext4 layout | Native-feeling Tauri v2 Imager flashes bootable USB, streams & resumes 150–700 GB packs directly to `PERGAMON` (exFAT) with BLAKE3 verification, supports offline cloning and `pergamon://` handoff |
 
 ### Ticket Legend
 - **Priority**: `P0` (Critical path / MVP blocker) · `P1` (Core feature) · `P2` (Enhancement / later phase)
@@ -516,4 +517,70 @@ Companion specification: [docs/LIVE_USB.md](./docs/LIVE_USB.md). Scope covers Ph
 - `[ ]` **PGM-903 — Power-Loss Endurance & Cross-Mode Note Edit Check**: Flash a physical USB stick, perform 20× power-pull tests during active reading/searching/note-taking, confirm clean boot + `pergamon verify`, and verify notes authored in Mode A (booted Live USB) are editable in Mode B (Pi appliance) and vice versa.
 - `[ ]` **PGM-907 — Real Upstream `256gb` Corpus Measurement**: Run `scripts/download_corpus.sh --preset 256gb --dest <stick> --scratch <host-dir>` against real upstream dumps, confirm the final output fits within the ~229 GiB budget (leaving `>= 4 GiB` free for `data/`), and replace the *Pending manual full-corpus run* placeholders in [docs/BENCHMARKS.md](./docs/BENCHMARKS.md).
 - `[ ]` **Release Signing Secret (Optional)**: Configure `PERGAMON_RELEASE_SIGNING_KEY` in GitHub repository secrets to enable automatic Ed25519 `.sig` publication in `.github/workflows/release.yml`.
+
+---
+
+## Section 10 — Cross-Platform Pergamon Imager & Option A Disk Layout
+
+Companion specifications: [docs/IMAGER.md](./docs/IMAGER.md) and [docs/LIVE_USB.md](./docs/LIVE_USB.md#5-disk-layout). Replaces the manual `.toml` + terminal workflow for everyday users with a native-feeling Tauri v2 desktop utility (Windows, macOS, Linux) that flashes the 5-partition Option A layout (`PERGAMON` exFAT + `PERG-DATA` ext4) and streams resumable, BLAKE3-verified pack downloads directly onto the USB drive.
+
+### `[ ]` PGM-1001 — Option A 5-Partition Layout (`PERGAMON` exFAT + `PERG-DATA` ext4)
+- **Priority**: `P0` · **Size**: `M` · **Depends on**: `PGM-903`, `PGM-908`
+- **Scope**: Update `deploy/live/`, `deploy/appliance/setup-appliance.sh`, `deploy/systemd/pergamon.service`, and `scripts/pergamon-flash` to support the 5-partition GPT layout: Partition 4 `PERGAMON` (`exFAT`, Microsoft Basic Data GUID) mounted at `/mnt/pergamon` with `uid=pergamon,gid=pergamon,umask=022`, and Partition 5 `PERG-DATA` (`ext4`, Linux Filesystem GUID `0FC63DAF-...`, sized `8/16/32 GiB` by drive class) auto-formatted on first boot if blank and mounted at `/mnt/pergamon/data`. Preserve full backwards compatibility with legacy single-partition `ext4` sticks.
+- **Acceptance Criteria**:
+  - Live OS and Raspberry Pi Mode B boot cleanly from an Option A stick, auto-format a blank `PERG-DATA` partition once on first boot, and persist SQLite WAL notes and `data/live/pergamon.toml` on `PERG-DATA`.
+  - Legacy single-partition `ext4` `PERGAMON` sticks continue to mount and run unchanged.
+  - Plugging an Option A stick into Windows 10/11 and macOS mounts `PERGAMON` natively (showing `README.txt` and `packs/`) and triggers zero *"Format this disk?"* prompts for `PERG-DATA`.
+
+### `[ ]` PGM-1002 — Scaffold `apps/pergamon-imager` (Tauri v2) & Native-Looking 3-Step Utility UI
+- **Priority**: `P0` · **Size**: `M` · **Depends on**: `PGM-606`
+- **Scope**: Create `apps/pergamon-imager/` using Tauri v2 linked against `crates/pergamon-core`, with a compact (~720×520) native-feeling desktop utility UI: OS-native titlebar, system fonts, OS light/dark theme adaptation, no web chrome/text-selection/browser context menus, and the 3-step wizard (*1. Choose Vault + Customize sheet → 2. Choose USB Drive → 3. Create & Verify*). Load the curated pack/map/language/Keeper catalog with live drive-fit validation and plain-English copy (no `.toml` or `/dev/sdb` exposed in the main flow).
+- **Acceptance Criteria**:
+  - App compiles and launches cleanly on Linux, macOS, and Windows with a cohesive, native-feeling 3-step utility window.
+  - Users can select 256 GB / 512 GB / 1 TB presets or open the *Customize* sheet to toggle regions, languages, knowledge packs, and Keeper tier with live size & headroom updates.
+  - Verified catalog loading falls back cleanly to an embedded catalog when offline.
+
+### `[ ]` PGM-1003 — Cross-Platform Removable Drive Discovery & Privileged Flash Helper
+- **Priority**: `P0` · **Size**: `L` · **Depends on**: `PGM-1001`, `PGM-1002`
+- **Scope**: Implement removable USB drive enumeration (model name, capacity, bus/interface, mount point) that strictly filters out internal/boot/system disks, plus a minimal privileged helper (`pergamon-imager-helper`) invoked via UAC (Windows), Authorization Services / admin prompt (macOS), or `pkexec` (Linux). The helper unmounts the target USB stick, writes `pergamon-live.img.zst` (Partitions 1–3) after verifying its BLAKE3 + Ed25519 signature, writes the Option A GPT entries for `PERGAMON` and unformatted `PERG-DATA`, formats `PERGAMON` as `exFAT`, and hands the mounted path back to the unprivileged Imager.
+- **Acceptance Criteria**:
+  - System/internal disks never appear in the UI drive picker and are hard-rejected by `pergamon-imager-helper` even if passed directly.
+  - Flashing succeeds end-to-end on Windows 10/11, macOS, and Linux, producing a stick that boots on x86_64 UEFI/BIOS and mounts `PERGAMON` (`exFAT`) on the host OS immediately after flashing.
+  - Elevation is requested at most once per flash and the helper exits as soon as `PERGAMON` is formatted and mounted.
+
+### `[ ]` PGM-1004 — Direct-to-USB Resumable Pack Downloader & Streaming BLAKE3 Verifier
+- **Priority**: `P0` · **Size**: `M` · **Depends on**: `PGM-1003`, `PGM-605`
+- **Scope**: Wire `crates/pergamon-core/src/downloader.rs` into the Tauri backend to stream selected `.perg` packs, `.perg-map` regions, `.gguf` models, per-arch binaries, and `README.txt` directly onto the mounted `PERGAMON` (`exFAT`) partition using `.part` temp files and HTTP/1.1 `Range` resume. Emit real-time progress events (phase, current pack, overall bytes, speed, ETA) to Step 3 with working **Pause / Resume / Cancel**, automatic HTTPS mirror failover (fast CDN/R2 mirrors → `archive.org` fallback), and streaming 64 KiB BLAKE3 verification before atomic rename.
+- **Acceptance Criteria**:
+  - A host with `< 10 GiB` free internal disk space can download and verify a multi-gigabyte vault straight onto a USB drive without staging packs on the internal SSD.
+  - Pausing, closing the Imager, or disconnecting Wi-Fi mid-download resumes cleanly from the `.part` offset on restart with zero corrupted bytes.
+  - Corrupted or tampered downloads fail BLAKE3 verification, retry the next mirror, and never promote into `packs/`.
+
+### `[ ]` PGM-1005 — Optional Embedded BitTorrent + WebSeed P2P Accelerator
+- **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-1004`
+- **Scope**: Add an opt-in *"Use peer-to-peer (BitTorrent) for faster downloads"* toggle in the Imager backed by an embedded BitTorrent + HTTP WebSeed engine (evaluate pure-Rust `librqbit` vs. bundled `aria2c` sidecar). Default to HTTPS-only so corporate/school/hotel networks never block downloads; when P2P is enabled, combine peers with `archive.org`/CDN WebSeeds and verify final files with BLAKE3.
+- **Acceptance Criteria**:
+  - With P2P off (default), zero BitTorrent/DHT/tracker traffic is generated.
+  - With P2P on, downloads complete seamlessly with 0 peers (via WebSeed) and accelerate when peers are present, pausing/resuming cleanly across restarts.
+
+### `[ ]` PGM-1006 — Resume / Update Existing Stick & Offline Stick-to-Stick Cloning
+- **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-1003`, `PGM-1004`
+- **Scope**: Detect when a plugged-in USB stick already contains a `PERGAMON` vault so the user can **Resume an incomplete download**, **Add/Remove packs** (skipping already-verified files without re-flashing), or perform an **A/B OS update**. Add a guided **"Clone an existing stick (Offline)"** flow that duplicates a working Pergamon stick onto a second blank USB drive with zero internet access (copies OS partitions + `packs/`, `models/`, `bin/`, `README.txt`; leaves `PERG-DATA` blank unless the user explicitly opts in to copy personal notes).
+- **Acceptance Criteria**:
+  - Re-plugging an existing stick and adding one language pack downloads only that pack and leaves existing packs and `PERG-DATA` untouched.
+  - Offline cloning duplicates a working stick onto a blank USB drive with networking disabled; the clone boots cleanly and generates a fresh `admin_token` on first boot.
+
+### `[ ]` PGM-1007 — Vault Code & `pergamon://` Deep-Link Handoff
+- **Priority**: `P1` · **Size**: `S` · **Depends on**: `PGM-1002`
+- **Scope**: Define a compact, URL-safe **Vault Code** format (encoding drive tier, regions, languages, pack selections, and Keeper tier) and register the `pergamon://` URL scheme in the Tauri v2 Imager. Update `web/build-your-ark` (when ready for launch) so the primary CTA is *"Download Pergamon Imager"* + *"Open in Pergamon Imager"* (`pergamon://`) + copyable Vault Code, moving `vault-manifest.toml` and CLI commands into an *"Advanced / CLI"* disclosure.
+- **Acceptance Criteria**:
+  - Clicking a `pergamon://` link or pasting a Vault Code into the Imager reproduces the exact region, language, pack, and Keeper selections configured on the website.
+  - Malformed or unknown Vault Codes show a friendly error and fall back safely to the default 256 GB preset.
+
+### `[ ]` PGM-1008 — Cross-Platform Packaging, Code Signing & Release Workflow
+- **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-1003`, `PGM-1004`
+- **Scope**: Add a GitHub Actions release matrix building signed Pergamon Imager installers for Windows (`x86_64` NSIS `.exe` / `.msi`), macOS (universal `arm64` + `x86_64` `.dmg`), and Linux (`x86_64` `.AppImage` + `.deb` with polkit policy), publishing BLAKE3 checksums and Ed25519 signatures alongside `pergamon-live.img.zst`. Wire optional Authenticode (Windows) and Apple Developer ID + notarization (macOS) secrets.
+- **Acceptance Criteria**:
+  - Tagging a release builds and attaches Windows, macOS, and Linux Imager artifacts with verifiable checksums.
+  - Installers launch cleanly on fresh Windows 11, macOS, and Ubuntu/Fedora installs without requiring manual runtime dependencies.
 

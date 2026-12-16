@@ -46,22 +46,26 @@ The Live USB is a **packaging layer over the existing project**, not a fork. The
 
 ## 5. Disk Layout
 
-GPT, four partitions:
+GPT, five partitions (Option A — cross-platform corpus + journaled data):
 
-| # | Label | Filesystem | Size | Mount | Contents |
-| --- | --- | --- | --- | --- | --- |
-| 1 | — | none (BIOS boot) | 1 MiB | — | GRUB core image for legacy BIOS boot from GPT |
-| 2 | `PERG-EFI` | FAT32 | 512 MiB | `/boot/efi` | Bootloader, and a kernel plus initramfs per installed OS image |
-| 3 | `PERG-SYS` | ext4, mounted read-only | 2 GiB | — | `live/filesystem.squashfs` (the OS), with room for a second image during A/B updates |
-| 4 | `PERGAMON` | ext4 | Remainder | `/mnt/pergamon` | `packs/`, `data/`, `models/`, `bin/`, `README.txt` |
+| # | Label | GPT Type GUID | Filesystem | Size | Mount | Contents |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | — | BIOS boot (`21686148-...`) | none | 1 MiB | — | GRUB core image for legacy BIOS boot from GPT |
+| 2 | `PERG-EFI` | EFI System (`C12A7328-...`) | FAT32 | 512 MiB | `/boot/efi` | Bootloader, and a kernel plus initramfs per installed OS image |
+| 3 | `PERG-SYS` | Linux filesystem (`0FC63DAF-...`) | ext4, mounted read-only | 2 GiB | — | `live/filesystem.squashfs` (the OS), with room for a second image during A/B updates |
+| 4 | `PERGAMON` | Microsoft Basic Data (`EBD0A0A2-...`) | exFAT | Remainder minus `PERG-DATA` | `/mnt/pergamon` | `packs/`, `models/`, `bin/`, `README.txt` |
+| 5 | `PERG-DATA` | Linux filesystem (`0FC63DAF-...`) | ext4 | Proportional (`8 GiB` on 256 GB, `16 GiB` on 512 GB, `32 GiB` on 1 TB+) | `/mnt/pergamon/data` | `library.db` (SQLite WAL), Field Notes wiki, uploads, `live/pergamon.toml` |
 
-### Why a single data partition
+### Why split `PERGAMON` (exFAT) and `PERG-DATA` (ext4)
 
-`setup-appliance.sh` and `deploy/systemd/pergamon.service` mount one filesystem labelled `PERGAMON` at `/mnt/pergamon` and expect `packs/`, `data/`, and `models/` inside it. `download_corpus.sh --dest /mnt/pergamon` writes the same layout. Keeping one partition with that label means modes B and C and the existing pipeline need no changes. A separate persistence partition would break mode B.
+Everyday users flash sticks from **Windows and macOS** using Pergamon Imager ([docs/IMAGER.md](./IMAGER.md)). Windows and macOS cannot natively mount `ext4`, and streaming 150–700 GiB of `.perg` files into a userspace `ext4` writer without OS filesystem support makes download resume fragile and prevents users from seeing `README.txt` or packs when plugging the stick into a desktop.
 
-### Why ext4
+Splitting the data area gives the best of both worlds:
 
-`docs/DEPLOYMENT.md` already formats the drive as ext4, and the systemd unit relies on Unix ownership (`root:pergamon` for `packs/` and `models/`, `pergamon:pergamon` for `data/`). The cost is that Windows and macOS cannot read the partition natively. That is acceptable because no Windows or macOS binaries exist to use it; revisit if those targets are added.
+- **`PERGAMON` (`exFAT`)**: natively readable and writable on Windows, macOS, and Linux (kernel `exfat` driver, mounted with `uid=pergamon,gid=pergamon,umask=022`). The Imager writes and resumes 150–700 GiB of `.perg` packs and `.gguf` models directly to the mounted USB drive using normal OS file I/O, requiring zero host SSD scratch space. Plugging the stick into Windows or macOS shows a clean drive with `README.txt` and `packs/`.
+- **`PERG-DATA` (`ext4`)**: holds all mutable state (`library.db` in SQLite WAL mode, Field Notes wiki, user uploads, and `live/pergamon.toml`), keeping full ext4 journaling, power-loss safety, and Unix permissions (`0640 root:pergamon` for `admin_token`). Because its GPT type GUID is `Linux filesystem` (`0FC63DAF-8483-4772-8E79-3D69D8477DE4`), Windows and macOS silently ignore it without showing a *"Format this disk?"* popup.
+- **No `mkfs.ext4` required on Windows/macOS**: the Imager creates Partition 5 with the Linux Filesystem GUID and leaves it unformatted (or zeroed header). On first boot, the Live OS (or Pi mount hook) detects an unformatted `PERG-DATA` partition and runs `mkfs.ext4 -L PERG-DATA` automatically before mounting it at `/mnt/pergamon/data`.
+- **Backwards compatibility (Mode B & legacy sticks)**: `setup-appliance.sh` and the Live OS mount `LABEL=PERGAMON` at `/mnt/pergamon` (auto-detecting `exfat` with `uid`/`gid` mount options or legacy `ext4`), and mount `LABEL=PERG-DATA` at `/mnt/pergamon/data` whenever present. Legacy single-partition `ext4` sticks without `PERG-DATA` continue to work unchanged.
 
 ### Additions to the `PERGAMON` partition
 
@@ -85,7 +89,7 @@ The OS is a read-only squashfs with a tmpfs overlay. Nothing on the system parti
 Target: library reachable within 60 seconds of the bootloader handing off, on a USB 3.0 port.
 
 1. Bootloader starts the kernel with the squashfs root and tmpfs overlay.
-2. `PERGAMON` is checked (`fsck -p`) and mounted at `/mnt/pergamon`.
+2. `PERGAMON` is checked (`fsck -p` / `fsck.exfat -a`) and mounted at `/mnt/pergamon`. If Partition 5 (`PERG-DATA`) is present and unformatted, it is initialized once with `mkfs.ext4 -L PERG-DATA`; it is then checked (`fsck -p`) and mounted at `/mnt/pergamon/data`.
 3. Ownership fix-up on `data/` (every boot), then the **first-boot service** (once per stick, see [6.4](#64-first-boot)).
 4. `pergamon.service` starts with `--profile auto` (Phase 1 ships a fixed `--profile pi4` until `PGM-904` lands).
 5. `pergamon-keeper.service` starts `llama-server` if a tier above 0 was selected.
@@ -173,12 +177,12 @@ A "256 GB" stick holds about 238 GiB.
 | BIOS boot + `PERG-EFI` | 0.5 GiB |
 | `PERG-SYS` (two lean x86_64 OS images) | 2 GiB |
 | Binaries and `llama-server`, three architectures | 0.5 GiB |
-| ext4 overhead and reserved blocks (reserve set to 0%) | ~2 GiB |
-| Minimum free space left for `data/` (notes, uploads, wiki) | 4 GiB |
-| **Available for the preset output (packs and models)** | **~229 GiB** |
+| `PERG-DATA` (`ext4` partition for `data/`: notes, uploads, wiki, `live/pergamon.toml`) | 8 GiB |
+| exFAT / ext4 filesystem overhead | ~1 GiB |
+| **Available on `PERGAMON` for the preset output (packs and models)** | **~226 GiB** |
 | `--preset 256gb` output, including the Part 8 compact Keeper models (~1.1 GiB) | **To be measured (`PGM-907`)** |
 
-No measured total for the `256gb` preset exists in the repo. Measuring it is gated by `PGM-907`; if it exceeds ~229 GiB the preset must be trimmed, not the reservations.
+No measured total for the `256gb` preset exists in the repo. Measuring it is gated by `PGM-907`; if it exceeds ~226 GiB the preset must be trimmed, not the reservations.
 
 ### 9.1 Hybrid Indexing for Higher Corpus Density
 
