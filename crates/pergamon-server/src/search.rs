@@ -299,6 +299,7 @@ pub fn federated_search_filtered(
     let effective_limit = params.effective_limit();
     let mut all_hits = search_catalog_packs(registry, &fts_query, params, effective_limit);
 
+    apply_query_relevance_boost(&params.q, &mut all_hits);
     sort_hits_by_score(&mut all_hits);
     all_hits.truncate(effective_limit);
     all_hits
@@ -378,6 +379,7 @@ pub fn federated_search_with_local_filtered(
         }
     }
 
+    apply_query_relevance_boost(&params.q, &mut all_hits);
     sort_hits_by_score(&mut all_hits);
     all_hits.truncate(effective_limit);
     all_hits
@@ -646,6 +648,97 @@ fn taxon_matches(doc_taxa: &[String], filter_taxon: &str) -> bool {
     doc_taxa
         .iter()
         .any(|t| t == filter_taxon || t.starts_with(&prefix))
+}
+
+fn normalize_tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn contains_token_phrase(haystack: &[String], needle: &[String]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|win| win == needle)
+}
+
+/// Computes an additive negative relevance boost when query terms/phrases appear directly
+/// in a hit's `title`, `author`, or `summary` so exact title matches (e.g. `"Moby-Dick"`
+/// for `"moby dick"`) decisively outrank incidental body-only mentions across packs.
+#[must_use]
+pub fn query_relevance_boost(
+    raw_query: &str,
+    title: &str,
+    author: Option<&str>,
+    summary: Option<&str>,
+) -> f64 {
+    let query_tokens = normalize_tokens(raw_query);
+    if query_tokens.is_empty() {
+        return 0.0;
+    }
+
+    let title_tokens = normalize_tokens(title);
+    let author_tokens = author.map(normalize_tokens).unwrap_or_default();
+    let summary_tokens = summary.map(normalize_tokens).unwrap_or_default();
+
+    let title_set: HashSet<&str> = title_tokens.iter().map(String::as_str).collect();
+    let author_set: HashSet<&str> = author_tokens.iter().map(String::as_str).collect();
+
+    let mut boost = 0.0_f64;
+
+    if title_tokens == query_tokens {
+        boost -= 4.0;
+    } else if contains_token_phrase(&title_tokens, &query_tokens) {
+        boost -= 3.0;
+    } else {
+        let matched_in_title = query_tokens
+            .iter()
+            .filter(|tok| title_set.contains(tok.as_str()))
+            .count();
+        if matched_in_title == query_tokens.len() {
+            boost -= 2.2;
+        } else {
+            let matched_in_title_or_author = query_tokens
+                .iter()
+                .filter(|tok| {
+                    title_set.contains(tok.as_str()) || author_set.contains(tok.as_str())
+                })
+                .count();
+            if matched_in_title_or_author == query_tokens.len() && !author_tokens.is_empty() {
+                boost -= 1.6;
+            } else if matched_in_title > 0 {
+                boost -= 0.6 * (matched_in_title as f64 / query_tokens.len() as f64);
+            }
+        }
+    }
+
+    if !author_tokens.is_empty()
+        && (contains_token_phrase(&author_tokens, &query_tokens)
+            || query_tokens
+                .iter()
+                .all(|tok| author_set.contains(tok.as_str())))
+    {
+        boost -= 1.4;
+    }
+
+    if contains_token_phrase(&summary_tokens, &query_tokens) {
+        boost -= 0.8;
+    }
+
+    boost
+}
+
+fn apply_query_relevance_boost(raw_query: &str, hits: &mut [FederatedHit]) {
+    for hit in hits {
+        hit.score += query_relevance_boost(
+            raw_query,
+            &hit.title,
+            hit.author.as_deref(),
+            hit.summary.as_deref(),
+        );
+    }
 }
 
 fn sort_hits_by_score(hits: &mut [FederatedHit]) {

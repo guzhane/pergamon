@@ -215,17 +215,41 @@ struct DocCardView {
     summary: String,
 }
 
+fn unescape_html_entities(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_owned();
+    }
+    raw.replace("&quot;", "\"")
+        .replace("&#x27;", "'")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+}
+
 impl From<FederatedHit> for DocCardView {
     fn from(hit: FederatedHit) -> Self {
-        let summary =
-            search::clean_list_excerpt(&hit.title, hit.summary.as_deref().unwrap_or(""), &[]);
+        let title = unescape_html_entities(&hit.title);
+        let author = hit
+            .author
+            .as_deref()
+            .map(unescape_html_entities)
+            .unwrap_or_default();
+        let raw_summary = hit
+            .summary
+            .as_deref()
+            .map(unescape_html_entities)
+            .unwrap_or_default();
+        let summary = search::clean_list_excerpt(&title, &raw_summary, &[]);
         Self {
             pack_id: hit.pack_id,
             pack_title: hit.pack_title,
             slug: hit.slug,
             href: hit.href,
-            title: hit.title,
-            author: hit.author.unwrap_or_default(),
+            title,
+            author,
             doc_type: hit.doc_type.to_string(),
             summary,
         }
@@ -239,20 +263,27 @@ impl DocCardView {
         } else {
             format!("/read/{}/{}", entry.pack_id, doc.slug)
         };
+        let title = unescape_html_entities(&doc.title);
+        let author = doc
+            .author
+            .as_deref()
+            .map(unescape_html_entities)
+            .unwrap_or_default();
         let toc_headings = search::extract_toc_heading_titles(doc.toc_json.as_deref());
         let heading_refs: Vec<&str> = toc_headings.iter().map(String::as_str).collect();
-        let summary = search::clean_list_excerpt(
-            &doc.title,
-            doc.summary.as_deref().unwrap_or(""),
-            &heading_refs,
-        );
+        let raw_summary = doc
+            .summary
+            .as_deref()
+            .map(unescape_html_entities)
+            .unwrap_or_default();
+        let summary = search::clean_list_excerpt(&title, &raw_summary, &heading_refs);
         Self {
             pack_id: entry.pack_id.clone(),
             pack_title: entry.meta.title.clone(),
             slug: doc.slug,
             href,
-            title: doc.title,
-            author: doc.author.unwrap_or_default(),
+            title,
+            author,
             doc_type: doc.doc_type.to_string(),
             summary,
         }
@@ -723,6 +754,46 @@ async fn search_handler(
     })
 }
 
+/// Classifies how strongly a pack belongs to `requested_pillar` using its precomputed
+/// `pillar_counts`:
+/// - `0`: Primary pack for this pillar (>=50% of its docs) OR general multi-pillar pack
+///   (no single *other* pillar accounts for >=80% of its docs, e.g. Wikipedia).
+/// - `1`: Cross-pillar keyword spillover from a single-domain pack belonging to another
+///   pillar (e.g. a 100%-`computing` StackExchange pack matching `culture/history` because
+///   of bash `history` questions).
+fn topic_pack_tier(entry: &crate::registry::PackCatalogEntry, requested_pillar: &str) -> u8 {
+    let total = entry.meta.document_count;
+    if total == 0 {
+        return 0;
+    }
+    let req_count = entry
+        .pillar_counts
+        .get(requested_pillar)
+        .copied()
+        .unwrap_or(0);
+    if req_count.saturating_mul(100) >= total.saturating_mul(50) {
+        return 0;
+    }
+    let dominated_by_other = entry
+        .pillar_counts
+        .iter()
+        .any(|(&pillar, &count)| {
+            pillar != requested_pillar && count.saturating_mul(100) >= total.saturating_mul(80)
+        });
+    u8::from(dominated_by_other)
+}
+
+/// Strips leading non-alphanumeric punctuation (e.g. `!!`, `!$`, `"`) so symbol-prefixed
+/// titles don't hijack the top of alphabetical topic browse pages ahead of `A`.
+fn clean_alpha_sort_key(title: &str) -> String {
+    let trimmed = title.trim_start_matches(|c: char| !c.is_alphanumeric());
+    if trimmed.is_empty() {
+        format!("\u{ffff}{}", title.to_lowercase())
+    } else {
+        trimmed.to_lowercase()
+    }
+}
+
 async fn topic_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -742,16 +813,35 @@ async fn topic_handler(
 
     let loaded = tokio::task::spawn_blocking(move || {
         let active_profile = profiles_routes::active_profile_name(&state_bg, &headers);
-        let mut all_docs = Vec::new();
+        let requested_pillar = slug_bg.split('/').next().unwrap_or(slug_bg.as_str());
+        let mut all_docs: Vec<(u8, bool, String, DocCardView)> = Vec::new();
 
+        let mut tier0_entries = Vec::new();
+        let mut tier1_entries = Vec::new();
         for entry in state_bg.registry.list_catalog() {
+            if entry.meta.document_count > 0
+                && entry.pillar_counts.get(requested_pillar).copied().unwrap_or(0) == 0
+            {
+                continue;
+            }
+            if topic_pack_tier(&entry, requested_pillar) == 0 {
+                tier0_entries.push(entry);
+            } else {
+                tier1_entries.push(entry);
+            }
+        }
+
+        for entry in &tier0_entries {
             let Some(reader) = state_bg.registry.get_reader(&entry.pack_id) else {
                 continue;
             };
-            match reader.list_documents_by_taxon(&slug_bg, per_source_fetch, 0) {
+            match reader.list_documents_by_taxon_fast(&slug_bg, per_source_fetch, 0) {
                 Ok(docs) => {
                     for doc in docs {
-                        all_docs.push(DocCardView::from_catalog_record(&entry, doc));
+                        let is_qa = doc.doc_type == DocType::Qa;
+                        let card = DocCardView::from_catalog_record(entry, doc);
+                        let sort_key = clean_alpha_sort_key(&card.title);
+                        all_docs.push((0, is_qa, sort_key, card));
                     }
                 }
                 Err(err) => {
@@ -772,7 +862,9 @@ async fn topic_handler(
         {
             Ok(local_hits) => {
                 for hit in local_hits {
-                    all_docs.push(DocCardView::from_local_hit(hit));
+                    let card = DocCardView::from_local_hit(hit);
+                    let sort_key = clean_alpha_sort_key(&card.title);
+                    all_docs.push((0, false, sort_key, card));
                 }
             }
             Err(err) => {
@@ -784,13 +876,42 @@ async fn topic_handler(
             }
         }
 
+        // Only query cross-pillar spillover packs (tier 1) if primary packs didn't
+        // already fill the requested page.
+        if all_docs.len() < per_source_fetch {
+            for entry in &tier1_entries {
+                let Some(reader) = state_bg.registry.get_reader(&entry.pack_id) else {
+                    continue;
+                };
+                match reader.list_documents_by_taxon_fast(&slug_bg, per_source_fetch, 0) {
+                    Ok(docs) => {
+                        for doc in docs {
+                            let is_qa = doc.doc_type == DocType::Qa;
+                            let card = DocCardView::from_catalog_record(entry, doc);
+                            let sort_key = clean_alpha_sort_key(&card.title);
+                            all_docs.push((1, is_qa, sort_key, card));
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            pack_id = %entry.pack_id,
+                            taxon = %slug_bg,
+                            error = %err,
+                            "failed to list documents by taxon; skipping pack"
+                        );
+                    }
+                }
+            }
+        }
+
         all_docs.sort_by(|a, b| {
-            a.title
-                .to_lowercase()
-                .cmp(&b.title.to_lowercase())
-                .then_with(|| a.title.cmp(&b.title))
-                .then_with(|| a.pack_id.cmp(&b.pack_id))
-                .then_with(|| a.slug.cmp(&b.slug))
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.title.to_lowercase().cmp(&b.3.title.to_lowercase()))
+                .then_with(|| a.3.title.cmp(&b.3.title))
+                .then_with(|| a.3.pack_id.cmp(&b.3.pack_id))
+                .then_with(|| a.3.slug.cmp(&b.3.slug))
         });
 
         let has_next =
@@ -799,6 +920,7 @@ async fn topic_handler(
             .into_iter()
             .skip(offset)
             .take(TOPIC_PAGE_SIZE)
+            .map(|(_, _, _, card)| card)
             .collect();
 
         (active_profile, docs, has_next)
@@ -973,8 +1095,12 @@ async fn read_handler(
             pack_license: meta.license.clone(),
             pack_root_hash: meta.root_hash.clone(),
             slug: doc.slug,
-            title: doc.title,
-            author: doc.author.unwrap_or_default(),
+            title: unescape_html_entities(&doc.title),
+            author: doc
+                .author
+                .as_deref()
+                .map(unescape_html_entities)
+                .unwrap_or_default(),
             doc_type: doc.doc_type.to_string(),
             taxa,
             toc,

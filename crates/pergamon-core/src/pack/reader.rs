@@ -508,7 +508,7 @@ impl PackReader {
     ) -> Result<Vec<SearchHit>> {
         let mut sql = String::from(
             "SELECT d.doc_id, d.slug, d.title, d.author, d.doc_type, d.summary,
-                    bm25(fts_documents) AS score
+                    bm25(fts_documents, 10.0, 5.0, 1.0, 3.0) AS score
              FROM fts_documents
              JOIN documents d ON d.doc_id = fts_documents.rowid
              WHERE fts_documents MATCH ?1",
@@ -592,6 +592,53 @@ impl PackReader {
              WHERE dt.taxon_slug = ?1 OR (dt.taxon_slug >= ?2 AND dt.taxon_slug < ?3)
              ORDER BY d.title ASC
              LIMIT ?4 OFFSET ?5",
+        )?;
+
+        let mut rows = stmt.query(params![
+            taxon_slug,
+            range_start,
+            range_end,
+            limit_i64,
+            offset_i64
+        ])?;
+        let mut docs = Vec::new();
+        while let Some(row) = rows.next()? {
+            docs.push(raw_document_from_row(row)?.into_record()?);
+        }
+        Ok(docs)
+    }
+
+    /// Fast index-backed variant of [`list_documents_by_taxon`] for interactive topic
+    /// browsing. Stops after `limit` B-tree hits in `document_taxonomy(taxon_slug)`
+    /// without full-scanning and sorting hundreds of thousands of rows by `d.title`.
+    pub fn list_documents_by_taxon_fast(
+        &self,
+        taxon_slug: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<DocumentRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let (range_start, range_end) = taxon_range_bounds(taxon_slug);
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
+
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT d.doc_id, d.slug, d.parent_doc_id, d.doc_type, d.title, d.subtitle,
+                    d.author, d.published_year, d.language, d.summary, d.content_format,
+                    d.block_id, d.block_offset, d.block_length, d.toc_json,
+                    d.metadata_json, d.word_count
+             FROM documents d
+             WHERE d.doc_id IN (
+                 SELECT DISTINCT dt.doc_id
+                 FROM document_taxonomy dt
+                 WHERE dt.taxon_slug = ?1 OR (dt.taxon_slug >= ?2 AND dt.taxon_slug < ?3)
+                 LIMIT ?4 OFFSET ?5
+             )
+             ORDER BY d.doc_id ASC",
         )?;
 
         let mut rows = stmt.query(params![
