@@ -563,7 +563,7 @@ Companion specifications: [docs/IMAGER.md](./docs/IMAGER.md) and [docs/LIVE_USB.
   - With P2P off (default), zero BitTorrent/DHT/tracker traffic is generated.
   - With P2P on, downloads complete seamlessly with 0 peers (via WebSeed) and accelerate when peers are present, pausing/resuming cleanly across restarts.
 
-### `[ ]` PGM-1006 — Resume / Update Existing Stick & Offline Stick-to-Stick Cloning
+### `[x]` PGM-1006 — Resume / Update Existing Stick & Offline Stick-to-Stick Cloning
 - **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-1003`, `PGM-1004`
 - **Scope**: Detect when a plugged-in USB stick already contains a `PERGAMON` vault so the user can **Resume an incomplete download**, **Add/Remove packs** (skipping already-verified files without re-flashing), or perform an **A/B OS update**. Add a guided **"Clone an existing stick (Offline)"** flow that duplicates a working Pergamon stick onto a second blank USB drive with zero internet access (copies OS partitions + `packs/`, `models/`, `bin/`, `README.txt`; leaves `PERG-DATA` blank unless the user explicitly opts in to copy personal notes).
 - **Acceptance Criteria**:
