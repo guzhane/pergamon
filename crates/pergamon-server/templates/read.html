@@ -3,7 +3,183 @@
 {% block title %}{{ title }} · Pergamon{% endblock %}
 
 {% block content %}
-<div class="ws-shell">
+{% if is_book_mode && has_book_pages %}
+<div class="kindle-shell"
+     id="book-reader-root"
+     data-pack-id="{{ pack_id }}"
+     data-slug="{{ slug }}"
+     data-book-mode="1"
+     data-has-pages="1"
+     data-page="{{ book_page }}"
+     data-total-pages="{{ book_total_pages }}"
+     data-explicit-page="{% if explicit_page_param %}1{% else %}0{% endif %}"
+     data-server-resumed="{% if server_resumed %}1{% else %}0{% endif %}"
+     data-prev-href="{{ book_prev_href }}"
+     data-next-href="{{ book_next_href }}">
+
+  <header class="kindle-bar">
+    <div class="kindle-bar-left">
+      <a class="kindle-bar-btn" href="/topic/culture" title="Back to catalog">&larr; Catalog</a>
+      <details class="kindle-menu">
+        <summary class="kindle-bar-btn">Contents</summary>
+        <div class="kindle-popover kindle-popover-left">
+          {% if !toc.is_empty() %}
+          <div class="kindle-pop-section">
+            <div class="sb-label">Table of Contents</div>
+            <ul class="sb-links kindle-toc-list">
+              {% for item in toc %}
+              <li>
+                <a class="sb-link{% if item.page_num == book_page %} is-current{% endif %}" href="{{ item.href }}">
+                  <span>{{ item.title }}</span>
+                  {% if item.page_num > 0 %}
+                  <span class="sb-link-sub">s. {{ item.page_num }}</span>
+                  {% endif %}
+                </a>
+              </li>
+              {% endfor %}
+            </ul>
+          </div>
+          {% else %}
+          <p class="muted muted-sm">No chapters detected. Use the section jump below or switch to Full Text.</p>
+          {% endif %}
+        </div>
+      </details>
+    </div>
+
+    <div class="kindle-bar-title" title="{{ title }}">{{ title }}</div>
+
+    <div class="kindle-bar-right">
+      <details class="kindle-menu">
+        <summary class="kindle-bar-btn kindle-aa-btn" aria-label="Appearance and options">Aa</summary>
+        <div class="kindle-popover kindle-popover-right">
+          <div class="kindle-pop-section">
+            <div class="sb-label">Text Size</div>
+            <div class="kindle-pop-row">
+              <button type="button" class="btn btn-sm" id="reader-font-dec" aria-label="Decrease font size">A&minus;</button>
+              <button type="button" class="btn btn-sm" id="reader-font-inc" aria-label="Increase font size">A+</button>
+              <button type="button" class="btn btn-sm" id="reader-width-btn">Width: Medium</button>
+            </div>
+          </div>
+
+          <div class="kindle-pop-section">
+            <div class="sb-label">Reading Mode</div>
+            <div class="kindle-pop-row">
+              <a class="btn btn-sm" href="{{ full_view_href }}">Full Text HTML</a>
+              <a class="btn btn-sm" href="/export/{{ pack_id }}/{{ slug }}">Field Sheet</a>
+            </div>
+          </div>
+
+          <div class="kindle-pop-section">
+            <div class="sb-label">Bookmark</div>
+            {% if is_signed_in %}
+            <form class="kindle-bookmark-form" action="/bookmarks/add" method="post">
+              <input type="hidden" name="pack_id" value="{{ pack_id }}">
+              <input type="hidden" name="slug" value="{{ slug }}">
+              <input type="hidden" name="title" value="{{ title }}">
+              <input type="hidden" name="redirect_to" value="/read/{{ pack_id }}/{{ slug }}?p={{ book_page }}">
+              <input type="text" name="list_name" class="sb-input" list="reading-list-options" placeholder="Saved" maxlength="64">
+              <datalist id="reading-list-options">
+                <option value="Saved"></option>
+                {% for list in reading_lists %}
+                {% if list != "Saved" %}
+                <option value="{{ list }}"></option>
+                {% endif %}
+                {% endfor %}
+              </datalist>
+              <button type="submit" class="btn btn-primary btn-sm">{% if is_bookmarked %}Bookmarked ✓{% else %}Save Bookmark{% endif %}</button>
+            </form>
+            {% else %}
+            <a class="btn btn-sm" href="/profiles">Sign in to Bookmark</a>
+            {% endif %}
+          </div>
+        </div>
+      </details>
+    </div>
+  </header>
+
+  {% if resumed_banner %}
+  <div class="kindle-resumed" id="reader-resumed-banner">
+    <span>Resumed at <strong>Page {{ book_page }}</strong> of {{ book_total_pages }}</span>
+    <a href="{{ book_start_href }}">Start from Page 1</a>
+  </div>
+  {% endif %}
+
+  <div class="kindle-stage">
+    {% if !book_prev_href.is_empty() %}
+    <a class="kindle-turn kindle-turn-prev" id="kindle-prev-btn" href="{{ book_prev_href }}" rel="prev" title="Previous page (Left arrow)" aria-label="Previous page">&lsaquo;</a>
+    {% else %}
+    <a class="kindle-turn kindle-turn-prev is-disabled" id="kindle-prev-btn" href="#" aria-disabled="true" title="Previous page (Left arrow)" aria-label="Previous page">&lsaquo;</a>
+    {% endif %}
+
+    <article class="kindle-page reader-sheet">
+      <div class="kindle-viewport" id="kindle-viewport">
+        <div class="kindle-columns" id="kindle-columns">
+          {% if book_page == 1 %}
+          <header class="kindle-title-page">
+            <h1 class="kindle-book-title">{{ title }}</h1>
+            {% if !author.is_empty() %}
+            <p class="kindle-book-author">{{ author }}</p>
+            {% endif %}
+            <hr class="book-rule">
+          </header>
+          {% endif %}
+
+          <div class="prose book-prose">{{ body_html|safe }}</div>
+        </div>
+      </div>
+    </article>
+
+    {% if !book_next_href.is_empty() %}
+    <a class="kindle-turn kindle-turn-next" id="kindle-next-btn" href="{{ book_next_href }}" rel="next" title="Next page (Right arrow)" aria-label="Next page">&rsaquo;</a>
+    {% else %}
+    <a class="kindle-turn kindle-turn-next is-disabled" id="kindle-next-btn" href="#" aria-disabled="true" title="Next page (Right arrow)" aria-label="Next page">&rsaquo;</a>
+    {% endif %}
+  </div>
+
+  <footer class="kindle-footer" aria-label="Book progress and page jump">
+    <progress class="book-progress" id="kindle-progress" value="{{ book_percent }}" max="100" aria-label="Reading progress">{{ book_percent }}%</progress>
+    <div class="kindle-footer-row">
+      <div class="kindle-footer-mobile-nav">
+        <a class="btn btn-sm{% if book_prev_href.is_empty() %} is-disabled{% endif %}" id="kindle-mobile-prev" href="{% if !book_prev_href.is_empty() %}{{ book_prev_href }}{% else %}#{% endif %}" rel="prev">&larr; Prev</a>
+      </div>
+
+      <form class="book-jump-form" action="/read/{{ pack_id }}/{{ slug }}" method="get">
+        <label for="book-page-input" class="book-pager-label">Section</label>
+        <input id="book-page-input" class="book-page-input" type="number" name="p" min="1" max="{{ book_total_pages }}" value="{{ book_page }}">
+        <span class="book-pager-label">of {{ book_total_pages }}</span>
+        <button type="submit" class="btn btn-sm">Go</button>
+      </form>
+
+      <div class="book-pager-meta" id="kindle-page-meta">
+        <span id="kindle-subpage-label"></span>
+        <span id="kindle-percent-label">{{ book_percent }}%</span>
+        {% if !book_time_left.is_empty() %}
+        <span>&middot;</span>
+        <span>{{ book_time_left }}</span>
+        {% endif %}
+      </div>
+
+      <div class="kindle-footer-mobile-nav">
+        <a class="btn btn-sm btn-primary{% if book_next_href.is_empty() %} is-disabled{% endif %}" id="kindle-mobile-next" href="{% if !book_next_href.is_empty() %}{{ book_next_href }}{% else %}#{% endif %}" rel="next">Next &rarr;</a>
+      </div>
+    </div>
+  </footer>
+</div>
+<script src="/static/reader.js" defer></script>
+
+{% else %}
+<div class="ws-shell"
+     id="book-reader-root"
+     data-pack-id="{{ pack_id }}"
+     data-slug="{{ slug }}"
+     data-book-mode="0"
+     data-has-pages="{% if has_book_pages %}1{% else %}0{% endif %}"
+     data-page="{{ book_page }}"
+     data-total-pages="{{ book_total_pages }}"
+     data-explicit-page="1"
+     data-server-resumed="0"
+     data-prev-href=""
+     data-next-href="">
   <aside class="ws-sidebar" aria-label="Document Outline and Related">
     <div class="sb-head">
       <a class="btn btn-sm" href="/">&larr; Library</a>
@@ -17,7 +193,7 @@
       <div class="sb-label">On This Page</div>
       <ul class="sb-links">
         {% for item in toc %}
-        <li><a class="sb-link" href="#{{ item.id }}">{{ item.title }}</a></li>
+        <li><a class="sb-link" href="{{ item.href }}">{{ item.title }}</a></li>
         {% endfor %}
       </ul>
     </div>
@@ -57,7 +233,11 @@
   <div class="ws-main">
     <article class="reader-sheet">
       <div class="reader-top">
+        {% if has_book_pages %}
+        <a class="btn btn-sm btn-primary" href="{{ book_view_href }}">&larr; Book View</a>
+        {% else %}
         <span class="mono mono-xs">{{ pack_id }}.perg</span>
+        {% endif %}
         <div class="reader-top-actions">
           {% if is_signed_in %}
           <form class="bookmark-inline-form" action="/bookmarks/add" method="post">
@@ -209,6 +389,7 @@
     </article>
   </div>
 </div>
+{% endif %}
 {% endblock %}
 
 {% block print_footer %}Pergamon Field Sheet · {{ pack_title }} ({{ pack_id }}) · License: {{ pack_license }} · Root: {{ pack_root_hash }}{% endblock %}

@@ -30,6 +30,7 @@ use pergamon_core::pack::reader::{PackReader, TopicQueryOptions, TopicSort};
 use pergamon_core::pack::types::{DocType, DocumentRecord};
 use pergamon_core::taxonomy::{CIVILIZATION_PILLARS, find_pillar};
 
+use crate::book_pager;
 use crate::keeper::client::KeeperClient;
 use crate::registry::{MountedPack, PackCatalogEntry, PackRegistry};
 use crate::search::{self, FederatedHit, SearchFilterOptions};
@@ -77,6 +78,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/asset/{pack_id}/{*path}", get(asset_handler))
         .route("/export/{pack_id}/{slug}", get(export_handler))
         .route("/static/archival.css", get(archival_css_handler))
+        .route("/static/reader.js", get(reader_js_handler))
         .route("/static/logo.svg", get(logo_svg_handler))
         .route(
             "/static/fonts/manrope-700-latin.woff2",
@@ -447,6 +449,20 @@ struct ReadTemplate {
     body_html: String,
     annotations: Vec<ReaderAnnotationView>,
     related: Vec<DocCardView>,
+    is_book_mode: bool,
+    has_book_pages: bool,
+    book_page: usize,
+    book_total_pages: usize,
+    book_percent: u8,
+    book_time_left: String,
+    book_prev_href: String,
+    book_next_href: String,
+    book_view_href: String,
+    full_view_href: String,
+    book_start_href: String,
+    explicit_page_param: bool,
+    resumed_banner: bool,
+    server_resumed: bool,
 }
 
 struct ReaderAnnotationView {
@@ -479,6 +495,10 @@ struct TocItemView {
     level: u8,
     id: String,
     title: String,
+    #[serde(default)]
+    href: String,
+    #[serde(default)]
+    page_num: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -808,6 +828,13 @@ impl TopicUrlState {
         next.author.clear();
         next
     }
+}
+
+#[derive(Deserialize, Default)]
+struct ReadQueryParams {
+    p: Option<usize>,
+    view: Option<String>,
+    resumed: Option<u8>,
 }
 
 #[derive(Deserialize)]
@@ -1583,6 +1610,7 @@ async fn read_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path((pack_id, slug)): Path<(String, String)>,
+    Query(query): Query<ReadQueryParams>,
 ) -> Response {
     let theme = theme_from_headers(&headers);
     let keeper_available = state.keeper.is_available().await;
@@ -1617,8 +1645,8 @@ async fn read_handler(
         let raw_body_html = String::from_utf8_lossy(&body_bytes);
         let stripped_body_html = strip_leading_matching_h1(&raw_body_html, &doc.title);
 
-        let (is_bookmarked, reading_lists) = if let Some(ref profile) = current {
-            let existing_progress = state_bg
+        let existing_progress = current.as_ref().and_then(|profile| {
+            state_bg
                 .library
                 .list_reading_progress(&profile.profile_id, 500)
                 .ok()
@@ -1626,17 +1654,109 @@ async fn read_handler(
                     items
                         .into_iter()
                         .find(|p| p.pack_id == pack.pack_id && p.slug == doc.slug)
-                });
-            let (scroll_percent, video_secs) = existing_progress
+                })
+        });
+        let saved_server_page: Option<usize> = existing_progress
+            .as_ref()
+            .and_then(|p| p.chapter_slug.as_deref())
+            .and_then(|cs| cs.strip_prefix("p:"))
+            .and_then(|n| n.parse::<usize>().ok())
+            .filter(|&p| p >= 1);
+
+        let current_profile_id = current.as_ref().map(|p| p.profile_id.as_str());
+        let raw_annotations = match state_bg.library.list_annotations_for_doc(
+            current_profile_id.unwrap_or(""),
+            &pack.pack_id,
+            &doc.slug,
+        ) {
+            Ok(list) => list,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to load document annotations");
+                Vec::new()
+            }
+        };
+        let formatted_body_html = if doc.doc_type == DocType::Book {
+            book_pager::format_book_html(&stripped_body_html)
+        } else {
+            stripped_body_html
+        };
+        let full_body_html = apply_inline_highlights(&formatted_body_html, &raw_annotations);
+        let annotations = raw_annotations
+            .into_iter()
+            .map(|ann| ReaderAnnotationView::from_annotation(ann, current_profile_id))
+            .collect();
+
+        let want_full = query
+            .view
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("full"));
+        let explicit_page_param = query.p.is_some();
+        let is_book_doc = doc.doc_type == DocType::Book;
+
+        let mut is_book_mode = false;
+        let mut has_book_pages = false;
+        let mut book_page = 1usize;
+        let mut book_total_pages = 1usize;
+        let mut book_percent = 100u8;
+        let mut book_time_left = String::new();
+        let mut server_resumed = false;
+        let mut heading_pages: HashMap<String, usize> = HashMap::new();
+        let mut auto_toc: Vec<book_pager::BookTocEntry> = Vec::new();
+
+        let body_html = if is_book_doc {
+            let requested_page = if want_full {
+                1
+            } else if let Some(p) = query.p {
+                p.max(1)
+            } else if let Some(saved_p) = saved_server_page {
+                if saved_p > 1 {
+                    server_resumed = true;
+                }
+                saved_p
+            } else {
+                1
+            };
+            let paged = book_pager::paginate_book_html(&full_body_html, requested_page);
+            if paged.total_pages >= 2 {
+                has_book_pages = true;
+                book_page = paged.page;
+                book_total_pages = paged.total_pages;
+                book_percent = paged.percent;
+                book_time_left = paged.time_left_label;
+                heading_pages = paged.heading_pages;
+                auto_toc = paged.auto_toc;
+                if want_full {
+                    server_resumed = false;
+                    full_body_html
+                } else {
+                    is_book_mode = true;
+                    paged.page_html
+                }
+            } else {
+                server_resumed = false;
+                full_body_html
+            }
+        } else {
+            full_body_html
+        };
+
+        let (is_bookmarked, reading_lists) = if let Some(ref profile) = current {
+            let (mut scroll_percent, video_secs) = existing_progress
+                .as_ref()
                 .map(|p| (p.scroll_percent, p.video_secs))
                 .unwrap_or((0, 0));
-            let chapter_slug = doc.parent_doc_id.map(|_| doc.slug.as_str());
+            let chapter_slug_owned = if is_book_mode && has_book_pages {
+                scroll_percent = book_percent;
+                Some(format!("p:{book_page}"))
+            } else {
+                doc.parent_doc_id.map(|_| doc.slug.clone())
+            };
             if let Err(err) = state_bg.library.upsert_reading_progress(
                 &profile.profile_id,
                 &pack.pack_id,
                 &doc.slug,
                 &doc.title,
-                chapter_slug,
+                chapter_slug_owned.as_deref(),
                 scroll_percent,
                 video_secs,
             ) {
@@ -1656,29 +1776,58 @@ async fn read_handler(
             (false, Vec::new())
         };
 
-        let current_profile_id = current.as_ref().map(|p| p.profile_id.as_str());
-        let raw_annotations = match state_bg.library.list_annotations_for_doc(
-            current_profile_id.unwrap_or(""),
-            &pack.pack_id,
-            &doc.slug,
-        ) {
-            Ok(list) => list,
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to load document annotations");
-                Vec::new()
-            }
-        };
-        let body_html = apply_inline_highlights(&stripped_body_html, &raw_annotations);
-        let annotations = raw_annotations
-            .into_iter()
-            .map(|ann| ReaderAnnotationView::from_annotation(ann, current_profile_id))
-            .collect();
-
-        let toc: Vec<TocItemView> = doc
+        let base_read_href = format!(
+            "/read/{}/{}",
+            percent_encode(&pack.pack_id),
+            percent_encode(&doc.slug)
+        );
+        let mut toc: Vec<TocItemView> = doc
             .toc_json
             .as_deref()
             .and_then(|raw| serde_json::from_str(raw).ok())
             .unwrap_or_default();
+        if is_book_mode && has_book_pages && toc.len() <= 1 && auto_toc.len() > toc.len() {
+            toc = auto_toc
+                .into_iter()
+                .map(|entry| TocItemView {
+                    level: 2,
+                    href: format!("{base_read_href}?p={}#{}", entry.page, entry.id),
+                    id: entry.id,
+                    title: unescape_html_entities(&entry.title),
+                    page_num: entry.page,
+                })
+                .collect();
+        } else {
+            for item in &mut toc {
+                item.title = unescape_html_entities(&item.title);
+                if is_book_mode && has_book_pages {
+                    let p = heading_pages.get(&item.id).copied().unwrap_or(1);
+                    item.page_num = p;
+                    item.href = format!("{base_read_href}?p={p}#{}", item.id);
+                } else {
+                    item.page_num = 0;
+                    item.href = format!("#{}", item.id);
+                }
+            }
+        }
+
+        let book_prev_href = if is_book_mode && has_book_pages && book_page > 1 {
+            format!("{base_read_href}?p={}", book_page - 1)
+        } else {
+            String::new()
+        };
+        let book_next_href = if is_book_mode && has_book_pages && book_page < book_total_pages {
+            format!("{base_read_href}?p={}", book_page + 1)
+        } else {
+            String::new()
+        };
+        let book_view_href = format!("{base_read_href}?p={book_page}");
+        let full_view_href = format!("{base_read_href}?view=full");
+        let book_start_href = format!("{base_read_href}?p=1");
+        let resumed_banner = is_book_mode
+            && has_book_pages
+            && book_page > 1
+            && (server_resumed || query.resumed == Some(1));
 
         let (chapters, prev_chapter, next_chapter) = load_chapter_navigation(&pack, &doc);
 
@@ -1727,6 +1876,20 @@ async fn read_handler(
             body_html,
             annotations,
             related,
+            is_book_mode,
+            has_book_pages,
+            book_page,
+            book_total_pages,
+            book_percent,
+            book_time_left,
+            book_prev_href,
+            book_next_href,
+            book_view_href,
+            full_view_href,
+            book_start_href,
+            explicit_page_param,
+            resumed_banner,
+            server_resumed,
         }))
     })
     .await;
@@ -1957,6 +2120,26 @@ async fn archival_css_handler() -> Response {
             ),
         ],
         ARCHIVAL_CSS,
+    )
+        .into_response()
+}
+
+const READER_JS: &str = include_str!("../static/reader.js");
+
+async fn reader_js_handler() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/javascript; charset=utf-8"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=86400"),
+            ),
+        ],
+        READER_JS,
     )
         .into_response()
 }
@@ -3361,6 +3544,8 @@ mod tests {
             level: 2,
             id: "irrigation".to_owned(),
             title: "Wound Irrigation".to_owned(),
+            href: String::new(),
+            page_num: 0,
         }])
         .expect("serialize toc");
         writer_a.add_document(DocumentInput {

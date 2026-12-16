@@ -7,6 +7,7 @@ use pergamon_core::error::Result;
 use pergamon_core::library::LibraryDb;
 use tokio::net::TcpListener;
 
+pub mod book_pager;
 pub mod bookmarks_routes;
 pub mod keeper;
 pub mod maps_routes;
