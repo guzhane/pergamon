@@ -1,0 +1,32 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+---
+
+<BaseLayout
+  title="Privacy: Pergamon"
+  description="Privacy statement for the Pergamon website and offline library software."
+  currentPath="/privacy"
+  mainClass="band-paper doc-page"
+>
+  <div class="wrap-prose">
+    <a class="back-link" href="/">Back to Pergamon</a>
+
+    <article class="doc-prose">
+      <div>
+        <h1>Privacy</h1>
+        <p class="mono">Static site and offline software</p>
+      </div>
+
+      <h2>This website</h2>
+      <p>This static website sets no cookies, runs no analytics, and collects no personal data. There are no accounts, tracking scripts, or advertising networks.</p>
+      <p>When you view this hosted page while online, your browser requests the Geist and Geist Mono typefaces from Google Fonts. That request follows Google's standard server logging.</p>
+
+      <h2>The Pergamon software</h2>
+      <p>Pergamon runs locally and offline on your own hardware. Local deployments make zero external network requests, store all archives on your own drive, and send no telemetry.</p>
+    </article>
+  </div>
+
+  <script>
+    import '../scripts/site';
+  </script>
+</BaseLayout>

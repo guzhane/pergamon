@@ -1,0 +1,86 @@
+---
+import BrandMark from './BrandMark.astro';
+import { GITHUB_REPO_URL, SITE_NAME } from '../data/site';
+
+interface Props {
+  logoHref?: string;
+  currentPath?: string;
+}
+
+const { logoHref = '/', currentPath } = Astro.props;
+---
+
+<div class="closing-forest band-inverse">
+  <canvas class="ascii-canvas cta-horizon" id="cta-horizon" aria-hidden="true"></canvas>
+
+  <slot name="cta" />
+
+  <footer class="forest-footer">
+    <div class="wrap forest-footer-inner">
+      <div class="forest-footer-brand">
+        <a
+          class="footer-logo-link"
+          href={logoHref}
+          aria-label={logoHref === '#top' ? 'Back to top' : 'Back to Pergamon'}
+        >
+          <BrandMark size={56} class="footer-logo-mark" />
+          <span class="footer-logo-wordmark">{SITE_NAME}</span>
+        </a>
+        <p class="footer-meta mono">Open source · AGPL v3</p>
+      </div>
+
+      <nav class="forest-footer-links" aria-label="Footer">
+        <a
+          class="text-link"
+          href="/"
+          aria-current={currentPath === '/' ? 'page' : undefined}
+        >
+          Home
+        </a>
+        <a
+          class="text-link"
+          href="/catalogue"
+          aria-current={currentPath === '/catalogue' ? 'page' : undefined}
+        >
+          Catalogue
+        </a>
+        <a
+          class="text-link"
+          href="/plan"
+          aria-current={currentPath === '/plan' ? 'page' : undefined}
+        >
+          Plan your vault
+        </a>
+        <a
+          class="text-link"
+          href="/changelog"
+          aria-current={currentPath === '/changelog' ? 'page' : undefined}
+        >
+          Changelog
+        </a>
+        <a
+          class="text-link"
+          href={GITHUB_REPO_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          GitHub
+        </a>
+        <a
+          class="text-link"
+          href="/privacy"
+          aria-current={currentPath === '/privacy' ? 'page' : undefined}
+        >
+          Privacy
+        </a>
+        <a
+          class="text-link"
+          href="/terms"
+          aria-current={currentPath === '/terms' ? 'page' : undefined}
+        >
+          Terms
+        </a>
+      </nav>
+    </div>
+  </footer>
+</div>

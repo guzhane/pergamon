@@ -1,0 +1,244 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import { GITHUB_RELEASES_URL } from '../data/site';
+import '../styles/plan.css';
+---
+
+<BaseLayout
+  title="Plan your vault: Pergamon"
+  description="Plan a 256 GB, 512 GB, or 1 TB offline Pergamon vault with live size estimates, then open your Vault Code directly in Pergamon Imager on Windows, macOS, or Linux."
+  ogDescription="Plan a 256 GB, 512 GB, or 1 TB offline Pergamon vault with live size estimates and hand off to Pergamon Imager."
+  currentPath="/plan"
+>
+  <section class="ark-hero band-inverse">
+    <div class="wrap ark-hero-stack">
+      <div class="split-5-7 ark-hero-grid">
+        <div class="ark-hero-copy">
+          <h1>Plan your vault</h1>
+          <p class="ark-hero-lead">
+            Pick a drive size, region, language, and knowledge packs with live size estimates, then open your Vault Code straight in Pergamon Imager on Windows, macOS, or Linux
+          </p>
+          <div class="ark-hero-actions">
+            <a class="btn btn-primary" id="btn-hero-open" href="pergamon://vault/256G-NA-EN-ALL">Open in Pergamon Imager</a>
+            <a class="text-link" href="#customize">Customize selections</a>
+          </div>
+        </div>
+
+        <aside class="ark-hero-card" aria-label="Selected archive summary">
+          <div class="ark-hero-card-top">
+            <span class="ark-kicker mono" id="hero-build-kicker">256 GB default vault</span>
+            <span class="ark-fit-tag mono" id="hero-fit-badge">Fits 256 GB drive</span>
+          </div>
+          <div class="ark-hero-size mono" id="hero-size">145.4 GB</div>
+          <dl class="spec-list">
+            <div class="spec-row">
+              <dt>Vault Code</dt>
+              <dd id="hero-vault-code">256G-NA-EN-ALL</dd>
+            </div>
+            <div class="spec-row">
+              <dt>Location</dt>
+              <dd id="hero-regions">World, North America</dd>
+            </div>
+            <div class="spec-row">
+              <dt>Language</dt>
+              <dd id="hero-langs">English</dd>
+            </div>
+            <div class="spec-row">
+              <dt>Knowledge packs</dt>
+              <dd id="hero-packs">21 of 21 selected</dd>
+            </div>
+          </dl>
+        </aside>
+      </div>
+
+      <div class="ark-builds" role="radiogroup" aria-label="Archive build size" id="builds-grid"></div>
+    </div>
+  </section>
+
+  <section id="customize" class="band band-paper">
+    <div class="wrap split-4-8 ark-workspace">
+      <aside class="ark-sidebar" aria-label="Estimated download size">
+        <div class="cell-card ark-summary-card">
+          <div class="ark-summary-head">
+            <span class="ark-kicker mono">Estimated download</span>
+            <span class="ark-status-pill mono" id="summary-fit-pill" role="status" aria-live="polite">Fits 256 GB drive</span>
+          </div>
+
+          <div class="ark-size-figure mono" id="summary-size">145.4 GB</div>
+          <p class="ark-size-sub" id="summary-sub">Leaves room for local notes and index on a 256 GB drive.</p>
+
+          <div
+            class="ark-meter"
+            role="progressbar"
+            id="size-progressbar"
+            aria-label="Estimated size against 256 GB drive"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow="0"
+          >
+            <div class="ark-meter-seg ark-meter-packs" id="meter-packs" style="width: 0%"></div>
+            <div class="ark-meter-seg ark-meter-maps" id="meter-maps" style="width: 0%"></div>
+            <div class="ark-meter-seg ark-meter-langs" id="meter-langs" style="width: 0%"></div>
+          </div>
+
+          <div class="ark-meter-legend mono">
+            <span><i class="ark-swatch ark-meter-packs" aria-hidden="true"></i>Packs</span>
+            <span><i class="ark-swatch ark-meter-maps" aria-hidden="true"></i>Maps</span>
+            <span><i class="ark-swatch ark-meter-langs" aria-hidden="true"></i>Languages</span>
+          </div>
+
+          <dl class="spec-list">
+            <div class="spec-row">
+              <dt>Knowledge packs</dt>
+              <dd id="sum-packs">125.1 GB</dd>
+            </div>
+            <div class="spec-row">
+              <dt>Offline maps</dt>
+              <dd id="sum-maps">20.3 GB</dd>
+            </div>
+            <div class="spec-row">
+              <dt>Extra languages</dt>
+              <dd id="sum-langs">0.0 GB</dd>
+            </div>
+            <div class="spec-row">
+              <dt>Files</dt>
+              <dd id="sum-files">23 files</dd>
+            </div>
+            <div class="spec-row">
+              <dt>Vault Code</dt>
+              <dd id="sum-vault-code">256G-NA-EN-ALL</dd>
+            </div>
+          </dl>
+
+          <div class="ark-summary-actions">
+            <a class="btn btn-primary ark-btn-full" id="btn-sidebar-open" href="pergamon://vault/256G-NA-EN-ALL">Open in Pergamon Imager</a>
+            <button type="button" class="btn btn-secondary btn-sm ark-btn-full" id="btn-sidebar-copy-code">Copy Vault Code</button>
+            <button type="button" class="btn btn-secondary btn-sm ark-btn-full" id="btn-reset-defaults" hidden>Reset to defaults</button>
+          </div>
+
+          <p class="ark-live-status mono" id="summary-status" role="status" aria-live="polite"></p>
+        </div>
+      </aside>
+
+      <div class="ark-controls">
+        <div class="ark-group" aria-labelledby="heading-location">
+          <div class="ark-group-head">
+            <div>
+              <h2 id="heading-location" class="ark-group-title">Location</h2>
+              <p class="ark-group-lead">Choose your region for detailed offline street and terrain maps</p>
+            </div>
+          </div>
+
+          <div id="regions-grid" class="grid-3 ark-option-grid" role="group" aria-label="Regional offline maps"></div>
+
+          <label class="ark-inline-check" id="world-overview-row">
+            <input type="checkbox" id="toggle-world-overview" checked />
+            <span class="ark-check-box" aria-hidden="true"></span>
+            <span class="ark-inline-check-text">Include World Overview Atlas</span>
+            <span class="ark-inline-check-size mono" id="world-overview-size">3.8 GB</span>
+          </label>
+        </div>
+
+        <hr class="hairline" />
+
+        <div class="ark-group" aria-labelledby="heading-language">
+          <div class="ark-group-head">
+            <div>
+              <h2 id="heading-language" class="ark-group-title">Language</h2>
+              <p class="ark-group-lead">English is included in the base archive. Add any additional language packs you need.</p>
+            </div>
+          </div>
+
+          <div id="languages-grid" class="grid-3 ark-option-grid" role="group" aria-label="Archive languages"></div>
+        </div>
+
+        <hr class="hairline" />
+
+        <div class="ark-group" aria-labelledby="heading-packs">
+          <div class="ark-group-head">
+            <div>
+              <h2 id="heading-packs" class="ark-group-title">Knowledge packs</h2>
+              <p class="ark-group-lead">All ten pillars are included by default. Turn off anything you do not want, or open a pillar to trim individual packs.</p>
+            </div>
+            <div class="ark-pack-actions">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-packs-all">Select all</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-packs-essential">Essentials only</button>
+            </div>
+          </div>
+
+          <div id="pillars-list" class="ark-pillar-list"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="download" class="band band-vellum">
+    <div class="wrap split-5-7 ark-download-split">
+      <div class="band-intro">
+        <p class="ark-kicker ark-kicker-accent mono">Pergamon Imager · Windows, macOS, Linux</p>
+        <h2>Open in Pergamon Imager</h2>
+        <p class="band-lead">
+          Send your selections directly to the desktop app, or copy your Vault Code and paste it inside Pergamon Imager to flash, stream, and verify straight onto a USB drive
+        </p>
+
+        <div class="ark-download-actions">
+          <a class="btn btn-primary" id="btn-open-imager" href="pergamon://vault/256G-NA-EN-ALL">Open in Pergamon Imager</a>
+          <a class="btn btn-secondary" id="btn-download-imager" href={GITHUB_RELEASES_URL} target="_blank" rel="noopener noreferrer">Download Pergamon Imager</a>
+        </div>
+
+        <p class="ark-note">
+          Pergamon Imager and official .perg mirrors are in active development. This planner uses a preview catalog for sizing and generates live Vault Codes compatible with the Imager.
+        </p>
+      </div>
+
+      <div class="ark-terminal-col">
+        <div class="setup-terminal">
+          <div class="setup-terminal-bar">
+            <span class="mono">Vault Code · Direct handoff</span>
+            <span class="cmd-status mono" id="vault-code-status" role="status" aria-live="polite"></span>
+          </div>
+
+          <div class="cmd-bar">
+            <span class="cmd-prompt" aria-hidden="true">#</span>
+            <code class="cmd-code" id="vault-code-display">256G-NA-EN-ALL</code>
+            <button type="button" class="cmd-copy" id="btn-copy-vault-code">Copy code</button>
+          </div>
+
+          <pre class="setup-output mono" id="imager-handoff-preview"></pre>
+        </div>
+
+        <details class="disclosure ark-manifest-disclosure">
+          <summary>
+            <span>Advanced and CLI (vault-manifest.toml)</span>
+            <svg class="disclosure-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+              <path d="m6 9 6 6 6-6" />
+            </svg>
+          </summary>
+          <div class="disclosure-body ark-cli-body">
+            <p class="ark-cli-intro">
+              For Linux power users and headless servers, download the manifest file and run <code>pergamon-get</code> directly from the terminal.
+            </p>
+
+            <div class="ark-cli-actions">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-download-manifest">Download vault-manifest.toml</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-manifest">Copy manifest</button>
+              <span class="cmd-status ark-cli-status mono" id="cmd-copy-status" role="status" aria-live="polite"></span>
+            </div>
+
+            <div class="cmd-bar">
+              <span class="cmd-prompt" aria-hidden="true">$</span>
+              <code class="cmd-code" id="cli-cmd">pergamon-get --manifest vault-manifest.toml --dest ./pergamon-vault</code>
+              <button type="button" class="cmd-copy" id="btn-copy-cmd">Copy</button>
+            </div>
+
+            <pre class="ark-code-preview mono" id="manifest-preview" tabindex="0"></pre>
+          </div>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <script>
+    import '../scripts/plan';
+  </script>
+</BaseLayout>

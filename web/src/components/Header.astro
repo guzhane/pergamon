@@ -1,0 +1,189 @@
+---
+import BrandMark from './BrandMark.astro';
+import GitHubIcon from './GitHubIcon.astro';
+import { GITHUB_REPO_URL, SITE_NAME } from '../data/site';
+
+interface Props {
+  variant?: 'bar' | 'hero';
+  currentPath?: string;
+}
+
+const { variant = 'bar', currentPath } = Astro.props;
+const isHero = variant === 'hero';
+---
+
+{
+  isHero ? (
+    <div class="wrap hero-head-wrap">
+      <header class="site-head">
+        <a class="head-brand" href="/">
+          <BrandMark />
+          <span>{SITE_NAME}</span>
+        </a>
+
+        <nav class="head-nav" aria-label="Primary">
+          <a
+            class="head-link"
+            href="/catalogue"
+            aria-current={currentPath === '/catalogue' ? 'page' : undefined}
+          >
+            Catalogue
+          </a>
+          <a
+            class="head-link"
+            href="/changelog"
+            aria-current={currentPath === '/changelog' ? 'page' : undefined}
+          >
+            Changelog
+          </a>
+          <a
+            class="head-link"
+            href={GITHUB_REPO_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <GitHubIcon />
+            <span>GitHub</span>
+          </a>
+          <a
+            class="btn btn-sm btn-primary"
+            href="/plan"
+            aria-current={currentPath === '/plan' ? 'page' : undefined}
+          >
+            Plan your vault
+          </a>
+        </nav>
+
+        <button
+          type="button"
+          class="menu-trigger"
+          id="menu-trigger"
+          aria-expanded="false"
+          aria-controls="menu-drawer"
+        >
+          Menu
+        </button>
+      </header>
+
+      <nav class="menu-drawer" id="menu-drawer" aria-label="Mobile" hidden>
+        <a
+          class="head-link"
+          href="/catalogue"
+          aria-current={currentPath === '/catalogue' ? 'page' : undefined}
+        >
+          Catalogue
+        </a>
+        <a
+          class="head-link"
+          href="/changelog"
+          aria-current={currentPath === '/changelog' ? 'page' : undefined}
+        >
+          Changelog
+        </a>
+        <a
+          class="head-link"
+          href={GITHUB_REPO_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          <GitHubIcon />
+          <span>GitHub</span>
+        </a>
+        <a
+          class="btn btn-primary"
+          href="/plan"
+          aria-current={currentPath === '/plan' ? 'page' : undefined}
+        >
+          Plan your vault
+        </a>
+      </nav>
+    </div>
+  ) : (
+    <header class="band-inverse" id="top">
+      <div class="wrap">
+        <div class="site-head">
+          <a class="head-brand" href="/">
+            <BrandMark />
+            <span>{SITE_NAME}</span>
+          </a>
+
+          <nav class="head-nav" aria-label="Primary">
+            <a
+              class="head-link"
+              href="/catalogue"
+              aria-current={currentPath === '/catalogue' ? 'page' : undefined}
+            >
+              Catalogue
+            </a>
+            <a
+              class="head-link"
+              href="/changelog"
+              aria-current={currentPath === '/changelog' ? 'page' : undefined}
+            >
+              Changelog
+            </a>
+            <a
+              class="head-link"
+              href={GITHUB_REPO_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <GitHubIcon />
+              <span>GitHub</span>
+            </a>
+            <a
+              class="btn btn-sm btn-primary"
+              href="/plan"
+              aria-current={currentPath === '/plan' ? 'page' : undefined}
+            >
+              Plan your vault
+            </a>
+          </nav>
+
+          <button
+            type="button"
+            class="menu-trigger"
+            id="menu-trigger"
+            aria-expanded="false"
+            aria-controls="menu-drawer"
+          >
+            Menu
+          </button>
+        </div>
+
+        <nav class="menu-drawer" id="menu-drawer" aria-label="Mobile" hidden>
+          <a
+            class="head-link"
+            href="/catalogue"
+            aria-current={currentPath === '/catalogue' ? 'page' : undefined}
+          >
+            Catalogue
+          </a>
+          <a
+            class="head-link"
+            href="/changelog"
+            aria-current={currentPath === '/changelog' ? 'page' : undefined}
+          >
+            Changelog
+          </a>
+          <a
+            class="head-link"
+            href={GITHUB_REPO_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <GitHubIcon />
+            <span>GitHub</span>
+          </a>
+          <a
+            class="btn btn-primary"
+            href="/plan"
+            aria-current={currentPath === '/plan' ? 'page' : undefined}
+          >
+            Plan your vault
+          </a>
+        </nav>
+      </div>
+    </header>
+  )
+}

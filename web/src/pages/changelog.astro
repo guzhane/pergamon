@@ -1,0 +1,123 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import { loadChangelog, renderInlineMarkdown } from '../data/changelog';
+import { GITHUB_RELEASES_URL } from '../data/site';
+import '../styles/changelog.css';
+
+const releases = loadChangelog();
+---
+
+<BaseLayout
+  title="Changelog: Pergamon"
+  description="Release history and notable changes for Pergamon, parsed from the repository CHANGELOG.md."
+  currentPath="/changelog"
+>
+  <section class="changelog-hero band-inverse" aria-labelledby="changelog-title">
+    <div class="wrap changelog-hero-inner">
+      <div class="changelog-hero-copy">
+        <p class="changelog-kicker mono">Release log · Keep a Changelog</p>
+        <h1 id="changelog-title">Changelog</h1>
+        <p class="changelog-hero-lead">
+          Notable changes to Pergamon across the <code>.perg</code> archival format, pack
+          builders, low-RAM server, and web tools.
+        </p>
+        <div class="changelog-hero-actions">
+          <a
+            class="btn btn-primary"
+            href={GITHUB_RELEASES_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            GitHub Releases
+          </a>
+          <a class="btn btn-secondary" href="/">Back to home</a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="band band-paper changelog-main-band" aria-label="Releases">
+    <div class="wrap">
+      {
+        releases.length === 0 ? (
+          <p class="changelog-empty">No changelog entries found.</p>
+        ) : (
+          <div class="changelog-releases">
+            {releases.map((release) => {
+              const releaseId = release.version
+                .toLowerCase()
+                .replace(/[^a-z0-9.-]+/g, '-');
+              return (
+                <article
+                  class="changelog-release"
+                  aria-labelledby={`release-${releaseId}`}
+                >
+                  <header class="changelog-release-meta">
+                    <h2 class="changelog-version" id={`release-${releaseId}`}>
+                      {release.version}
+                    </h2>
+                    <div class="changelog-meta-row">
+                      <span
+                        class:list={[
+                          'changelog-badge',
+                          release.isUnreleased && 'changelog-badge-unreleased',
+                        ]}
+                      >
+                        {release.isUnreleased ? 'Unreleased' : 'Released'}
+                      </span>
+                      {release.date && (
+                        <time class="changelog-date mono" datetime={release.date}>
+                          {release.date}
+                        </time>
+                      )}
+                    </div>
+                  </header>
+
+                  <div class="changelog-sections">
+                    {release.sections.map((section) => (
+                      <section class="changelog-section">
+                        <div class="changelog-section-head">
+                          <h3
+                            class="changelog-category"
+                            data-category={section.heading}
+                          >
+                            {section.heading}
+                          </h3>
+                          <span class="changelog-section-count mono">
+                            {section.items.length}{' '}
+                            {section.items.length === 1 ? 'entry' : 'entries'}
+                          </span>
+                        </div>
+
+                        <ul class="changelog-list">
+                          {section.items.map((item) => (
+                            <li class="changelog-item">
+                              {item.lead && (
+                                <>
+                                  <strong
+                                    class="changelog-lead"
+                                    set:html={renderInlineMarkdown(item.lead)}
+                                  />
+                                  {': '}
+                                </>
+                              )}
+                              <span set:html={renderInlineMarkdown(item.body)} />
+                            </li>
+                          ))}
+                        </ul>
+                      </section>
+                    ))}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )
+      }
+    </div>
+  </section>
+
+  <script>
+    import '../scripts/site';
+  </script>
+</BaseLayout>

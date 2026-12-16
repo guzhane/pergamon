@@ -32,65 +32,36 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
-      - name: Check Build Your Ark JS, catalog JSON & FALLBACK_CATALOG parity
-        run: |
-          node --check web/build-your-ark/app.js
-          python3 -m json.tool web/build-your-ark/catalog.json > /dev/null
-          node -e '
-            const fs = require("fs");
-            const vm = require("vm");
-            const assert = require("assert");
+  web:
+    name: web (test, check, build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
-            const catalogJson = JSON.parse(fs.readFileSync("web/build-your-ark/catalog.json", "utf8"));
-            const src = fs.readFileSync("web/build-your-ark/app.js", "utf8");
-            const match = /\b(?:var|let|const)\s+FALLBACK_CATALOG\s*=\s*/.exec(src);
-            if (!match) {
-              throw new Error("FALLBACK_CATALOG declaration not found in web/build-your-ark/app.js");
-            }
-            let i = match.index + match[0].length;
-            if (src[i] !== "{") {
-              throw new Error("Expected { at start of FALLBACK_CATALOG");
-            }
-            const start = i;
-            let depth = 0;
-            let quote = null;
-            let inLineComment = false;
-            let inBlockComment = false;
-            for (; i < src.length; i++) {
-              const ch = src[i];
-              const next = src[i + 1];
-              if (inLineComment) {
-                if (ch === "\n") inLineComment = false;
-                continue;
-              }
-              if (inBlockComment) {
-                if (ch === "*" && next === "/") { inBlockComment = false; i++; }
-                continue;
-              }
-              if (quote) {
-                if (ch === "\\") { i++; continue; }
-                if (ch === quote) quote = null;
-                continue;
-              }
-              if (ch === "/" && next === "/") { inLineComment = true; i++; continue; }
-              if (ch === "/" && next === "*") { inBlockComment = true; i++; continue; }
-              if (ch === "\"" || ch === "\x27" || ch === "`") { quote = ch; continue; }
-              if (ch === "{") depth++;
-              else if (ch === "}") {
-                depth--;
-                if (depth === 0) break;
-              }
-            }
-            if (depth !== 0) {
-              throw new Error("Unbalanced braces while scanning FALLBACK_CATALOG");
-            }
-            const literal = src.slice(start, i + 1);
-            const fallback = JSON.parse(
-              vm.runInNewContext("JSON.stringify(" + literal + ")", { GIB: 1073741824, MIB: 1048576 })
-            );
-            assert.deepStrictEqual(fallback, catalogJson);
-            console.log("FALLBACK_CATALOG parity OK");
-          '
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Validate catalog JSON
+        run: python3 -m json.tool web/src/data/catalog.json > /dev/null
+
+      - name: Install web dependencies
+        run: pnpm --dir web install --frozen-lockfile
+
+      - name: Run web tests
+        run: pnpm --dir web test
+
+      - name: Run Astro type & template check
+        run: pnpm --dir web check
+
+      - name: Build static web bundle
+        run: pnpm --dir web build
 
   live-usb-and-scripts:
     name: live-usb-and-scripts

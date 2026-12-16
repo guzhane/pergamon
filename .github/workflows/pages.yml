@@ -1,11 +1,12 @@
-name: Deploy Build Your Ark to GitHub Pages
+name: Deploy Pergamon Website to GitHub Pages
 
 on:
   push:
     branches:
       - main
     paths:
-      - "web/build-your-ark/**"
+      - "web/**"
+      - "CHANGELOG.md"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -27,13 +28,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install web dependencies
+        run: pnpm --dir web install --frozen-lockfile
+
+      - name: Build static web bundle
+        run: pnpm --dir web build
+
       - name: Configure Pages
         uses: actions/configure-pages@v5
 
-      - name: Upload Build Your Ark static artifact
+      - name: Upload Pergamon Website static artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: web/build-your-ark
+          path: web/dist
 
       - name: Deploy to GitHub Pages
         id: deployment

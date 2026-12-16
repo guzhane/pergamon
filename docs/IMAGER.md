@@ -120,9 +120,9 @@ Built directly on `crates/pergamon-core/src/downloader.rs`:
 - **Optional BitTorrent + WebSeed P2P**: opt-in toggle (*"Use peer-to-peer (BitTorrent) for faster downloads"*) powered by an embedded Rust BitTorrent client (e.g. `librqbit`) or bundled `aria2c` sidecar. WebSeeds ensure downloads proceed even with 0 peers.
 - **Signed Catalogs & OS Images**: the remote catalog and `pergamon-live.img.zst` digest are verified against the pinned Pergamon Ed25519 release public key before any bytes are written to disk.
 
-## 8. Website Handoff (`web/build-your-ark`)
+## 8. Website Handoff (`web/`, `/plan`)
 
-When launched, the web configurator becomes a browser-based **planner** that hands off cleanly to the Imager:
+When launched, the **Plan your vault** configurator (`/plan`, backed by `web/src/data/catalog.json`) becomes a browser-based **planner** that hands off cleanly to the Imager:
 - **Primary CTA**: *"Download Pergamon Imager"* (auto-detects OS: Windows / macOS / Linux) + a one-click **"Open in Pergamon Imager"** (`pergamon://` deep link) and copyable **Vault Code** carrying the user's exact selections.
 - **Advanced / CLI disclosure**: keeps `vault-manifest.toml` and `pergamon-get` / `pergamon-flash` available for Linux power users and headless servers.
 
