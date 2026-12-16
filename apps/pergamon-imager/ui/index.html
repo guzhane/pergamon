@@ -270,16 +270,17 @@
 
     <!-- SECONDARY ACTION MODAL (CLONE / UPDATE) -->
     <div id="modal-secondary" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="secondary-title">
-      <div class="modal-sheet modal-compact">
+      <div class="modal-sheet modal-medium">
         <div class="modal-header">
           <h2 id="secondary-title">Existing Stick</h2>
           <button id="btn-close-secondary" type="button" class="icon-btn" aria-label="Close">✕</button>
         </div>
-        <div id="secondary-body" class="confirm-body"></div>
+        <div id="secondary-body" class="confirm-body secondary-body"></div>
         <div class="modal-footer">
-          <span></span>
+          <span id="secondary-status" class="muted"></span>
           <div class="modal-actions">
-            <button id="btn-secondary-ok" type="button" class="btn btn-primary">Close</button>
+            <button id="btn-secondary-cancel" type="button" class="btn btn-secondary">Cancel</button>
+            <button id="btn-secondary-action" type="button" class="btn btn-primary" disabled>Continue</button>
           </div>
         </div>
       </div>

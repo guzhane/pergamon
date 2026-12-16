@@ -172,7 +172,7 @@
       bus_type: "USB 3.2",
       removable: true,
       is_system_disk: false,
-      mount_points: [],
+      mount_points: ["/media/BLANK-USB"],
       has_pergamon_partition: false,
     },
     {
@@ -264,15 +264,39 @@
   async function previewFallback(cmd, args) {
     if (cmd === "list_catalog") return PREVIEW_CATALOG;
     if (cmd === "list_drives") return PREVIEW_DRIVES;
+    if (cmd === "get_launch_deep_link") return null;
     if (cmd === "estimate_vault") {
       return computePreviewEstimate(args.selection, args.driveCapacityBytes);
     }
     if (cmd === "decode_vault_code") {
-      const text = (args.input || "").trim().toUpperCase();
+      const raw = (args.input || "").trim();
+      const text = raw.replace(/^pergamon:\/\/vault\//i, "").toUpperCase();
       if (text.startsWith("512G")) return structuredClone(PREVIEW_CATALOG.imager_presets[1].default_selection);
       if (text.startsWith("1TB")) return structuredClone(PREVIEW_CATALOG.imager_presets[2].default_selection);
       if (text.startsWith("256G")) return structuredClone(PREVIEW_CATALOG.imager_presets[0].default_selection);
       throw new Error("Unrecognized vault code. Try 256G-NA-EN-ALL.");
+    }
+    if (cmd === "inspect_existing_stick") {
+      const mountPath = (args.mountPath || "").trim();
+      if (!mountPath) throw new Error("Mount path is required.");
+      const isPergamon = mountPath.toUpperCase().includes("PERGAMON");
+      return {
+        mount_path: mountPath,
+        has_pergamon_layout: isPergamon,
+        installed_packs: isPergamon ? ["open-trauma-midwifery.perg", "wikimed-who.perg"] : [],
+        incomplete_parts: isPergamon ? ["packs/wikipedia-full.perg.part"] : [],
+        installed_models: isPergamon ? ["qwen2.5-1.5b-instruct-q4_k_m.gguf"] : [],
+        used_bytes: isPergamon ? 12_500_000_000 : 0,
+        free_bytes: 240_000_000_000,
+        installed_maps: [],
+        has_bin: isPergamon,
+        has_readme: isPergamon,
+        has_data_dir: isPergamon,
+        has_user_data: false,
+        data_path: isPergamon ? `${mountPath}/data` : null,
+        is_valid_vault: isPergamon,
+        can_resume: isPergamon,
+      };
     }
     if (
       cmd === "pause_download" ||
@@ -282,7 +306,7 @@
     ) {
       return null;
     }
-    throw new Error("Preview mode: connect a real USB drive inside the desktop app to flash.");
+    throw new Error("Preview mode: connect a real USB drive inside the desktop app to execute.");
   }
 
   // Application state
@@ -295,6 +319,15 @@
     selectedDriveId: null,
     paused: false,
     p2pEnabled: false,
+    activeMode: "create", // "create" | "update" | "clone"
+    secondary: {
+      mode: null, // "update" | "clone"
+      mountPath: "",
+      inspectedInfo: null,
+      targetDriveId: "",
+      targetMountPath: "",
+      includeUserData: false,
+    },
   };
 
   // DOM references
@@ -324,8 +357,12 @@
     modalSecondary: document.getElementById("modal-secondary"),
     secondaryTitle: document.getElementById("secondary-title"),
     secondaryBody: document.getElementById("secondary-body"),
+    secondaryStatus: document.getElementById("secondary-status"),
+    btnSecondaryCancel: document.getElementById("btn-secondary-cancel"),
+    btnSecondaryAction: document.getElementById("btn-secondary-action"),
     progressPanel: document.getElementById("progress-panel"),
     donePanel: document.getElementById("done-panel"),
+    doneSummary: document.getElementById("done-summary"),
     progressTitle: document.getElementById("progress-title"),
     progressSubtitle: document.getElementById("progress-subtitle"),
     progressItemName: document.getElementById("progress-item-name"),
@@ -678,9 +715,24 @@
     }
   }
 
+  function prepareStep3Controls(mode) {
+    state.activeMode = mode;
+    state.paused = false;
+    els.btnPauseResume.disabled = false;
+    els.btnPauseResume.classList.remove("hidden");
+    els.btnPauseResume.textContent = "Pause";
+    els.btnCancelOp.textContent = "Cancel";
+    const p2pLabel = els.toggleP2p.closest("label");
+    if (p2pLabel) {
+      p2pLabel.classList.toggle("hidden", mode === "clone");
+    }
+  }
+
   function updateProgressView(ev) {
     const phases = ["os_download", "flashing", "packs", "done"];
-    const currentIdx = phases.indexOf(ev.phase === "verifying" ? "packs" : ev.phase);
+    const mappedPhase =
+      ev.phase === "verifying" || ev.phase === "cloning" ? "packs" : ev.phase;
+    const currentIdx = phases.indexOf(mappedPhase);
     document.querySelectorAll(".phase-item").forEach((item, idx) => {
       item.classList.toggle("done", currentIdx > idx || ev.phase === "done");
       item.classList.toggle("active", currentIdx === idx && ev.phase !== "done");
@@ -696,18 +748,43 @@
     els.progressEta.textContent = formatEta(ev.eta_secs);
 
     if (ev.phase === "error") {
-      els.progressTitle.textContent = "Vault creation stopped";
+      els.progressTitle.textContent =
+        state.activeMode === "clone" ? "Offline clone stopped" : "Vault operation stopped";
       els.progressSubtitle.textContent = "Review the message below, then go back to retry or adjust settings.";
       els.progressErrorBanner.textContent = ev.message || "An unexpected error occurred.";
       els.progressErrorBanner.classList.remove("hidden");
+      els.btnPauseResume.disabled = true;
+      els.btnPauseResume.classList.add("hidden");
+      els.btnCancelOp.textContent = "← Back";
     } else if (ev.phase === "paused") {
-      els.progressTitle.textContent = "Download paused";
+      els.progressTitle.textContent =
+        state.activeMode === "clone" ? "Clone paused" : "Download paused";
       els.progressSubtitle.textContent = "Your progress is saved on the USB drive. Resume whenever you are ready.";
       els.progressErrorBanner.classList.add("hidden");
+      els.btnPauseResume.disabled = false;
+      els.btnPauseResume.classList.remove("hidden");
+      els.btnCancelOp.textContent = "Cancel";
+    } else if (ev.phase === "cloning" || state.activeMode === "clone") {
+      els.progressTitle.textContent = "Cloning Pergamon stick (Offline)";
+      els.progressSubtitle.textContent = "Copying and verifying vault files directly between USB sticks with zero internet access.";
+      els.progressErrorBanner.classList.add("hidden");
+      els.btnPauseResume.disabled = false;
+      els.btnPauseResume.classList.remove("hidden");
+      els.btnCancelOp.textContent = "Cancel";
+    } else if (state.activeMode === "update") {
+      els.progressTitle.textContent = "Updating existing Pergamon stick";
+      els.progressSubtitle.textContent = "Verified packs are skipped automatically; missing or partial files stream directly to USB.";
+      els.progressErrorBanner.classList.add("hidden");
+      els.btnPauseResume.disabled = false;
+      els.btnPauseResume.classList.remove("hidden");
+      els.btnCancelOp.textContent = "Cancel";
     } else {
       els.progressTitle.textContent = "Creating your Pergamon vault";
       els.progressSubtitle.textContent = "Packs stream directly to the USB drive and are verified before completion.";
       els.progressErrorBanner.classList.add("hidden");
+      els.btnPauseResume.disabled = false;
+      els.btnPauseResume.classList.remove("hidden");
+      els.btnCancelOp.textContent = "Cancel";
     }
 
     if (ev.message) {
@@ -715,6 +792,9 @@
     }
 
     if (ev.phase === "done") {
+      if (ev.message && els.doneSummary) {
+        els.doneSummary.textContent = ev.message;
+      }
       els.progressPanel.classList.add("hidden");
       els.donePanel.classList.remove("hidden");
     } else {
@@ -723,11 +803,497 @@
     }
   }
 
-  function showSecondaryModal(title, message) {
-    els.secondaryTitle.textContent = title;
-    const p = el("p", "", message);
-    els.secondaryBody.replaceChildren(p);
+  function mountBasename(mp) {
+    if (!mp) return null;
+    const trimmed = mp.trim().replace(/[/\\]+$/, "");
+    if (!trimmed) return null;
+    // Windows drive roots like `E:` have no directory basename.
+    if (trimmed.length === 2 && trimmed[1] === ":") return null;
+    const parts = trimmed.split(/[/\\]/);
+    const last = parts[parts.length - 1];
+    return last || null;
+  }
+
+  function matchesLabelPrefix(name, labelUpper) {
+    const upper = name.toUpperCase();
+    if (!upper.startsWith(labelUpper)) return false;
+    const rest = upper.slice(labelUpper.length);
+    return rest === "" || /^[ _\-\d]/.test(rest);
+  }
+
+  function isReservedPergPartitionMount(mp) {
+    const base = mountBasename(mp);
+    if (!base) return false;
+    return (
+      matchesLabelPrefix(base, "PERG-EFI") ||
+      matchesLabelPrefix(base, "PERG-SYS") ||
+      matchesLabelPrefix(base, "PERG-DATA")
+    );
+  }
+
+  function isPergamonMountName(mp) {
+    const base = mountBasename(mp);
+    return Boolean(base && matchesLabelPrefix(base, "PERGAMON"));
+  }
+
+  function selectPergamonMountFromDrive(drive) {
+    if (!drive || !Array.isArray(drive.mount_points)) return "";
+    const candidates = drive.mount_points
+      .filter((mp) => typeof mp === "string" && mp.trim().length > 0)
+      .filter((mp) => !isReservedPergPartitionMount(mp));
+    const perg = candidates.find((mp) => isPergamonMountName(mp));
+    if (perg) return perg;
+    const nonPergDash = candidates.find((mp) => {
+      const base = mountBasename(mp);
+      return !base || !base.toUpperCase().startsWith("PERG-");
+    });
+    return nonPergDash || "";
+  }
+
+  function findDriveForMountPath(mountPath) {
+    if (!mountPath) return null;
+    return (
+      state.drives.find(
+        (d) => Array.isArray(d.mount_points) && d.mount_points.includes(mountPath)
+      ) || null
+    );
+  }
+
+  function buildMountOptions() {
+    const opts = [];
+    for (const drive of state.drives) {
+      if (!Array.isArray(drive.mount_points)) continue;
+      for (const mp of drive.mount_points) {
+        if (typeof mp !== "string" || !mp.trim() || isReservedPergPartitionMount(mp)) continue;
+        const isPergName = isPergamonMountName(mp);
+        opts.push({
+          mountPath: mp,
+          drive,
+          isPergName,
+          label: `${drive.name} (${formatBytes(drive.capacity_bytes)}) — ${mp}${isPergName || drive.has_pergamon_partition ? " [PERGAMON]" : ""}`,
+        });
+      }
+    }
+    opts.sort(
+      (a, b) =>
+        Number(b.isPergName) - Number(a.isPergName) ||
+        Number(b.drive.has_pergamon_partition) - Number(a.drive.has_pergamon_partition)
+    );
+    return opts;
+  }
+
+  function renderInspectCard(container, info, errorMsg) {
+    container.replaceChildren();
+    if (errorMsg) {
+      const banner = el("div", "banner danger", errorMsg);
+      container.appendChild(banner);
+      return;
+    }
+    if (!info) {
+      container.appendChild(
+        el("div", "muted", "Choose a mounted USB stick or enter its mount path, then click Inspect.")
+      );
+      return;
+    }
+
+    const card = el("div", "inspect-card");
+    const head = el("div", "inspect-head");
+    head.appendChild(el("strong", "", info.mount_path));
+
+    let badgeClass = "badge badge-warn";
+    let badgeText = "Empty / Uninitialized";
+    if (info.can_resume) {
+      badgeClass = "badge badge-ok";
+      badgeText = `Resumable (${info.incomplete_parts.length} partial)`;
+    } else if (info.is_valid_vault) {
+      badgeClass = "badge badge-ok";
+      badgeText = "Valid Pergamon Vault";
+    } else if (info.has_pergamon_layout) {
+      badgeClass = "badge badge-neutral";
+      badgeText = "Pergamon layout detected";
+    }
+    head.appendChild(el("span", badgeClass, badgeText));
+
+    const stats = el(
+      "div",
+      "inspect-stats",
+      `Packs: ${info.installed_packs.length} · Models: ${info.installed_models.length} · Partial (.part): ${info.incomplete_parts.length} · Used: ${formatBytes(info.used_bytes)} · Free: ${formatBytes(info.free_bytes)}`
+    );
+
+    card.append(head, stats);
+    if (info.has_user_data) {
+      card.appendChild(
+        el("div", "inspect-stats", "Personal user data detected in data/ (excluded from clones unless opted in).")
+      );
+    }
+    container.appendChild(card);
+  }
+
+  function updateSecondaryActionState() {
+    const sec = state.secondary;
+    if (sec.mode === "update") {
+      const ready = Boolean(sec.mountPath.trim() && sec.inspectedInfo);
+      els.btnSecondaryAction.disabled = !ready;
+      if (sec.inspectedInfo && sec.inspectedInfo.can_resume) {
+        els.btnSecondaryAction.textContent = "Resume Download";
+      } else {
+        els.btnSecondaryAction.textContent = "Update / Sync Packs";
+      }
+      els.secondaryStatus.textContent = ready
+        ? "Existing verified packs will be preserved."
+        : "Inspect a mounted stick to continue.";
+    } else if (sec.mode === "clone") {
+      const sourceReady = Boolean(
+        sec.mountPath.trim() &&
+          sec.inspectedInfo &&
+          sec.inspectedInfo.has_pergamon_layout
+      );
+      const targetReady = Boolean(sec.targetDriveId.trim() || sec.targetMountPath.trim());
+      const sourceDrive = findDriveForMountPath(sec.mountPath.trim());
+      const distinctDrive =
+        !sourceDrive || !sec.targetDriveId || sec.targetDriveId !== sourceDrive.id;
+      const distinctPath =
+        !sec.targetMountPath.trim() ||
+        sec.targetMountPath.trim() !== sec.mountPath.trim();
+      const distinct = distinctDrive && distinctPath;
+      const ready = sourceReady && targetReady && distinct;
+      els.btnSecondaryAction.disabled = !ready;
+      els.btnSecondaryAction.textContent = "Start Offline Clone";
+      if (!sourceReady) {
+        els.secondaryStatus.textContent = "Inspect a valid Pergamon source stick.";
+      } else if (!targetReady) {
+        els.secondaryStatus.textContent = "Select a target USB drive or mount path.";
+      } else if (!distinct) {
+        els.secondaryStatus.textContent = "Target drive and mount path must differ from source stick.";
+      } else {
+        els.secondaryStatus.textContent = "Zero internet required · BLAKE3 verified.";
+      }
+    }
+  }
+
+  async function openSecondaryModal(mode) {
+    state.secondary = {
+      mode,
+      mountPath: "",
+      inspectedInfo: null,
+      targetDriveId: "",
+      targetMountPath: "",
+      includeUserData: false,
+    };
+
+    try {
+      state.drives = await invokeBackend("list_drives");
+    } catch (_) {
+      // Keep existing drive list if refresh fails; manual path entry still works.
+    }
+
+    const mountOptions = buildMountOptions();
+    if (mountOptions.length > 0) {
+      state.secondary.mountPath = mountOptions[0].mountPath;
+    }
+
+    if (mode === "update") {
+      els.secondaryTitle.textContent = "Update or Resume Existing Stick";
+    } else {
+      els.secondaryTitle.textContent = "Clone Existing Stick (Offline)";
+    }
+
+    els.secondaryBody.replaceChildren();
+
+    const intro = el(
+      "p",
+      "muted",
+      mode === "update"
+        ? "Pick your mounted PERGAMON USB stick to resume an interrupted download or add/update packs from your Step 1 selection without erasing or re-flashing."
+        : "Duplicate a mounted Pergamon USB stick onto a second mounted USB stick completely offline. Every file is verified with BLAKE3."
+    );
+    els.secondaryBody.appendChild(intro);
+
+    // Detected mounted drives selector
+    const pickerGroup = el("div", "field-group");
+    pickerGroup.appendChild(
+      el("label", "field-label", mode === "update" ? "Mounted Pergamon stick" : "Source Pergamon stick")
+    );
+    const pickerRow = el("div", "field-row");
+    const mountSelect = el("select", "select-input");
+    const defaultOpt = document.createElement("option");
+    defaultOpt.value = "";
+    defaultOpt.textContent = mountOptions.length
+      ? "Select detected mounted stick…"
+      : "No mounted removable sticks detected (enter path below)";
+    mountSelect.appendChild(defaultOpt);
+    for (const opt of mountOptions) {
+      const optionNode = document.createElement("option");
+      optionNode.value = opt.mountPath;
+      optionNode.textContent = opt.label;
+      if (opt.mountPath === state.secondary.mountPath) {
+        optionNode.selected = true;
+      }
+      mountSelect.appendChild(optionNode);
+    }
+    const refreshBtn = el("button", "btn btn-subtle", "Refresh");
+    refreshBtn.type = "button";
+    refreshBtn.addEventListener("click", () => openSecondaryModal(mode));
+    pickerRow.append(mountSelect, refreshBtn);
+    pickerGroup.appendChild(pickerRow);
+    els.secondaryBody.appendChild(pickerGroup);
+
+    // Manual mount path + Inspect button
+    const pathGroup = el("div", "field-group");
+    pathGroup.appendChild(
+      el("label", "field-label", mode === "update" ? "Stick mount path" : "Source mount path")
+    );
+    const pathRow = el("div", "field-row");
+    const pathInput = el("input", "text-input");
+    pathInput.type = "text";
+    pathInput.placeholder = "/media/user/PERGAMON or E:\\";
+    pathInput.spellcheck = false;
+    pathInput.autocomplete = "off";
+    pathInput.value = state.secondary.mountPath;
+
+    const inspectBtn = el("button", "btn btn-secondary", "Inspect");
+    inspectBtn.type = "button";
+    pathRow.append(pathInput, inspectBtn);
+    pathGroup.appendChild(pathRow);
+    els.secondaryBody.appendChild(pathGroup);
+
+    // Inspection details container
+    const inspectBox = el("div", "");
+    renderInspectCard(inspectBox, null, null);
+    els.secondaryBody.appendChild(inspectBox);
+
+    async function runInspect(pathVal) {
+      const trimmed = (pathVal || "").trim();
+      state.secondary.mountPath = trimmed;
+      state.secondary.inspectedInfo = null;
+      if (!trimmed) {
+        renderInspectCard(inspectBox, null, "Enter or select a stick mount path to inspect.");
+        updateSecondaryActionState();
+        return;
+      }
+      inspectBtn.disabled = true;
+      try {
+        const info = await invokeBackend("inspect_existing_stick", { mountPath: trimmed });
+        state.secondary.inspectedInfo = info;
+        renderInspectCard(inspectBox, info, null);
+      } catch (err) {
+        renderInspectCard(inspectBox, null, String(err));
+      } finally {
+        inspectBtn.disabled = false;
+        updateSecondaryActionState();
+      }
+    }
+
+    mountSelect.addEventListener("change", async () => {
+      if (mountSelect.value) {
+        pathInput.value = mountSelect.value;
+        await runInspect(mountSelect.value);
+      }
+    });
+    pathInput.addEventListener("input", () => {
+      state.secondary.mountPath = pathInput.value.trim();
+      state.secondary.inspectedInfo = null;
+      updateSecondaryActionState();
+    });
+    pathInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        runInspect(pathInput.value);
+      }
+    });
+    inspectBtn.addEventListener("click", () => runInspect(pathInput.value));
+
+    if (mode === "update") {
+      const p2pLabel = el("label", "toggle-inline confirm-p2p");
+      const p2pCheck = document.createElement("input");
+      p2pCheck.type = "checkbox";
+      p2pCheck.checked = state.p2pEnabled;
+      p2pCheck.addEventListener("change", () => syncP2pToggles(p2pCheck.checked));
+      p2pLabel.append(
+        p2pCheck,
+        el("span", "", "Use peer-to-peer (BitTorrent) for faster pack downloads")
+      );
+      els.secondaryBody.appendChild(p2pLabel);
+    } else {
+      // Target drive selector + optional target mount path
+      const targetGroup = el("div", "field-group");
+      targetGroup.appendChild(el("label", "field-label", "Target USB drive (destination)"));
+      const targetSelect = el("select", "select-input");
+      const placeholderOpt = document.createElement("option");
+      placeholderOpt.value = "";
+      placeholderOpt.textContent = "Select target removable USB drive…";
+      targetSelect.appendChild(placeholderOpt);
+      for (const drive of state.drives) {
+        const opt = document.createElement("option");
+        opt.value = drive.id;
+        const preferredMount = selectPergamonMountFromDrive(drive);
+        const mpText = preferredMount ? ` — ${preferredMount}` : " (unmounted)";
+        opt.textContent = `${drive.name} (${formatBytes(drive.capacity_bytes)})${mpText}`;
+        targetSelect.appendChild(opt);
+      }
+      targetGroup.appendChild(targetSelect);
+      els.secondaryBody.appendChild(targetGroup);
+
+      const targetPathGroup = el("div", "field-group");
+      targetPathGroup.appendChild(
+        el("label", "field-label", "Target mounted PERGAMON path (optional if drive is mounted)")
+      );
+      const targetPathInput = el("input", "text-input");
+      targetPathInput.type = "text";
+      targetPathInput.style.width = "100%";
+      targetPathInput.placeholder = "/media/user/PERGAMON-2 or F:\\";
+      targetPathInput.spellcheck = false;
+      targetPathInput.autocomplete = "off";
+      targetPathGroup.appendChild(targetPathInput);
+      els.secondaryBody.appendChild(targetPathGroup);
+
+      // Pre-select a second removable drive if one exists that isn't the source drive
+      const sourceDrive = findDriveForMountPath(state.secondary.mountPath);
+      const otherDrive = state.drives.find((d) => !sourceDrive || d.id !== sourceDrive.id);
+      if (otherDrive) {
+        targetSelect.value = otherDrive.id;
+        state.secondary.targetDriveId = otherDrive.id;
+        const preferredMount = selectPergamonMountFromDrive(otherDrive);
+        targetPathInput.value = preferredMount;
+        state.secondary.targetMountPath = preferredMount;
+      }
+
+      targetSelect.addEventListener("change", () => {
+        state.secondary.targetDriveId = targetSelect.value;
+        const chosen = state.drives.find((d) => d.id === targetSelect.value);
+        const preferredMount = chosen ? selectPergamonMountFromDrive(chosen) : "";
+        targetPathInput.value = preferredMount;
+        state.secondary.targetMountPath = preferredMount;
+        updateSecondaryActionState();
+      });
+      targetPathInput.addEventListener("input", () => {
+        state.secondary.targetMountPath = targetPathInput.value.trim();
+        updateSecondaryActionState();
+      });
+
+      // Include user data checkbox — strictly defaults to false
+      const userDataLabel = el("label", "toggle-inline confirm-p2p");
+      const userDataCheck = document.createElement("input");
+      userDataCheck.type = "checkbox";
+      userDataCheck.checked = false;
+      userDataCheck.addEventListener("change", () => {
+        state.secondary.includeUserData = userDataCheck.checked;
+      });
+      userDataLabel.append(
+        userDataCheck,
+        el("span", "", "Include personal notes & local wiki data (admin token is always excluded)")
+      );
+      els.secondaryBody.appendChild(userDataLabel);
+    }
+
+    updateSecondaryActionState();
     els.modalSecondary.classList.remove("hidden");
+
+    // Auto-inspect the pre-selected mounted stick so status appears immediately.
+    if (state.secondary.mountPath) {
+      await runInspect(state.secondary.mountPath);
+    }
+  }
+
+  async function executeSecondaryAction() {
+    const sec = state.secondary;
+    if (sec.mode === "update") {
+      const mountPath = sec.mountPath.trim();
+      if (!mountPath || !sec.inspectedInfo) return;
+      const matchedDrive = findDriveForMountPath(mountPath);
+
+      els.modalSecondary.classList.add("hidden");
+      prepareStep3Controls("update");
+      setStep(3);
+      updateProgressView({
+        phase: "packs",
+        current_item: "Preparing stick update…",
+        completed_bytes: 0,
+        total_bytes: state.estimate ? state.estimate.content_bytes : 0,
+        speed_bps: 0,
+        eta_secs: null,
+        message: `Resuming / updating Pergamon stick at ${mountPath}…`,
+      });
+      try {
+        await invokeBackend("start_create_vault", {
+          request: {
+            selection: state.selection,
+            drive_id: matchedDrive ? matchedDrive.id : "",
+            drive_capacity_bytes: matchedDrive ? matchedDrive.capacity_bytes : 0,
+            enable_p2p: state.p2pEnabled,
+            skip_flash: true,
+            existing_mount_path: mountPath,
+          },
+        });
+      } catch (err) {
+        updateProgressView({
+          phase: "error",
+          current_item: "Update stopped",
+          completed_bytes: 0,
+          total_bytes: state.estimate ? state.estimate.content_bytes : 0,
+          speed_bps: 0,
+          eta_secs: null,
+          message: String(err),
+        });
+      }
+    } else if (sec.mode === "clone") {
+      const sourceMountPath = sec.mountPath.trim();
+      const targetMountPath = sec.targetMountPath.trim();
+      const targetDrive = state.drives.find((d) => d.id === sec.targetDriveId) || null;
+      if (!sourceMountPath || !sec.inspectedInfo || !sec.inspectedInfo.has_pergamon_layout) return;
+      if (!targetDrive && !targetMountPath) return;
+
+      els.modalSecondary.classList.add("hidden");
+      prepareStep3Controls("clone");
+      setStep(3);
+      updateProgressView({
+        phase: "cloning",
+        current_item: "Scanning source stick…",
+        completed_bytes: 0,
+        total_bytes: sec.inspectedInfo.used_bytes || 0,
+        speed_bps: 0,
+        eta_secs: null,
+        message: `Starting offline clone from ${sourceMountPath}…`,
+      });
+      try {
+        await invokeBackend("start_clone_stick", {
+          request: {
+            source_mount_path: sourceMountPath,
+            target_drive_id: targetDrive ? targetDrive.id : targetMountPath,
+            target_mount_path: targetMountPath || null,
+            target_capacity_bytes: targetDrive ? targetDrive.capacity_bytes : 0,
+            copy_personal_data: Boolean(sec.includeUserData),
+            include_user_data: Boolean(sec.includeUserData),
+          },
+        });
+      } catch (err) {
+        updateProgressView({
+          phase: "error",
+          current_item: "Clone stopped",
+          completed_bytes: 0,
+          total_bytes: sec.inspectedInfo.used_bytes || 0,
+          speed_bps: 0,
+          eta_secs: null,
+          message: String(err),
+        });
+      }
+    }
+  }
+
+  async function applyVaultCodeInput(rawCode, successPrefix) {
+    const code = (rawCode || "").trim();
+    if (!code) return;
+    try {
+      const decoded = await invokeBackend("decode_vault_code", { input: code });
+      state.selection = decoded;
+      renderPresets();
+      await refreshEstimate();
+      els.vaultCodeFeedback.className = "inline-feedback ok";
+      els.vaultCodeFeedback.textContent = `${successPrefix} (${decoded.preset_id} preset, ${decoded.pack_ids.length} packs).`;
+    } catch (err) {
+      els.vaultCodeFeedback.className = "inline-feedback error";
+      els.vaultCodeFeedback.textContent = String(err);
+    }
   }
 
   function closeOpenModals() {
@@ -783,11 +1349,10 @@
       const drive = getSelectedDrive();
       if (!drive) return;
       els.modalConfirm.classList.add("hidden");
-      state.paused = false;
-      els.btnPauseResume.textContent = "Pause";
+      prepareStep3Controls("create");
       setStep(3);
       updateProgressView({
-        phase: "os_download",
+        phase: "flashing",
         current_item: "Preparing Pergamon Live OS…",
         completed_bytes: 0,
         total_bytes: state.estimate ? state.estimate.content_bytes : 0,
@@ -802,7 +1367,8 @@
             drive_id: drive.id,
             drive_capacity_bytes: drive.capacity_bytes,
             enable_p2p: state.p2pEnabled,
-            existing_mount_path: drive.mount_points[0] || null,
+            skip_flash: false,
+            existing_mount_path: null,
           },
         });
       } catch (err) {
@@ -856,40 +1422,31 @@
     });
 
     // Vault code apply
-    els.btnApplyCode.addEventListener("click", async () => {
-      const code = els.vaultCodeInput.value.trim();
-      if (!code) return;
-      try {
-        const decoded = await invokeBackend("decode_vault_code", { input: code });
-        state.selection = decoded;
-        renderPresets();
-        await refreshEstimate();
-        els.vaultCodeFeedback.className = "inline-feedback ok";
-        els.vaultCodeFeedback.textContent = `Applied vault code (${decoded.preset_id} preset).`;
-      } catch (err) {
-        els.vaultCodeFeedback.className = "inline-feedback error";
-        els.vaultCodeFeedback.textContent = String(err);
+    els.btnApplyCode.addEventListener("click", () => {
+      applyVaultCodeInput(els.vaultCodeInput.value, "Applied vault code");
+    });
+    els.vaultCodeInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        applyVaultCodeInput(els.vaultCodeInput.value, "Applied vault code");
       }
     });
 
-    // Secondary actions
+    // Secondary actions (Offline Clone & Update/Resume existing stick)
     els.btnCloneStick.addEventListener("click", () => {
-      showSecondaryModal(
-        "Clone an existing stick (Offline)",
-        "Plug in your existing Pergamon USB stick alongside a blank USB drive of equal or larger capacity. Offline stick-to-stick cloning copies all verified packs with zero internet access."
-      );
+      openSecondaryModal("clone");
     });
 
     els.btnUpdateStick.addEventListener("click", () => {
-      showSecondaryModal(
-        "Update packs on an existing stick",
-        "Insert your existing Pergamon USB stick and proceed to Choose Drive. Existing verified packs will be preserved and only missing or updated packs will be downloaded."
-      );
+      openSecondaryModal("update");
     });
 
     const closeSecondary = () => els.modalSecondary.classList.add("hidden");
     document.getElementById("btn-close-secondary").addEventListener("click", closeSecondary);
-    document.getElementById("btn-secondary-ok").addEventListener("click", closeSecondary);
+    els.btnSecondaryCancel.addEventListener("click", closeSecondary);
+    els.btnSecondaryAction.addEventListener("click", () => {
+      executeSecondaryAction();
+    });
 
     // Step 3 controls
     els.toggleP2p.addEventListener("change", async (e) => {
@@ -909,10 +1466,11 @@
 
     els.btnCancelOp.addEventListener("click", async () => {
       await invokeBackend("cancel_operation");
-      setStep(2);
+      setStep(state.activeMode === "create" ? 2 : 1);
     });
 
     els.btnStartOver.addEventListener("click", () => {
+      state.activeMode = "create";
       setStep(1);
     });
   }
@@ -934,6 +1492,17 @@
     }
     renderPresets();
     await refreshEstimate();
+
+    // Check for a `pergamon://...` CLI deep link passed on app launch.
+    try {
+      const launchLink = await invokeBackend("get_launch_deep_link");
+      if (launchLink && typeof launchLink === "string" && launchLink.trim()) {
+        els.vaultCodeInput.value = launchLink.trim();
+        await applyVaultCodeInput(launchLink, "Loaded deep link");
+      }
+    } catch (err) {
+      console.error("Failed to read launch deep link:", err);
+    }
   }
 
   init().catch((err) => {
