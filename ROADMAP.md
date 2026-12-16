@@ -548,7 +548,7 @@ Companion specifications: [docs/IMAGER.md](./docs/IMAGER.md) and [docs/LIVE_USB.
   - Flashing succeeds end-to-end on Windows 10/11, macOS, and Linux, producing a stick that boots on x86_64 UEFI/BIOS and mounts `PERGAMON` (`exFAT`) on the host OS immediately after flashing.
   - Elevation is requested at most once per flash and the helper exits as soon as `PERGAMON` is formatted and mounted.
 
-### `[ ]` PGM-1004 — Direct-to-USB Resumable Pack Downloader & Streaming BLAKE3 Verifier
+### `[x]` PGM-1004 — Direct-to-USB Resumable Pack Downloader & Streaming BLAKE3 Verifier
 - **Priority**: `P0` · **Size**: `M` · **Depends on**: `PGM-1003`, `PGM-605`
 - **Scope**: Wire `crates/pergamon-core/src/downloader.rs` into the Tauri backend to stream selected `.perg` packs, `.perg-map` regions, `.gguf` models, per-arch binaries, and `README.txt` directly onto the mounted `PERGAMON` (`exFAT`) partition using `.part` temp files and HTTP/1.1 `Range` resume. Emit real-time progress events (phase, current pack, overall bytes, speed, ETA) to Step 3 with working **Pause / Resume / Cancel**, automatic HTTPS mirror failover (fast CDN/R2 mirrors → `archive.org` fallback), and streaming 64 KiB BLAKE3 verification before atomic rename.
 - **Acceptance Criteria**:
