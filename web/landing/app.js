@@ -980,44 +980,103 @@
   }
 
   /**
-   * Scroll-drawn vertical progress rail in #setup.
-   * Illuminates steps and extends the hairline rail via IntersectionObserver.
+   * Scroll-drawn vertical progress rail and interactive Pergamon Imager preview in #setup.
+   * Illuminates steps via IntersectionObserver and syncs with the 3-step Imager window.
    */
   function initSetupSwitcher() {
     const items = Array.from(document.querySelectorAll('.setup-rail-item[data-step]'));
     const fill = document.getElementById('setup-rail-fill');
+    const tabs = Array.from(document.querySelectorAll('.imager-tab[data-imager-tab]'));
+    const screens = Array.from(document.querySelectorAll('.imager-screen[data-imager-screen]'));
+    const gotoButtons = Array.from(document.querySelectorAll('[data-imager-goto]'));
     if (!items.length || !fill) return;
 
     const SCALES = [0.16, 0.56, 1];
-    let highest = 0;
+    let current = 0;
 
-    const applyState = (idx) => {
+    const showImagerStep = (idx, moveFocus) => {
+      tabs.forEach((tab) => {
+        const isCurrent = Number(tab.getAttribute('data-imager-tab')) === idx;
+        tab.classList.toggle('is-active', isCurrent);
+        tab.setAttribute('aria-selected', isCurrent ? 'true' : 'false');
+        tab.setAttribute('tabindex', isCurrent ? '0' : '-1');
+        if (isCurrent && moveFocus) tab.focus();
+      });
+      screens.forEach((screen) => {
+        const isCurrent = Number(screen.getAttribute('data-imager-screen')) === idx;
+        screen.hidden = !isCurrent;
+      });
+    };
+
+    const applyState = (idx, syncImager) => {
+      current = idx;
       items.forEach((el, i) => {
         el.classList.toggle('is-reached', i <= idx);
         el.classList.toggle('is-active', i === idx);
       });
       fill.style.transform = `scaleY(${SCALES[idx] ?? 1})`;
+      if (syncImager) showImagerStep(idx, false);
     };
 
+    const selectStep = (idx, moveFocus) => {
+      if (Number.isNaN(idx) || idx < 0 || idx >= items.length) return;
+      applyState(idx, false);
+      showImagerStep(idx, moveFocus);
+    };
+
+    tabs.forEach((tab, index) => {
+      tab.addEventListener('click', () => {
+        selectStep(Number(tab.getAttribute('data-imager-tab')), false);
+      });
+      tab.addEventListener('keydown', (e) => {
+        let nextIndex = null;
+        if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+          nextIndex = (index + 1) % tabs.length;
+        } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+          nextIndex = (index - 1 + tabs.length) % tabs.length;
+        } else if (e.key === 'Home') {
+          nextIndex = 0;
+        } else if (e.key === 'End') {
+          nextIndex = tabs.length - 1;
+        }
+        if (nextIndex !== null) {
+          e.preventDefault();
+          selectStep(nextIndex, true);
+        }
+      });
+    });
+
+    gotoButtons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        selectStep(Number(btn.getAttribute('data-imager-goto')), false);
+      });
+    });
+
+    items.forEach((item) => {
+      item.addEventListener('click', () => {
+        selectStep(Number(item.getAttribute('data-step')), false);
+      });
+    });
+
     if (prefersReducedMotion() || !('IntersectionObserver' in window)) {
-      applyState(items.length - 1);
+      applyState(items.length - 1, false);
+      showImagerStep(0, false);
       return;
     }
 
-    applyState(0);
+    applyState(0, true);
 
     const io = new IntersectionObserver(
       (entries) => {
         entries.forEach((entry) => {
           if (!entry.isIntersecting) return;
           const idx = Number(entry.target.getAttribute('data-step'));
-          if (!Number.isNaN(idx) && idx > highest) {
-            highest = idx;
-            applyState(highest);
+          if (!Number.isNaN(idx) && idx !== current) {
+            applyState(idx, true);
           }
         });
       },
-      { rootMargin: '-12% 0px -28% 0px', threshold: 0.45 }
+      { rootMargin: '-32% 0px -48% 0px', threshold: 0 }
     );
 
     items.forEach((item) => io.observe(item));
