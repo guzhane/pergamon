@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Build your vault: Pergamon</title>
-  <meta name="description" content="Configure a 256 GB, 512 GB, or 1 TB offline Pergamon library in one click, or customize your region, language, and knowledge packs with live size estimates.">
-  <meta property="og:title" content="Build your vault: Pergamon">
-  <meta property="og:description" content="Configure a 256 GB, 512 GB, or 1 TB offline Pergamon library in one click, or customize your region, language, and knowledge packs.">
+  <title>Plan your vault: Pergamon</title>
+  <meta name="description" content="Plan a 256 GB, 512 GB, or 1 TB offline Pergamon vault with live size estimates, then open your Vault Code directly in Pergamon Imager on Windows, macOS, or Linux.">
+  <meta property="og:title" content="Plan your vault: Pergamon">
+  <meta property="og:description" content="Plan a 256 GB, 512 GB, or 1 TB offline Pergamon vault with live size estimates and hand off to Pergamon Imager.">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Pergamon">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Crect width='120' height='120' rx='24' fill='%23181818'/%3E%3Cpath fill='%23FFFFFF' fill-rule='evenodd' d='M 16 8 H 60 A 40 40 0 0 1 76 84.66 V 46.5 H 44 V 100 L 32 112 H 16 Z M 36 24 H 84 V 32 H 36 Z M 39 36 H 81 L 76 42.5 H 44 Z'/%3E%3Cpath fill='%23FFFFFF' d='M 50 93 L 50 55.5 A 3.5 3.5 0 0 1 57 55.5 L 57 87.5 Z M 63 85 L 63 55.5 A 3.5 3.5 0 0 1 70 55.5 L 70 85 Z'/%3E%3C/svg%3E">
@@ -41,7 +41,7 @@
             </svg>
             <span>GitHub</span>
           </a>
-          <a class="btn btn-sm btn-primary" href="index.html" aria-current="page">Build your vault</a>
+          <a class="btn btn-sm btn-primary" href="index.html" aria-current="page">Plan your vault</a>
         </nav>
 
         <button type="button" class="menu-trigger" id="menu-trigger" aria-expanded="false" aria-controls="menu-drawer">
@@ -58,7 +58,7 @@
           </svg>
           <span>GitHub</span>
         </a>
-        <a class="btn btn-primary" href="index.html" aria-current="page">Build your vault</a>
+        <a class="btn btn-primary" href="index.html" aria-current="page">Plan your vault</a>
       </nav>
     </div>
   </header>
@@ -68,10 +68,10 @@
       <div class="wrap ark-hero-stack">
         <div class="split-5-7 ark-hero-grid">
           <div class="ark-hero-copy">
-            <h1>Build your vault</h1>
-            <p class="ark-hero-lead">Pick a drive size and download with our defaults in one click, or adjust your location, language, and packs below.</p>
+            <h1>Plan your vault</h1>
+            <p class="ark-hero-lead">Pick a drive size, region, language, and knowledge packs with live size estimates, then open your Vault Code straight in Pergamon Imager on Windows, macOS, or Linux.</p>
             <div class="ark-hero-actions">
-              <button type="button" class="btn btn-primary" id="btn-hero-download">Download with defaults</button>
+              <a class="btn btn-primary" id="btn-hero-open" href="pergamon://vault/256G-NA-EN-ALL">Open in Pergamon Imager</a>
               <a class="text-link" href="#customize">Customize selections</a>
             </div>
           </div>
@@ -83,6 +83,10 @@
             </div>
             <div class="ark-hero-size mono" id="hero-size">145.4 GB</div>
             <dl class="spec-list">
+              <div class="spec-row">
+                <dt>Vault Code</dt>
+                <dd id="hero-vault-code">256G-NA-EN-ALL</dd>
+              </div>
               <div class="spec-row">
                 <dt>Location</dt>
                 <dd id="hero-regions">World, North America</dd>
@@ -144,10 +148,15 @@
                 <dt>Files</dt>
                 <dd id="sum-files">23 files</dd>
               </div>
+              <div class="spec-row">
+                <dt>Vault Code</dt>
+                <dd id="sum-vault-code">256G-NA-EN-ALL</dd>
+              </div>
             </dl>
 
             <div class="ark-summary-actions">
-              <button type="button" class="btn btn-primary ark-btn-full" id="btn-sidebar-download">Download vault manifest</button>
+              <a class="btn btn-primary ark-btn-full" id="btn-sidebar-open" href="pergamon://vault/256G-NA-EN-ALL">Open in Pergamon Imager</a>
+              <button type="button" class="btn btn-secondary btn-sm ark-btn-full" id="btn-sidebar-copy-code">Copy Vault Code</button>
               <button type="button" class="btn btn-secondary btn-sm ark-btn-full" id="btn-reset-defaults" hidden>Reset to defaults</button>
             </div>
 
@@ -210,41 +219,56 @@
     <section id="download" class="band band-vellum">
       <div class="wrap split-5-7 ark-download-split">
         <div class="band-intro">
-          <h2>Download your vault</h2>
-          <p class="band-lead">Save your manifest file, then run one command to download and verify every pack onto your drive.</p>
+          <p class="ark-kicker ark-kicker-accent mono">Pergamon Imager · Windows, macOS, Linux</p>
+          <h2>Open in Pergamon Imager</h2>
+          <p class="band-lead">Send your selections directly to the desktop app, or copy your Vault Code and paste it inside Pergamon Imager to flash, stream, and verify straight onto a USB drive.</p>
 
           <div class="ark-download-actions">
-            <button type="button" class="btn btn-primary" id="btn-download-manifest">Download vault-manifest.toml</button>
-            <button type="button" class="btn btn-secondary" id="btn-copy-manifest">Copy manifest</button>
+            <a class="btn btn-primary" id="btn-open-imager" href="pergamon://vault/256G-NA-EN-ALL">Open in Pergamon Imager</a>
+            <a class="btn btn-secondary" id="btn-download-imager" href="https://github.com/pergamon-library/pergamon/releases" target="_blank" rel="noopener noreferrer">Download Pergamon Imager</a>
           </div>
 
-          <p class="ark-note">Official mirrors are not live yet. This configurator uses a preview catalog with sample URLs and placeholder BLAKE3 digests for sizing and testing.</p>
+          <p class="ark-note">Pergamon Imager and official .perg mirrors are in active development. This planner uses a preview catalog for sizing and generates live Vault Codes compatible with the Imager.</p>
         </div>
 
         <div class="ark-terminal-col">
           <div class="setup-terminal">
             <div class="setup-terminal-bar">
-              <span class="mono">pergamon-get · BLAKE3 verified</span>
-              <span class="cmd-status mono" id="cmd-copy-status" role="status" aria-live="polite"></span>
+              <span class="mono">Vault Code · Direct handoff</span>
+              <span class="cmd-status mono" id="vault-code-status" role="status" aria-live="polite"></span>
             </div>
 
             <div class="cmd-bar">
-              <span class="cmd-prompt" aria-hidden="true">$</span>
-              <code class="cmd-code" id="cli-cmd">pergamon-get --manifest vault-manifest.toml --dest ./pergamon-vault</code>
-              <button type="button" class="cmd-copy" id="btn-copy-cmd">Copy</button>
+              <span class="cmd-prompt" aria-hidden="true">#</span>
+              <code class="cmd-code" id="vault-code-display">256G-NA-EN-ALL</code>
+              <button type="button" class="cmd-copy" id="btn-copy-vault-code">Copy code</button>
             </div>
 
-            <pre class="setup-output mono" id="cli-preview"></pre>
+            <pre class="setup-output mono" id="imager-handoff-preview"></pre>
           </div>
 
           <details class="disclosure ark-manifest-disclosure">
             <summary>
-              <span>Inspect vault-manifest.toml</span>
+              <span>Advanced and CLI (vault-manifest.toml)</span>
               <svg class="disclosure-chevron" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
                 <path d="m6 9 6 6 6-6"/>
               </svg>
             </summary>
-            <div class="disclosure-body">
+            <div class="disclosure-body ark-cli-body">
+              <p class="ark-cli-intro">For Linux power users and headless servers, download the manifest file and run <code>pergamon-get</code> directly from the terminal.</p>
+
+              <div class="ark-cli-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-download-manifest">Download vault-manifest.toml</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-manifest">Copy manifest</button>
+                <span class="cmd-status ark-cli-status mono" id="cmd-copy-status" role="status" aria-live="polite"></span>
+              </div>
+
+              <div class="cmd-bar">
+                <span class="cmd-prompt" aria-hidden="true">$</span>
+                <code class="cmd-code" id="cli-cmd">pergamon-get --manifest vault-manifest.toml --dest ./pergamon-vault</code>
+                <button type="button" class="cmd-copy" id="btn-copy-cmd">Copy</button>
+              </div>
+
               <pre class="ark-code-preview mono" id="manifest-preview" tabindex="0"></pre>
             </div>
           </details>

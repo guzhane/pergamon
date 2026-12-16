@@ -70,9 +70,10 @@
           <h1>All of human knowledge.<br>One USB drive.</h1>
           <p class="hero-lead">Plug a 256 GB flash drive into Windows, macOS, or Linux and let Pergamon Imager create a bootable offline library with zero terminal commands. Search every manual, ask the local AI Keeper, browse offline maps, and write Field Notes in any browser.</p>
           <div class="hero-actions">
-            <a class="btn btn-primary" href="../build-your-ark/index.html">Plan your vault</a>
-            <a class="text-link" href="#setup">See Pergamon Imager</a>
+            <a class="btn btn-primary" id="hero-download-btn" href="#download-imager">Download Pergamon Imager</a>
+            <a class="text-link" href="../build-your-ark/index.html">Plan your vault online</a>
           </div>
+          <p class="hero-spec mono">Free · Open source AGPL v3 · Windows, macOS, and Linux</p>
         </div>
       </div>
     </section>
@@ -532,6 +533,67 @@
       </div>
     </section>
 
+    <section id="download-imager" class="band band-inverse download-band">
+      <div class="wrap download-wrap">
+        <div class="download-head">
+          <div class="download-head-copy">
+            <p class="download-kicker mono">Free desktop utility · AGPL v3</p>
+            <h2>Download Pergamon Imager</h2>
+            <p class="band-lead">Install the desktop app on Windows, macOS, or Linux, plug in a blank 256 GB to 1 TB USB drive, and create a verified offline vault in one pass.</p>
+          </div>
+          <div class="download-head-action">
+            <a class="text-link" href="../build-your-ark/index.html">Plan your vault online first</a>
+          </div>
+        </div>
+
+        <div class="rail-grid grid-3 download-grid">
+          <article class="download-card" data-os="windows">
+            <div class="download-card-top">
+              <h3 class="download-card-title">Windows</h3>
+              <span class="download-badge mono" data-os-badge>Detected</span>
+            </div>
+            <p class="download-card-meta mono">Windows 10 and 11 · x86_64</p>
+            <p class="download-card-desc">Guided NSIS installer and MSI package with scoped administrator prompt for flashing removable USB drives.</p>
+            <div class="download-card-foot">
+              <a class="btn btn-primary download-btn" href="https://github.com/pergamon-library/pergamon/releases/latest" target="_blank" rel="noopener noreferrer">Download for Windows</a>
+              <span class="download-formats mono">.exe · .msi</span>
+            </div>
+          </article>
+
+          <article class="download-card" data-os="macos">
+            <div class="download-card-top">
+              <h3 class="download-card-title">macOS</h3>
+              <span class="download-badge mono" data-os-badge>Detected</span>
+            </div>
+            <p class="download-card-meta mono">macOS 13 or later · Universal</p>
+            <p class="download-card-desc">Universal disk image for Apple Silicon and Intel Macs with native removable disk detection and exFAT formatting.</p>
+            <div class="download-card-foot">
+              <a class="btn btn-primary download-btn" href="https://github.com/pergamon-library/pergamon/releases/latest" target="_blank" rel="noopener noreferrer">Download for macOS</a>
+              <span class="download-formats mono">Universal .dmg</span>
+            </div>
+          </article>
+
+          <article class="download-card" data-os="linux">
+            <div class="download-card-top">
+              <h3 class="download-card-title">Linux</h3>
+              <span class="download-badge mono" data-os-badge>Detected</span>
+            </div>
+            <p class="download-card-meta mono">Linux · x86_64</p>
+            <p class="download-card-desc">Portable AppImage and Debian package shipping a scoped polkit helper for safe raw USB writing.</p>
+            <div class="download-card-foot">
+              <a class="btn btn-primary download-btn" href="https://github.com/pergamon-library/pergamon/releases/latest" target="_blank" rel="noopener noreferrer">Download for Linux</a>
+              <span class="download-formats mono">.AppImage · .deb</span>
+            </div>
+          </article>
+        </div>
+
+        <div class="download-verify">
+          <p class="download-verify-text mono">Ed25519 signed releases · BLAKE3 checksums published on GitHub · Preview builds in active development</p>
+          <a class="text-link" href="https://github.com/pergamon-library/pergamon/releases" target="_blank" rel="noopener noreferrer">View all releases and checksums</a>
+        </div>
+      </div>
+    </section>
+
     <section id="faq" class="band band-paper">
       <div class="wrap split-4-8 faq-split">
         <div class="band-intro">
@@ -670,9 +732,10 @@
         <div class="wrap split-5-7 cta-inner">
           <h2>Keep a copy you own</h2>
           <div class="band-intro">
-            <p class="band-lead">Plan your drive size, region, and packs online, then flash and verify your stick with Pergamon Imager on Windows, macOS, or Linux.</p>
+            <p class="band-lead">Download Pergamon Imager for Windows, macOS, or Linux, or plan your drive size, region, and packs online first.</p>
             <div class="cta-actions">
-              <a class="btn btn-primary" href="../build-your-ark/index.html">Plan your vault</a>
+              <a class="btn btn-primary" id="cta-download-btn" href="#download-imager">Download Pergamon Imager</a>
+              <a class="text-link" href="../build-your-ark/index.html">Plan your vault</a>
               <!-- Swap for final repository URL when ready -->
               <a class="text-link" href="https://github.com/pergamon-library/pergamon" target="_blank" rel="noopener noreferrer">GitHub</a>
             </div>

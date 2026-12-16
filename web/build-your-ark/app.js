@@ -1749,24 +1749,80 @@
     });
   }
 
+  var REGION_SHORT_CODES = {
+    "north-america": "NA",
+    "europe": "EU",
+    "asia": "AS",
+    "africa": "AF",
+    "south-america": "SA",
+    "oceania": "OC"
+  };
+
+  function encodeVaultCode(usage) {
+    var buildId = usage.build.id;
+    var sizeTag =
+      buildId === "256"
+        ? "256G"
+        : buildId === "512"
+          ? "512G"
+          : buildId === "1000"
+            ? "1TB"
+            : "CUSTOM";
+
+    var regs = getOrderedRegions().filter(function (id) {
+      return id !== "world-overview";
+    });
+    var regionTag = regs.length ? REGION_SHORT_CODES[regs[0]] || "GLB" : "GLB";
+
+    var langs = getOrderedLanguages();
+    var extraLang = langs.find(function (code) {
+      return code !== "en";
+    });
+    var langTag = (extraLang || langs[0] || "en").toUpperCase();
+
+    var packTag =
+      usage.packCount === 0 || usage.packCount >= 20
+        ? "ALL"
+        : "P" + String(usage.packCount);
+
+    return sizeTag + "-" + regionTag + "-" + langTag + "-" + packTag;
+  }
+
+  function buildDeepLink(vaultCode) {
+    return "pergamon://vault/" + vaultCode;
+  }
+
+  function detectHostOsLabel() {
+    var ua = (navigator.userAgent || "").toLowerCase();
+    var plat = (navigator.platform || "").toLowerCase();
+    if (plat.indexOf("mac") !== -1 || ua.indexOf("mac os") !== -1) return "macOS";
+    if (plat.indexOf("win") !== -1 || ua.indexOf("windows") !== -1) return "Windows";
+    if (plat.indexOf("linux") !== -1 || ua.indexOf("linux") !== -1) return "Linux";
+    return null;
+  }
+
   function renderHeroAndSummary(usage) {
     var build = usage.build;
     var isDef = isDefaultState();
     var sizeText = formatSize(usage.totalBytes);
+    var vaultCode = encodeVaultCode(usage);
+    var deepLink = buildDeepLink(vaultCode);
 
     // Hero card
     var heroKicker = document.getElementById("hero-build-kicker");
     var heroSize = document.getElementById("hero-size");
+    var heroCode = document.getElementById("hero-vault-code");
     var heroRegions = document.getElementById("hero-regions");
     var heroLangs = document.getElementById("hero-langs");
     var heroPacks = document.getElementById("hero-packs");
     var heroFit = document.getElementById("hero-fit-badge");
-    var heroBtn = document.getElementById("btn-hero-download");
+    var heroOpen = document.getElementById("btn-hero-open");
 
     if (heroKicker) {
-      heroKicker.textContent = build.label + (isDef ? " default vault" : " vault build");
+      heroKicker.textContent = build.label + (isDef ? " default vault" : " vault plan");
     }
     if (heroSize) heroSize.textContent = sizeText;
+    if (heroCode) heroCode.textContent = vaultCode;
     if (heroRegions) heroRegions.textContent = describeSelectedRegions();
     if (heroLangs) heroLangs.textContent = describeSelectedLanguages();
     if (heroPacks) heroPacks.textContent = usage.packCount + " of " + usage.totalPackCount + " selected";
@@ -1778,9 +1834,9 @@
           : "Over " + build.label + " drive";
       heroFit.classList.toggle("is-over", !usage.fitsDrive && !usage.isEmpty);
     }
-    if (heroBtn) {
-      heroBtn.textContent = isDef ? "Download with defaults" : "Download " + build.label + " vault";
-      heroBtn.disabled = usage.isEmpty;
+    if (heroOpen) {
+      heroOpen.href = deepLink;
+      heroOpen.setAttribute("aria-disabled", usage.isEmpty ? "true" : "false");
     }
 
     // Sidebar summary card
@@ -1791,8 +1847,12 @@
     var sumMaps = document.getElementById("sum-maps");
     var sumLangs = document.getElementById("sum-langs");
     var sumFiles = document.getElementById("sum-files");
+    var sumCode = document.getElementById("sum-vault-code");
     var resetBtn = document.getElementById("btn-reset-defaults");
-    var sideBtn = document.getElementById("btn-sidebar-download");
+    var sideOpen = document.getElementById("btn-sidebar-open");
+    var sideCopyCode = document.getElementById("btn-sidebar-copy-code");
+    var openImager = document.getElementById("btn-open-imager");
+    var copyVaultCodeBtn = document.getElementById("btn-copy-vault-code");
     var dlBtn = document.getElementById("btn-download-manifest");
     var copyBtn = document.getElementById("btn-copy-manifest");
 
@@ -1803,13 +1863,14 @@
     if (sumFiles) {
       sumFiles.textContent = usage.fileCount + (usage.fileCount === 1 ? " file" : " files");
     }
+    if (sumCode) sumCode.textContent = vaultCode;
 
     if (sumPill && sumSub) {
       sumPill.classList.remove("is-over", "is-empty");
       if (usage.isEmpty) {
         sumPill.textContent = "Empty";
         sumPill.classList.add("is-empty");
-        sumSub.textContent = "Select at least one pack or map to build a manifest.";
+        sumSub.textContent = "Select at least one pack or map to plan a vault.";
       } else if (usage.fitsDrive) {
         var remaining = Math.max(0, build.usableBytes - usage.totalBytes);
         sumPill.textContent = "Fits " + build.label + " drive";
@@ -1852,7 +1913,16 @@
     }
 
     if (resetBtn) resetBtn.hidden = isDef;
-    if (sideBtn) sideBtn.disabled = usage.isEmpty;
+    if (sideOpen) {
+      sideOpen.href = deepLink;
+      sideOpen.setAttribute("aria-disabled", usage.isEmpty ? "true" : "false");
+    }
+    if (openImager) {
+      openImager.href = deepLink;
+      openImager.setAttribute("aria-disabled", usage.isEmpty ? "true" : "false");
+    }
+    if (sideCopyCode) sideCopyCode.disabled = usage.isEmpty;
+    if (copyVaultCodeBtn) copyVaultCodeBtn.disabled = usage.isEmpty;
     if (dlBtn) dlBtn.disabled = usage.isEmpty;
     if (copyBtn) copyBtn.disabled = usage.isEmpty;
   }
@@ -2155,22 +2225,28 @@
   }
 
   function renderOutputs(usage) {
+    var vaultCode = encodeVaultCode(usage);
+    var deepLink = buildDeepLink(vaultCode);
+    var codeDisplayEl = document.getElementById("vault-code-display");
+    var handoffPreviewEl = document.getElementById("imager-handoff-preview");
     var cmdEl = document.getElementById("cli-cmd");
-    var previewEl = document.getElementById("cli-preview");
     var manifestEl = document.getElementById("manifest-preview");
 
-    if (cmdEl) cmdEl.textContent = buildCliCommand();
+    if (codeDisplayEl) codeDisplayEl.textContent = vaultCode;
 
-    if (previewEl) {
+    if (handoffPreviewEl) {
       var regs = getOrderedRegions();
       var langs = getOrderedLanguages();
-      previewEl.textContent = [
-        "Manifest:  " + usage.fileCount + " files (" + formatSize(usage.totalBytes) + " estimated)",
+      handoffPreviewEl.textContent = [
+        "Deep link: " + deepLink,
+        "Estimate:  " + usage.fileCount + " files (" + formatSize(usage.totalBytes) + ")",
         "Regions:   " + (regs.length ? regs.join(", ") : "none"),
         "Languages: " + langs.join(", "),
-        "Verify:    BLAKE3 checksum per file"
+        "Verify:    Direct to USB · BLAKE3 verified"
       ].join("\n");
     }
+
+    if (cmdEl) cmdEl.textContent = buildCliCommand();
 
     if (manifestEl) {
       manifestEl.textContent = generateManifestToml(usage);
@@ -2199,6 +2275,19 @@
       el.textContent = "";
       toastTimer = null;
     }, 3000);
+  }
+
+  var vaultCodeToastTimer = null;
+
+  function showVaultCodeStatus(msg) {
+    var el = document.getElementById("vault-code-status");
+    if (!el) return;
+    el.textContent = msg;
+    if (vaultCodeToastTimer) window.clearTimeout(vaultCodeToastTimer);
+    vaultCodeToastTimer = window.setTimeout(function () {
+      el.textContent = "";
+      vaultCodeToastTimer = null;
+    }, 2500);
   }
 
   function showCmdStatus(msg) {
@@ -2421,18 +2510,72 @@
      EVENT WIRING & BOOT
      ======================================================================== */
   function bindEvents() {
-    var heroDl = document.getElementById("btn-hero-download");
-    if (heroDl) {
-      heroDl.addEventListener("click", function () {
-        triggerManifestDownload(true);
+    var dlImagerBtn = document.getElementById("btn-download-imager");
+    if (dlImagerBtn) {
+      var osLabel = detectHostOsLabel();
+      if (osLabel) {
+        dlImagerBtn.textContent = "Download Imager for " + osLabel;
+      }
+    }
+
+    var handleOpenImagerClick = function (e, scrollToHandoff) {
+      var usage = computeUsage();
+      if (usage.isEmpty) {
+        e.preventDefault();
+        showStatus("Select at least one pack or map first.");
+        return;
+      }
+      var code = encodeVaultCode(usage);
+      showStatus("Opening " + code + " in Pergamon Imager");
+      showVaultCodeStatus("Launched " + code);
+      if (scrollToHandoff) {
+        var target = document.getElementById("download");
+        if (target && typeof target.scrollIntoView === "function") {
+          target.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      }
+    };
+
+    var heroOpen = document.getElementById("btn-hero-open");
+    if (heroOpen) {
+      heroOpen.addEventListener("click", function (e) {
+        handleOpenImagerClick(e, true);
       });
     }
 
-    var sideDl = document.getElementById("btn-sidebar-download");
-    if (sideDl) {
-      sideDl.addEventListener("click", function () {
-        triggerManifestDownload(true);
+    var sideOpen = document.getElementById("btn-sidebar-open");
+    if (sideOpen) {
+      sideOpen.addEventListener("click", function (e) {
+        handleOpenImagerClick(e, true);
       });
+    }
+
+    var openImager = document.getElementById("btn-open-imager");
+    if (openImager) {
+      openImager.addEventListener("click", function (e) {
+        handleOpenImagerClick(e, false);
+      });
+    }
+
+    var copyVaultCode = function () {
+      var usage = computeUsage();
+      if (usage.isEmpty) return;
+      var code = encodeVaultCode(usage);
+      copyText(code, function (ok) {
+        var msg = ok ? "Copied " + code : "Copy failed. Select the code manually.";
+        showStatus(msg);
+        showVaultCodeStatus(msg);
+      });
+    };
+
+    var sideCopyCode = document.getElementById("btn-sidebar-copy-code");
+    if (sideCopyCode) {
+      sideCopyCode.addEventListener("click", copyVaultCode);
+    }
+
+    var copyVaultCodeBtn = document.getElementById("btn-copy-vault-code");
+    if (copyVaultCodeBtn) {
+      copyVaultCodeBtn.addEventListener("click", copyVaultCode);
     }
 
     var dlBtn = document.getElementById("btn-download-manifest");

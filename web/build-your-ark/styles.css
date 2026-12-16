@@ -819,6 +819,41 @@ input:indeterminate + .ark-check-box::after {
   white-space: pre;
 }
 
+.ark-kicker-accent {
+  color: var(--accent);
+}
+
+.ark-cli-body {
+  display: grid;
+  gap: 14px;
+}
+
+.ark-cli-intro {
+  color: var(--fg-muted);
+  font-size: var(--text-xs);
+  line-height: 1.55;
+}
+
+.ark-cli-intro code {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  padding: 1px 4px;
+  background-color: var(--paper-2);
+  border: 1px solid var(--border);
+}
+
+.ark-cli-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.ark-cli-status {
+  color: var(--ok);
+  font-size: var(--text-xs);
+}
+
 .ark-manifest-disclosure {
   background-color: var(--paper);
   border-left: 1px solid var(--border);

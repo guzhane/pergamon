@@ -1421,12 +1421,45 @@
     selectTab('packs');
   }
 
+  /**
+   * Detect visitor OS to highlight the matching Pergamon Imager download card
+   * and personalize the primary Download CTA label.
+   */
+  function initImagerDownloads() {
+    const ua = (navigator.userAgent || '').toLowerCase();
+    const plat = (navigator.platform || '').toLowerCase();
+    let osKey = null;
+    let osLabel = null;
+    if (plat.includes('mac') || ua.includes('mac os')) {
+      osKey = 'macos';
+      osLabel = 'macOS';
+    } else if (plat.includes('win') || ua.includes('windows')) {
+      osKey = 'windows';
+      osLabel = 'Windows';
+    } else if (plat.includes('linux') || ua.includes('linux')) {
+      osKey = 'linux';
+      osLabel = 'Linux';
+    }
+    if (!osKey) return;
+
+    const cards = Array.from(document.querySelectorAll('.download-card[data-os]'));
+    cards.forEach((card) => {
+      card.classList.toggle('is-detected', card.getAttribute('data-os') === osKey);
+    });
+
+    const heroBtn = document.getElementById('hero-download-btn');
+    if (heroBtn) heroBtn.textContent = `Download Imager for ${osLabel}`;
+    const ctaBtn = document.getElementById('cta-download-btn');
+    if (ctaBtn) ctaBtn.textContent = `Download Imager for ${osLabel}`;
+  }
+
   const init = () => {
     initPergamonHillScene();
     initPillarArt();
     initCtaHorizon();
     initInsidePreview();
     initSetupSwitcher();
+    initImagerDownloads();
     initTaglineReveal();
     initMobileMenu();
     initActiveNav();
