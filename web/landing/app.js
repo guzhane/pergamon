@@ -755,58 +755,52 @@
           px(102, 28 - (step % 4), 7);
           px(48, 46 - (step % 3), 6);
           px(96, 42 + (step % 3), 6);
-        } else if (kind === 'pi') {
+        } else if (kind === 'boot') {
           // Ground desk horizon
           rect(0, 62, W, 19, 4);
           for (let y = 62; y < H; y += 1) {
             for (let x = 0; x < W; x += 1) dither(x, y, 4.2 + ((y - 62) / 19) * 2.2);
           }
 
-          // Miniature Raspberry Pi board on the left
-          rect(16, 36, 56, 28, 8);
-          rect(17, 37, 54, 26, 7);
-          rect(17, 37, 54, 1, 5);
-          // Double-row GPIO pins
-          for (let i = 0; i < 14; i += 1) {
-            px(21 + i * 3, 40, 0);
-            px(21 + i * 3, 42, 3);
-          }
-          // SoC chip + traces
-          rect(35, 47, 13, 10, 8);
-          rect(36, 48, 11, 8, 6);
-          rect(38, 50, 7, 4, 4);
-          // Ports protruding right edge
-          rect(69, 40, 6, 8, 5);
-          rect(70, 41, 4, 6, 0);
-          rect(69, 51, 6, 8, 5);
-          rect(70, 52, 4, 6, 2);
-          // Tiny blinking power LED
-          rect(21, 58, 2, 2, step % 2 === 0 ? 0 : 4);
+          // Laptop lid / display centered-left on desk
+          rect(24, 16, 76, 44, 8);
+          rect(25, 17, 74, 42, 7);
+          rect(25, 17, 74, 1, 5);
+          // Crisp paper-white library screen
+          rect(29, 21, 66, 34, 0);
+          // Mini header bar + Pergamon mark inside screen
+          rect(29, 21, 66, 6, 7);
+          rect(32, 23, 4, 2, 0);
+          rect(38, 23, 12, 2, 3);
+          // Search bar with subtle blinking cursor
+          rect(34, 30, 56, 5, 1);
+          rect(34, 30, 56, 1, 3);
+          rect(37, 32, 16, 1, 6);
+          if (step % 2 === 0) rect(54, 31, 1, 3, 7);
+          // Two-column archival index lines on screen
+          rect(34, 39, 24, 2, 6);
+          rect(34, 43, 21, 1, 4);
+          rect(34, 46, 23, 1, 4);
+          rect(34, 49, 18, 1, 4);
+          rect(63, 39, 24, 2, 6);
+          rect(63, 43, 22, 1, 4);
+          rect(63, 46, 20, 1, 4);
+          rect(63, 49, 23, 1, 4);
 
-          // Handheld phone/reader silhouette on the right
-          rect(104, 28, 22, 36, 8);
-          rect(105, 29, 20, 34, 7);
-          rect(107, 32, 16, 26, 0);
-          // Tiny readable text lines on screen
-          rect(109, 35, 10, 2, 7);
-          rect(109, 39, 12, 1, 4);
-          rect(109, 42, 11, 1, 4);
-          rect(109, 45, 9, 1, 4);
-          rect(109, 49, 12, 1, 4);
-          rect(109, 52, 8, 1, 4);
+          // Laptop base / keyboard deck
+          rect(16, 60, 92, 5, 8);
+          rect(17, 60, 90, 2, 6);
+          rect(19, 60, 86, 1, 4);
+          rect(54, 61, 16, 1, 3);
 
-          // Pulsing local Wi-Fi wave arcs travelling from Pi to Phone
-          const pulse = step % 4;
-          for (let ring = 1; ring <= 4; ring += 1) {
-            const r = ring * 6 + 3;
-            const col = ring === pulse + 1 ? 8 : ring <= pulse + 1 ? 6 : 3;
-            for (let a = -6; a <= 6; a += 1) {
-              const ang = a * 0.11;
-              const ax = Math.round(73 + Math.cos(ang) * r);
-              const ay = Math.round(44 + Math.sin(ang) * r);
-              px(ax, ay, col);
-            }
-          }
+          // USB flash drive plugged directly into the right side of the laptop base
+          rect(107, 60, 5, 4, 3);
+          rect(108, 61, 3, 2, 0);
+          rect(112, 59, 18, 6, 8);
+          rect(113, 60, 16, 4, 7);
+          rect(113, 60, 16, 1, 5);
+          // Subtle activity LED on the plugged-in USB stick
+          rect(125, 61, 2, 2, step % 2 === 0 ? 0 : 4);
         } else if (kind === 'vault') {
           // Ground plinth
           rect(0, 64, W, 17, 6);
@@ -986,63 +980,281 @@
   }
 
   /**
-   * Interactive 3-step CLI switcher in #setup.
+   * Interactive 3-step live playable terminal + USB partition map in #setup.
    */
   function initSetupSwitcher() {
+    const setupSection = document.getElementById('setup');
     const tabs = Array.from(document.querySelectorAll('.step-tab[data-step]'));
+    const sizeBtns = Array.from(document.querySelectorAll('.setup-size-btn[data-drive-size]'));
+    const runBtn = document.getElementById('setup-run-btn');
     const labelEl = document.getElementById('setup-step-label');
     const cmdEl = document.getElementById('setup-cmd');
     const outEl = document.getElementById('setup-output');
     const statusEl = document.getElementById('setup-copy-status');
+    const mapTitleEl = document.getElementById('drive-map-title');
+    const mapStateEl = document.getElementById('drive-map-state');
+    const segEfi = document.getElementById('seg-efi');
+    const segSys = document.getElementById('seg-sys');
+    const segData = document.getElementById('seg-data');
+    const segFree = document.getElementById('seg-free');
+    const legData = document.getElementById('leg-data');
+    const legFree = document.getElementById('leg-free');
     if (!tabs.length || !cmdEl || !outEl) return;
 
-    const STEPS = [
-      {
-        label: '01 / Build a pack',
-        cmd: 'pergamon build folder --input ./manuals --output ./packs/manuals.perg --pack-id manuals',
-        out: 'Scanning ./manuals ... 142 documents\nIndexing FTS5 metadata ... done\nCompressing solid blocks (Zstd) ... 68.4 MB -> 19.2 MB\nWrote ./packs/manuals.perg (BLAKE3 sealed)',
+    const DRIVES = {
+      '256': {
+        label: '256 GB',
+        preset: '256gb',
+        dataSize: '145.4 GB',
+        freeSize: '90.1 GB',
+        packs: 21,
+        blocks: 48,
+        widths: [6, 10, 56, 28],
       },
-      {
-        label: '02 / Verify integrity',
-        cmd: 'pergamon verify ./packs/manuals.perg',
-        out: 'Checking container header ... PERGZDB1\nVerifying 18 solid blocks (BLAKE3) ... 18/18 ok\nVerifying metadata tables ... ok\nPack intact. Zero corruption detected.',
+      '512': {
+        label: '512 GB',
+        preset: '512gb',
+        dataSize: '338.2 GB',
+        freeSize: '136.3 GB',
+        packs: 26,
+        blocks: 84,
+        widths: [5, 8, 62, 25],
       },
-      {
-        label: '03 / Serve locally',
-        cmd: 'pergamon serve --packs ./packs --data ./data',
-        out: 'Profile: pi3 (RSS budget < 64 MB)\nMounted 1 pack (142 documents, FTS5 ready)\nListening on http://0.0.0.0:8080 (http://pergamon.local:8080)',
+      '1000': {
+        label: '1 TB',
+        preset: '1tb',
+        dataSize: '684.0 GB',
+        freeSize: '245.5 GB',
+        packs: 32,
+        blocks: 142,
+        widths: [4, 6, 66, 24],
       },
-    ];
+    };
 
-    const selectStep = (idx) => {
-      const step = STEPS[idx] || STEPS[0];
+    let activeStep = 0;
+    let activeDrive = '256';
+    let timers = [];
+
+    const clearTimers = () => {
+      timers.forEach((id) => window.clearTimeout(id));
+      timers = [];
+    };
+
+    const setSegments = (states) => {
+      const els = [segEfi, segSys, segData, segFree];
+      els.forEach((el, i) => {
+        if (!el) return;
+        const st = states[i] || 'idle';
+        el.classList.toggle('is-active', st === 'active');
+        el.classList.toggle('is-done', st === 'done');
+      });
+    };
+
+    const setMapState = (text, ready) => {
+      if (!mapStateEl) return;
+      mapStateEl.textContent = text;
+      mapStateEl.classList.toggle('is-ready', Boolean(ready));
+    };
+
+    const updateDriveLayout = () => {
+      const d = DRIVES[activeDrive] || DRIVES['256'];
+      if (mapTitleEl) mapTitleEl.textContent = `GPT layout · ${d.label} USB drive`;
+      if (legData) legData.textContent = d.dataSize;
+      if (legFree) legFree.textContent = d.freeSize;
+      const els = [segEfi, segSys, segData, segFree];
+      els.forEach((el, i) => {
+        if (el) el.style.width = `${d.widths[i]}%`;
+      });
+    };
+
+    const buildFrames = (stepIdx, driveKey) => {
+      const d = DRIVES[driveKey] || DRIVES['256'];
+      if (stepIdx === 0) {
+        return {
+          label: '01 / Flash the stick',
+          cmd: `pergamon-flash --device /dev/sdX --image pergamon-live.img.zst --preset ${d.preset} --scratch /tmp/pergamon-scratch`,
+          frames: [
+            {
+              text: `Target: /dev/sdX (${d.label} USB 3.0) confirmed\nPartitioning GPT (PERG-EFI + PERG-SYS + PERGAMON) ...`,
+              segs: ['active', 'idle', 'idle', 'idle'],
+              state: 'Partitioning...',
+              ready: false,
+            },
+            {
+              text: `Target: /dev/sdX (${d.label} USB 3.0) confirmed\nWriting read only OS image (PERG-EFI + PERG-SYS) ... 412 MiB`,
+              segs: ['done', 'active', 'idle', 'idle'],
+              state: 'Writing OS...',
+              ready: false,
+            },
+            {
+              text: `Target: /dev/sdX (${d.label} USB 3.0) confirmed\nWriting read only OS image (PERG-EFI + PERG-SYS) ... 412 MiB\nPopulating ${d.preset} packs [########............] 42%`,
+              segs: ['done', 'done', 'active', 'idle'],
+              state: 'Writing packs...',
+              ready: false,
+            },
+            {
+              text: `Target: /dev/sdX (${d.label} USB 3.0) confirmed\nWriting read only OS image (PERG-EFI + PERG-SYS) ... 412 MiB\nPopulating ${d.preset} packs [################....] 84%`,
+              segs: ['done', 'done', 'active', 'idle'],
+              state: 'Sealing BLAKE3...',
+              ready: false,
+            },
+            {
+              text: `Target: /dev/sdX (${d.label} USB 3.0) confirmed\nWriting read only OS image (PERG-EFI + PERG-SYS) ... 412 MiB\nPopulating ${d.preset} preset packs & models ... ${d.dataSize}\nVerifying BLAKE3 digests ... ${d.packs}/${d.packs} packs ok. Drive ready.`,
+              segs: ['done', 'done', 'done', 'done'],
+              state: 'Drive ready',
+              ready: true,
+            },
+          ],
+        };
+      }
+      if (stepIdx === 1) {
+        return {
+          label: '02 / Verify integrity',
+          cmd: 'pergamon verify /mnt/pergamon/packs/medicine.perg',
+          frames: [
+            {
+              text: 'Checking container header ... PERGZDB1',
+              segs: ['done', 'done', 'active', 'done'],
+              state: 'Reading header...',
+              ready: false,
+            },
+            {
+              text: `Checking container header ... PERGZDB1\nVerifying ${d.blocks} solid blocks (BLAKE3) ... ${Math.round(d.blocks * 0.5)}/${d.blocks}`,
+              segs: ['done', 'done', 'active', 'done'],
+              state: 'Hashing blocks...',
+              ready: false,
+            },
+            {
+              text: `Checking container header ... PERGZDB1\nVerifying ${d.blocks} solid blocks (BLAKE3) ... ${d.blocks}/${d.blocks} ok\nVerifying metadata tables ... ok`,
+              segs: ['done', 'done', 'done', 'done'],
+              state: 'Checking FTS5...',
+              ready: false,
+            },
+            {
+              text: `Checking container header ... PERGZDB1\nVerifying ${d.blocks} solid blocks (BLAKE3) ... ${d.blocks}/${d.blocks} ok\nVerifying metadata tables ... ok\nPack intact. Zero corruption detected.`,
+              segs: ['done', 'done', 'done', 'done'],
+              state: 'BLAKE3 verified',
+              ready: true,
+            },
+          ],
+        };
+      }
+      return {
+        label: '03 / Clone offline',
+        cmd: 'pergamon-flash --device /dev/sdY --clone-from /mnt/pergamon',
+        frames: [
+          {
+            text: `Source: /mnt/pergamon (${d.label}) -> Target: /dev/sdY\nCopying read only OS partitions (PERG-EFI + PERG-SYS) ...`,
+            segs: ['active', 'active', 'idle', 'idle'],
+            state: 'Cloning OS...',
+            ready: false,
+          },
+          {
+            text: `Source: /mnt/pergamon (${d.label}) -> Target: /dev/sdY\nCloning ${d.packs} verified packs offline [##########..........] 55%`,
+            segs: ['done', 'done', 'active', 'idle'],
+            state: 'Copying packs...',
+            ready: false,
+          },
+          {
+            text: `Source: /mnt/pergamon (${d.label}) -> Target: /dev/sdY\nCloning ${d.packs} verified packs (${d.dataSize}) ... done\nGenerating fresh device configuration on /dev/sdY ... done`,
+            segs: ['done', 'done', 'done', 'active'],
+            state: 'Fresh config...',
+            ready: false,
+          },
+          {
+            text: `Source: /mnt/pergamon (${d.label}) -> Target: /dev/sdY\nCloning ${d.packs} verified packs (${d.dataSize}) ... done\nGenerating fresh device configuration on /dev/sdY ... done\nVerifying cloned packs (BLAKE3) ... ${d.packs}/${d.packs} ok. Clone ready.`,
+            segs: ['done', 'done', 'done', 'done'],
+            state: 'Clone ready',
+            ready: true,
+          },
+        ],
+      };
+    };
+
+    const runStep = (idx, animate) => {
+      clearTimers();
+      activeStep = idx;
+      updateDriveLayout();
+
+      const spec = buildFrames(idx, activeDrive);
       tabs.forEach((tab, i) => {
         const active = i === idx;
         tab.classList.toggle('is-active', active);
         tab.setAttribute('aria-selected', active ? 'true' : 'false');
       });
-      if (labelEl) labelEl.textContent = step.label;
-      cmdEl.textContent = step.cmd;
-      outEl.textContent = step.out;
+      if (labelEl) labelEl.textContent = spec.label;
+      cmdEl.textContent = spec.cmd;
       if (statusEl) statusEl.textContent = '';
+
+      if (!animate || prefersReducedMotion()) {
+        const last = spec.frames[spec.frames.length - 1];
+        outEl.textContent = last.text;
+        setSegments(last.segs);
+        setMapState(last.state, last.ready);
+        return;
+      }
+
+      spec.frames.forEach((frame, fIdx) => {
+        const tid = window.setTimeout(() => {
+          outEl.textContent = frame.text;
+          setSegments(frame.segs);
+          setMapState(frame.state, frame.ready);
+        }, fIdx * 260);
+        timers.push(tid);
+      });
     };
 
     tabs.forEach((tab, i) => {
-      tab.addEventListener('click', () => selectStep(i));
+      tab.addEventListener('click', () => runStep(i, true));
       tab.addEventListener('keydown', (e) => {
         if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
           e.preventDefault();
           const next = (i + 1) % tabs.length;
           tabs[next].focus();
-          selectStep(next);
+          runStep(next, true);
         } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
           e.preventDefault();
           const prev = (i - 1 + tabs.length) % tabs.length;
           tabs[prev].focus();
-          selectStep(prev);
+          runStep(prev, true);
         }
       });
     });
+
+    sizeBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextSize = btn.getAttribute('data-drive-size');
+        if (!nextSize || !DRIVES[nextSize]) return;
+        activeDrive = nextSize;
+        sizeBtns.forEach((b) => {
+          const on = b === btn;
+          b.classList.toggle('is-active', on);
+          b.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+        runStep(activeStep, true);
+      });
+    });
+
+    if (runBtn) {
+      runBtn.addEventListener('click', () => runStep(activeStep, true));
+    }
+
+    // Initialize in completed state, then auto-play once when scrolled into view
+    runStep(0, false);
+    if (setupSection && !prefersReducedMotion() && 'IntersectionObserver' in window) {
+      let played = false;
+      const io = new IntersectionObserver(
+        (entries) => {
+          if (!played && entries.some((e) => e.isIntersecting)) {
+            played = true;
+            io.disconnect();
+            runStep(activeStep, true);
+          }
+        },
+        { threshold: 0.35 }
+      );
+      io.observe(setupSection);
+    }
   }
 
   /**
