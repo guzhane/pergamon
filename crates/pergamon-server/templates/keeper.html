@@ -121,6 +121,9 @@
             {% if !m.model.is_empty() %}<span>&middot; {{ m.model }}</span>{% endif %}
           </div>
           <div class="keeper-assistant-card">
+            {% if let Some(banner) = m.safety_banner %}
+            <div class="form-alert keeper-safety-banner" role="note">{{ banner.message }}</div>
+            {% endif %}
             <div class="keeper-answer-body">{{ m.content_html|safe }}</div>
 
             {% if !m.passages.is_empty() %}

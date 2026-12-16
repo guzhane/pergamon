@@ -553,9 +553,30 @@
       var decoder = new TextDecoder("utf-8");
       var buffer = "";
 
+      function hasValidCitation(text, map) {
+        if (!text || !map) return false;
+        var re = /\[([0-9,\s]+)\]/g;
+        var match;
+        while ((match = re.exec(text)) !== null) {
+          var nums = match[1].split(",");
+          for (var i = 0; i < nums.length; i++) {
+            var n = Number(nums[i].trim());
+            if (n > 0 && map[n]) return true;
+          }
+        }
+        return false;
+      }
+
       function finalizeSuccess() {
         flushRender();
         if (fullAnswer.trim().length > 0) {
+          if (currentPassages.length > 0 && !hasValidCitation(fullAnswer, hrefByIndex)) {
+            var warn = document.createElement("div");
+            warn.className = "form-alert keeper-grounding-note";
+            warn.setAttribute("role", "note");
+            warn.textContent = "Note: This response does not contain inline [1]\u2013[" + currentPassages.length + "] citations. Claims may not come directly from your mounted packs \u2014 verify in the Sources below.";
+            bodyEl.appendChild(warn);
+          }
           actionsSlot.replaceChildren(buildSaveBar(question, fullAnswer, currentPassages, currentSafetyBanner));
         }
         if (statusEl) statusEl.textContent = "Enter to send \u00B7 Shift+Enter for new line";
@@ -590,6 +611,16 @@
             if (window.history && typeof window.history.replaceState === "function") {
               window.history.replaceState(null, "", "/keeper?chat=" + encodeURIComponent(payload.chat_id));
             }
+          }
+
+          if (currentSafetyBanner && currentSafetyBanner.message) {
+            var bannerEl = document.createElement("div");
+            bannerEl.className = "form-alert keeper-safety-banner";
+            bannerEl.setAttribute("role", "note");
+            bannerEl.textContent = currentSafetyBanner.message;
+            bannerSlot.replaceChildren(bannerEl);
+          } else {
+            bannerSlot.replaceChildren();
           }
 
           var drawer = buildSourcesDrawer(currentPassages);

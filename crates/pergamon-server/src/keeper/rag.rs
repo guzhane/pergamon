@@ -686,8 +686,10 @@ async fn retrieve_passages_internal(
         };
     }
 
-    // 4. Decompress bodies, strip markup, and extract focused excerpts within the tier budget
-    //    inside `tokio::task::spawn_blocking`.
+    // 4. Deduplicate near-identical articles across overlapping packs (e.g. `mdwiki-medical`
+    //    and `wikimed-clinical` both returning slug "tetanus") so slots stay diverse, then
+    //    decompress bodies, strip markup, and extract focused excerpts within the tier budget.
+    let ranked = dedup_candidates_by_slug(ranked);
     match library {
         LibrarySource::Shared(lib_arc) => {
             let reg_bg = registry.clone();
@@ -759,6 +761,18 @@ async fn retrieve_passages_internal(
             passages
         }
     }
+}
+
+fn dedup_candidates_by_slug(ranked: Vec<CandidateHit>) -> Vec<CandidateHit> {
+    let mut seen_slugs: HashSet<String> = HashSet::with_capacity(ranked.len());
+    let mut out = Vec::with_capacity(ranked.len());
+    for candidate in ranked {
+        let norm_slug = candidate.slug.trim().to_ascii_lowercase();
+        if norm_slug.is_empty() || seen_slugs.insert(norm_slug) {
+            out.push(candidate);
+        }
+    }
+    out
 }
 
 fn materialize_all_passages(
@@ -878,6 +892,14 @@ explicitly state what cannot be answered from the mounted library."
     };
     user_content.push_str("Question: ");
     user_content.push_str(&final_q);
+    if tier != KeeperTier::Tier1 {
+        user_content.push_str(
+            "\n\nInstructions: Answer using ONLY facts explicitly stated in the Sources above. \
+Cite every factual sentence inline with [1], [2], etc. If any part of the question is not \
+answered in the Sources, explicitly state that the mounted sources do not cover that part \
+instead of using outside knowledge.",
+        );
+    }
 
     vec![
         ChatMessage {
@@ -1302,8 +1324,10 @@ fn search_packs_and_local_excluding_keeper(
             };
             match pack.reader.search_fts(&fts_query, limit) {
                 Ok(pack_hits) => {
-                    for hit in pack_hits {
-                        hits.push(federated_hit_from_pack(&pack, hit));
+                    for (rank_in_pack, hit) in pack_hits.into_iter().enumerate() {
+                        let mut fhit = federated_hit_from_pack(&pack, hit);
+                        fhit.score = crate::search::normalize_bm25_score(fhit.score, rank_in_pack);
+                        hits.push(fhit);
                     }
                 }
                 Err(err) => {
@@ -1320,8 +1344,10 @@ fn search_packs_and_local_excluding_keeper(
     if let Some(lib) = library {
         match lib.search_local_fts_excluding_taxon(&fts_query, Some("keeper"), limit) {
             Ok(local_hits) => {
-                for hit in local_hits {
-                    hits.push(federated_hit_from_local(hit));
+                for (rank_in_local, hit) in local_hits.into_iter().enumerate() {
+                    let mut fhit = federated_hit_from_local(hit);
+                    fhit.score = crate::search::normalize_bm25_score(fhit.score, rank_in_local);
+                    hits.push(fhit);
                 }
             }
             Err(err) => {
@@ -1343,6 +1369,34 @@ fn search_packs_and_local_excluding_keeper(
     hits
 }
 
+/// Computes an additive negative relevance boost when a document's title directly names
+/// one or more core terms of the user's question (e.g. `"Tetanus"` or `"Puncture wound"`
+/// for `"What are the symptoms of tetanus and how should a deep puncture wound be cleaned?"`),
+/// ensuring canonical encyclopedia articles outrank incidental mentions.
+fn canonical_title_boost(title: &str, query_terms: &[String]) -> f64 {
+    if query_terms.is_empty() {
+        return 0.0;
+    }
+    let query_set: HashSet<&str> = query_terms.iter().map(String::as_str).collect();
+    let title_terms = extract_query_terms(title);
+    if title_terms.is_empty() {
+        return 0.0;
+    }
+    let matched = title_terms
+        .iter()
+        .filter(|tok| query_set.contains(tok.as_str()))
+        .count();
+    if matched == 0 {
+        return 0.0;
+    }
+    if matched == title_terms.len() && title_terms.len() <= 5 {
+        // Every meaningful word in the article title is directly asked about.
+        -3.0
+    } else {
+        -0.8 * (matched as f64 / title_terms.len() as f64)
+    }
+}
+
 fn run_fts_candidates(
     registry: Option<&PackRegistry>,
     library: Option<&LibraryDb>,
@@ -1356,14 +1410,25 @@ fn run_fts_candidates(
         query_terms.join(" ")
     };
 
+    let primary_overlap = query_terms.len().min(MAX_FALLBACK_KEYWORDS) as f64;
     let mut hits = search_packs_and_local_excluding_keeper(registry, library, &primary_q, limit);
+    for hit in &mut hits {
+        hit.score += canonical_title_boost(&hit.title, query_terms) - primary_overlap * 1.25;
+    }
 
     if hits.len() >= limit || query_terms.len() <= 1 {
+        hits.sort_by(|a, b| {
+            a.score
+                .total_cmp(&b.score)
+                .then_with(|| a.pack_id.cmp(&b.pack_id))
+                .then_with(|| a.slug.cmp(&b.slug))
+        });
         return hits;
     }
 
     // If strict AND matching across all keywords returned sparse results, run per-keyword
-    // federated FTS5 queries and rank additional hits by keyword overlap then BM25 score.
+    // federated FTS5 queries and rank additional hits by keyword overlap + canonical title
+    // match + normalized BM25 score.
     let mut seen: HashSet<(String, String)> = hits
         .iter()
         .map(|h| (h.pack_id.clone(), h.slug.clone()))
@@ -1391,10 +1456,19 @@ fn run_fts_candidates(
         }
     }
 
-    let mut extra: Vec<(usize, f64, FederatedHit)> = by_key.into_values().collect();
+    let mut extra: Vec<(usize, f64, FederatedHit)> = by_key
+        .into_values()
+        .map(|(overlap, agg_score, mut hit)| {
+            let title_boost = canonical_title_boost(&hit.title, query_terms);
+            let rank_score = hit.score + title_boost - (overlap as f64) * 1.25;
+            hit.score = rank_score;
+            let sort_key = agg_score + title_boost - (overlap as f64) * 1.25;
+            (overlap, sort_key, hit)
+        })
+        .collect();
     extra.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1.total_cmp(&b.1))
+        a.1.total_cmp(&b.1)
+            .then_with(|| b.0.cmp(&a.0))
             .then_with(|| a.2.pack_id.cmp(&b.2.pack_id))
             .then_with(|| a.2.slug.cmp(&b.2.slug))
     });
@@ -1415,6 +1489,12 @@ fn run_fts_candidates(
         }
     }
 
+    hits.sort_by(|a, b| {
+        a.score
+            .total_cmp(&b.score)
+            .then_with(|| a.pack_id.cmp(&b.pack_id))
+            .then_with(|| a.slug.cmp(&b.slug))
+    });
     hits
 }
 
@@ -1946,11 +2026,12 @@ fn materialize_pack_passage(
     let body_text = match pack.reader.read_document_body(&doc) {
         Ok(raw) if !raw.is_empty() => {
             let decoded = String::from_utf8_lossy(&raw);
-            match doc.content_format {
+            let plain = match doc.content_format {
                 ContentFormat::Html => strip_html_to_text(&decoded),
                 ContentFormat::Markdown => strip_markdown_to_text(&decoded),
                 ContentFormat::PdfRef | ContentFormat::VideoRef => collapse_whitespace(&decoded),
-            }
+            };
+            strip_inline_reference_markers(&plain)
         }
         _ => String::new(),
     };
@@ -1997,9 +2078,46 @@ fn materialize_pack_passage(
         slug: doc.slug,
         title: doc.title,
         href: candidate.href.clone(),
-        excerpt,
+        excerpt: strip_inline_reference_markers(&excerpt),
         taxa,
     })
+}
+
+/// Removes Wikipedia/reference-style inline footnote brackets such as `[1]`, `[12]`,
+/// `[a]`, `[note 1]`, `[edit]`, or `[citation needed]` from retrieved source excerpts so
+/// they cannot collide with Keeper's own `[1]`–`[N]` source citation numbers.
+fn strip_inline_reference_markers(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            if let Some(close_rel) = text[i + 1..].find(']') {
+                let inner = text[i + 1..i + 1 + close_rel].trim();
+                let is_numeric_ref =
+                    !inner.is_empty() && inner.len() <= 4 && inner.bytes().all(|b| b.is_ascii_digit());
+                let is_letter_ref =
+                    inner.len() == 1 && inner.bytes().all(|b| b.is_ascii_lowercase());
+                let lower = inner.to_ascii_lowercase();
+                let is_wiki_tag = matches!(
+                    lower.as_str(),
+                    "edit" | "citation needed" | "clarification needed" | "needs update" | "better source needed"
+                ) || lower.starts_with("note ")
+                    || lower.starts_with("nb ");
+
+                if is_numeric_ref || is_letter_ref || is_wiki_tag {
+                    i += close_rel + 2;
+                    continue;
+                }
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    collapse_whitespace(&out)
 }
 
 /// Strips HTML tags, comments, and `<script>`/`<style>` blocks, and decodes common HTML
@@ -3824,5 +3942,50 @@ mod tests {
                 .any(|p| p.pack_id == "pottery-pack" && p.slug == "porous-ceramic-firing"),
             "multi-hop enrichment should surface related cross-pack document even when Pack A fills 6 slots"
         );
+    }
+
+    #[test]
+    fn strip_inline_reference_markers_removes_wiki_footnotes_only() {
+        let input = "Tetanus causes muscle spasms [11][12] and lockjaw [a] [citation needed] [edit] [note 1]. Keep [mg/kg] intact.";
+        let cleaned = strip_inline_reference_markers(input);
+        assert_eq!(
+            cleaned,
+            "Tetanus causes muscle spasms and lockjaw . Keep [mg/kg] intact."
+        );
+    }
+
+    #[test]
+    fn canonical_title_boost_prefers_exact_topic_article() {
+        let terms = extract_query_terms(
+            "What are the symptoms of tetanus and how should a deep puncture wound be cleaned?",
+        );
+        let tetanus_boost = canonical_title_boost("Tetanus", &terms);
+        let wound_boost = canonical_title_boost("Puncture wound", &terms);
+        let cattle_boost = canonical_title_boost("Beef cattle vaccination in Australia", &terms);
+        assert!(tetanus_boost <= -3.0, "got {tetanus_boost}");
+        assert!(wound_boost <= -3.0, "got {wound_boost}");
+        assert_eq!(cattle_boost, 0.0);
+    }
+
+    #[test]
+    fn dedup_candidates_by_slug_keeps_highest_ranked_pack_and_frees_slots() {
+        let mk = |pack: &str, slug: &str| CandidateHit {
+            pack_id: pack.to_owned(),
+            pack_title: pack.to_owned(),
+            slug: slug.to_owned(),
+            summary: None,
+            href: format!("/read/{pack}/{slug}"),
+            bm25_score: -1.0,
+            vec_excerpt: None,
+        };
+        let ranked = vec![
+            mk("mdwiki-medical", "tetanus"),
+            mk("wikimed-clinical", "Tetanus"),
+            mk("wikimed-clinical", "puncture-wound"),
+        ];
+        let deduped = dedup_candidates_by_slug(ranked);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].pack_id, "mdwiki-medical");
+        assert_eq!(deduped[1].slug, "puncture-wound");
     }
 }

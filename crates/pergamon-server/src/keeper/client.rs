@@ -51,6 +51,12 @@ pub struct ChatMessage {
     pub content: String,
 }
 
+/// Default sampling repetition penalties sent to OpenAI-compatible sidecars
+/// (Ollama / llama-server) to prevent small quantized models from entering
+/// verbatim repetition loops at low temperature.
+const DEFAULT_FREQUENCY_PENALTY: f32 = 0.45;
+const DEFAULT_PRESENCE_PENALTY: f32 = 0.2;
+
 /// Request body for `POST /v1/chat/completions`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChatRequest {
@@ -58,6 +64,10 @@ pub struct ChatRequest {
     pub messages: Vec<ChatMessage>,
     pub max_tokens: u32,
     pub temperature: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frequency_penalty: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f32>,
     pub stream: bool,
 }
 
@@ -250,6 +260,8 @@ impl KeeperClient {
             messages,
             max_tokens,
             temperature,
+            frequency_penalty: Some(DEFAULT_FREQUENCY_PENALTY),
+            presence_penalty: Some(DEFAULT_PRESENCE_PENALTY),
             stream: false,
         };
         let body = serde_json::to_vec(&payload)
@@ -323,6 +335,8 @@ impl KeeperClient {
             messages,
             max_tokens,
             temperature,
+            frequency_penalty: Some(DEFAULT_FREQUENCY_PENALTY),
+            presence_penalty: Some(DEFAULT_PRESENCE_PENALTY),
             stream: true,
         };
         let body = serde_json::to_vec(&payload)
