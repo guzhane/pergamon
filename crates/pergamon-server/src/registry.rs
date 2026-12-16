@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use pergamon_core::config::Config;
 use pergamon_core::error::Result;
 use pergamon_core::pack::reader::{PackReader, SharedBlockCache};
-use pergamon_core::pack::types::{PackMeta, pack_stem_path};
+use pergamon_core::pack::types::{DocType, PackMeta, pack_stem_path};
 use pergamon_core::taxonomy::CIVILIZATION_PILLARS;
 use pergamon_core::vec_sidecar::{VecSidecarReader, sidecar_path_for_pack};
 
@@ -39,8 +39,17 @@ pub struct PackCatalogEntry {
     pub modified_epoch_secs: u64,
     pub meta: PackMeta,
     pub pillar_counts: HashMap<&'static str, u64>,
+    pub doc_types: Vec<DocType>,
     pub vec_sidecar_path: Option<PathBuf>,
     pub media_dir: Option<PathBuf>,
+}
+
+impl PackCatalogEntry {
+    /// Returns `true` if this pack contains at least one document whose `doc_type` is in `allowed`.
+    #[must_use]
+    pub fn has_any_doc_type(&self, allowed: &[DocType]) -> bool {
+        self.doc_types.iter().any(|dt| allowed.contains(dt))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -258,6 +267,8 @@ impl PackRegistry {
                         pillar_counts.insert(pillar.slug, count);
                     }
 
+                    let doc_types = reader.distinct_doc_types().unwrap_or_default();
+
                     let entry = PackCatalogEntry {
                         pack_id: pack_id.clone(),
                         path: path.clone(),
@@ -265,6 +276,7 @@ impl PackRegistry {
                         modified_epoch_secs,
                         meta,
                         pillar_counts,
+                        doc_types,
                         vec_sidecar_path,
                         media_dir,
                     };

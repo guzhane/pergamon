@@ -330,13 +330,16 @@ struct TopicTemplate {
     theme: Theme,
     active_profile: Option<String>,
     keeper_available: bool,
+    slug: String,
     title: String,
     description: String,
     subtopics: Vec<SubtopicView>,
     docs: Vec<DocCardView>,
+    active_filter: &'static str,
+    filter_query_suffix: &'static str,
     page: usize,
-    prev_page: usize,
-    next_page: usize,
+    prev_href: String,
+    next_href: String,
     has_prev: bool,
     has_next: bool,
 }
@@ -526,6 +529,64 @@ struct SearchQueryParams {
 #[derive(Deserialize)]
 struct TopicQueryParams {
     page: Option<usize>,
+    filter: Option<String>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum TopicFilter {
+    Books,
+    Articles,
+    All,
+}
+
+impl TopicFilter {
+    fn from_param(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("articles") => Self::Articles,
+            Some("all") => Self::All,
+            _ => Self::Books,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Books => "books",
+            Self::Articles => "articles",
+            Self::All => "all",
+        }
+    }
+
+    const fn pack_doc_types(self) -> Option<&'static [DocType]> {
+        match self {
+            Self::Books => Some(&[DocType::Book, DocType::Manual]),
+            Self::Articles => Some(&[DocType::Article]),
+            Self::All => None,
+        }
+    }
+
+    fn includes_local_kind(self, kind: &str) -> bool {
+        match self {
+            Self::Books => false,
+            Self::Articles => kind == "wiki",
+            Self::All => true,
+        }
+    }
+
+    const fn query_suffix(self) -> &'static str {
+        match self {
+            Self::Books => "",
+            Self::Articles => "?filter=articles",
+            Self::All => "?filter=all",
+        }
+    }
+
+    fn page_href(self, page: usize) -> String {
+        match self {
+            Self::Books => format!("?page={page}"),
+            Self::Articles => format!("?filter=articles&page={page}"),
+            Self::All => format!("?filter=all&page={page}"),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -803,6 +864,8 @@ async fn topic_handler(
     let theme = theme_from_headers(&headers);
     let keeper_available = state.keeper.is_available().await;
     let slug = raw_slug.trim_matches('/').to_owned();
+    let filter = TopicFilter::from_param(query.filter.as_deref());
+    let allowed_doc_types = filter.pack_doc_types();
     let page = query.page.unwrap_or(1).clamp(1, MAX_TOPIC_PAGE);
     let offset = (page - 1).saturating_mul(TOPIC_PAGE_SIZE);
     let per_source_fetch = offset.saturating_add(TOPIC_PAGE_SIZE).saturating_add(1);
@@ -824,6 +887,11 @@ async fn topic_handler(
             {
                 continue;
             }
+            if let Some(types) = allowed_doc_types
+                && !entry.has_any_doc_type(types)
+            {
+                continue;
+            }
             if topic_pack_tier(&entry, requested_pillar) == 0 {
                 tier0_entries.push(entry);
             } else {
@@ -835,7 +903,12 @@ async fn topic_handler(
             let Some(reader) = state_bg.registry.get_reader(&entry.pack_id) else {
                 continue;
             };
-            match reader.list_documents_by_taxon_fast(&slug_bg, per_source_fetch, 0) {
+            match reader.list_documents_by_taxon_fast_filtered(
+                &slug_bg,
+                allowed_doc_types,
+                per_source_fetch,
+                0,
+            ) {
                 Ok(docs) => {
                     for doc in docs {
                         let is_qa = doc.doc_type == DocType::Qa;
@@ -855,24 +928,30 @@ async fn topic_handler(
             }
         }
 
-        // Merge local Field Notes (wiki) and public uploads tagged with this taxon.
-        match state_bg
-            .library
-            .list_local_by_taxon(&slug_bg, per_source_fetch, 0)
-        {
-            Ok(local_hits) => {
-                for hit in local_hits {
-                    let card = DocCardView::from_local_hit(hit);
-                    let sort_key = clean_alpha_sort_key(&card.title);
-                    all_docs.push((0, false, sort_key, card));
+        // Merge local Field Notes (wiki) and public uploads tagged with this taxon when
+        // enabled by the active filter.
+        if filter != TopicFilter::Books {
+            match state_bg
+                .library
+                .list_local_by_taxon(&slug_bg, per_source_fetch, 0)
+            {
+                Ok(local_hits) => {
+                    for hit in local_hits {
+                        if !filter.includes_local_kind(&hit.kind) {
+                            continue;
+                        }
+                        let card = DocCardView::from_local_hit(hit);
+                        let sort_key = clean_alpha_sort_key(&card.title);
+                        all_docs.push((0, false, sort_key, card));
+                    }
                 }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    taxon = %slug_bg,
-                    error = %err,
-                    "failed to list local documents by taxon"
-                );
+                Err(err) => {
+                    tracing::warn!(
+                        taxon = %slug_bg,
+                        error = %err,
+                        "failed to list local documents by taxon"
+                    );
+                }
             }
         }
 
@@ -883,7 +962,12 @@ async fn topic_handler(
                 let Some(reader) = state_bg.registry.get_reader(&entry.pack_id) else {
                     continue;
                 };
-                match reader.list_documents_by_taxon_fast(&slug_bg, per_source_fetch, 0) {
+                match reader.list_documents_by_taxon_fast_filtered(
+                    &slug_bg,
+                    allowed_doc_types,
+                    per_source_fetch,
+                    0,
+                ) {
                     Ok(docs) => {
                         for doc in docs {
                             let is_qa = doc.doc_type == DocType::Qa;
@@ -943,13 +1027,16 @@ async fn topic_handler(
         theme,
         active_profile,
         keeper_available,
+        slug,
         title,
         description,
         subtopics,
         docs,
+        active_filter: filter.as_str(),
+        filter_query_suffix: filter.query_suffix(),
         page,
-        prev_page,
-        next_page,
+        prev_href: filter.page_href(prev_page),
+        next_href: filter.page_href(next_page),
         has_prev,
         has_next,
     })
@@ -3993,24 +4080,47 @@ mod tests {
             .to_owned();
         assert!(upload_loc.starts_with("/uploads/"));
 
-        // Topic page for agriculture merges pack doc AND local wiki article (linking /wiki/...).
-        let agri_topic = send_http(
+        // Default topic page for agriculture hides wiki articles and local Field Notes,
+        // while ?filter=articles and ?filter=all include them.
+        let agri_default = send_http(
             addr,
             "GET /topic/agriculture HTTP/1.1\r\nHost: localhost\r\n\r\n",
         )
         .await;
-        assert_eq!(agri_topic.status, 200);
+        assert_eq!(agri_default.status, 200);
         assert!(
-            agri_topic
+            !agri_default
                 .body_str()
                 .contains(&format!("href=\"{wiki_loc}\""))
         );
-        assert!(agri_topic.body_str().contains("Biosand Water Filtration"));
+        assert!(!agri_default.body_str().contains("Biosand Water Filtration"));
+        assert!(
+            agri_default
+                .body_str()
+                .contains("href=\"/topic/agriculture?filter=all\"")
+        );
 
-        // Topic page for engineering includes uploaded file linking /uploads/{id}.
+        let agri_articles = send_http(
+            addr,
+            "GET /topic/agriculture?filter=articles HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(agri_articles.status, 200);
+        assert!(
+            agri_articles
+                .body_str()
+                .contains(&format!("href=\"{wiki_loc}\""))
+        );
+        assert!(
+            agri_articles
+                .body_str()
+                .contains("Biosand Water Filtration")
+        );
+
+        // Topic page for engineering includes uploaded file linking /uploads/{id} under ?filter=all.
         let eng_topic = send_http(
             addr,
-            "GET /topic/engineering HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET /topic/engineering?filter=all HTTP/1.1\r\nHost: localhost\r\n\r\n",
         )
         .await;
         assert_eq!(eng_topic.status, 200);
@@ -4271,7 +4381,7 @@ mod tests {
 
         let (addr, server_task) = spawn_test_server(&guard.path).await;
 
-        for path in ["/topic/agriculture", "/search?q=Clean+water"] {
+        for path in ["/topic/agriculture?filter=all", "/search?q=Clean+water"] {
             let resp = send_http(
                 addr,
                 &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
@@ -4288,6 +4398,118 @@ mod tests {
                 "{path} leaked uncleaned title/heading prefix: {html}"
             );
         }
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn topic_page_defaults_to_books_and_manuals_with_article_and_all_filters() {
+        let guard = TempDirGuard::new("topic_filters");
+        let pack_path = guard.path.join("mixed-med.perg");
+        let meta = PackMetaInput {
+            pack_id: "mixed-med".to_owned(),
+            title: "Mixed Medicine".to_owned(),
+            description: "Mixed doc types under medicine".to_owned(),
+            source_url: "https://example.org/med".to_owned(),
+            license: "CC0-1.0".to_owned(),
+            language: "en".to_owned(),
+            media_tier: MediaTier::Text,
+            created_at: "2026-04-01T00:00:00Z".to_owned(),
+        };
+
+        let mut writer =
+            PackWriter::create(&pack_path, meta, SolidBlockConfig::default()).expect("create pack");
+
+        for (slug, doc_type, title) in [
+            ("book-herbology", DocType::Book, "Alpine Herbology Volume"),
+            ("book-herbology-ch1", DocType::Chapter, "Chapter One Roots"),
+            ("manual-triage", DocType::Manual, "Field Triage Manual"),
+            ("wiki-aspirin", DocType::Article, "Aspirin Wiki Stub"),
+            ("qa-splint", DocType::Qa, "How to improvise a splint"),
+        ] {
+            writer.add_document(DocumentInput {
+                slug: slug.to_owned(),
+                parent_slug: None,
+                doc_type,
+                title: title.to_owned(),
+                subtitle: None,
+                author: None,
+                published_year: None,
+                language: "en".to_owned(),
+                summary: Some(format!("Summary for {title}.")),
+                content_format: ContentFormat::Html,
+                body: format!("<p>{title}</p>").into_bytes(),
+                plain_text: title.to_owned(),
+                toc_json: None,
+                metadata_json: None,
+                word_count: 4,
+                taxonomy: vec!["medicine/first-aid".to_owned()],
+            });
+        }
+        writer.finish().expect("finish pack");
+
+        let (addr, server_task) = spawn_test_server(&guard.path).await;
+
+        // 1. Default (/topic/medicine): only Book and Manual are shown.
+        let default_resp = send_http(
+            addr,
+            "GET /topic/medicine HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(default_resp.status, 200);
+        let default_html = default_resp.body_str();
+        assert!(default_html.contains("Alpine Herbology Volume"));
+        assert!(default_html.contains("Field Triage Manual"));
+        assert!(!default_html.contains("Chapter One Roots"));
+        assert!(!default_html.contains("Aspirin Wiki Stub"));
+        assert!(!default_html.contains("How to improvise a splint"));
+        assert!(default_html.contains("href=\"/topic/medicine/first-aid\""));
+        assert!(default_html.contains("href=\"/topic/medicine?filter=articles\""));
+        assert!(default_html.contains("href=\"/topic/medicine?filter=all\""));
+
+        // 2. Wiki Articles filter (/topic/medicine?filter=articles): only Article is shown,
+        //    and subtopic links preserve ?filter=articles.
+        let articles_resp = send_http(
+            addr,
+            "GET /topic/medicine?filter=articles HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(articles_resp.status, 200);
+        let articles_html = articles_resp.body_str();
+        assert!(articles_html.contains("Aspirin Wiki Stub"));
+        assert!(!articles_html.contains("Alpine Herbology Volume"));
+        assert!(!articles_html.contains("Field Triage Manual"));
+        assert!(!articles_html.contains("Chapter One Roots"));
+        assert!(!articles_html.contains("How to improvise a splint"));
+        assert!(articles_html.contains("href=\"/topic/medicine/first-aid?filter=articles\""));
+
+        // 3. All filter (/topic/medicine?filter=all): all 5 document types are shown,
+        //    and subtopic links preserve ?filter=all.
+        let all_resp = send_http(
+            addr,
+            "GET /topic/medicine?filter=all HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(all_resp.status, 200);
+        let all_html = all_resp.body_str();
+        assert!(all_html.contains("Alpine Herbology Volume"));
+        assert!(all_html.contains("Chapter One Roots"));
+        assert!(all_html.contains("Field Triage Manual"));
+        assert!(all_html.contains("Aspirin Wiki Stub"));
+        assert!(all_html.contains("How to improvise a splint"));
+        assert!(all_html.contains("href=\"/topic/medicine/first-aid?filter=all\""));
+
+        // 4. Unknown filter falls back safely to default Books & Manuals.
+        let bogus_resp = send_http(
+            addr,
+            "GET /topic/medicine?filter=bogus HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(bogus_resp.status, 200);
+        let bogus_html = bogus_resp.body_str();
+        assert!(bogus_html.contains("Alpine Herbology Volume"));
+        assert!(bogus_html.contains("Field Triage Manual"));
+        assert!(!bogus_html.contains("Aspirin Wiki Stub"));
 
         server_task.abort();
     }

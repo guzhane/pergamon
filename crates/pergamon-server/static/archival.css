@@ -735,6 +735,8 @@ a.pill:hover {
 }
 .pill-ok { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); }
 .pill-danger { background: var(--emergency-soft); border-color: var(--emergency-border); color: var(--emergency); }
+.pill-active { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+a.pill.pill-active:hover { background: var(--accent-hover); border-color: var(--accent-hover); color: var(--accent-ink); }
 
 .section-label {
   font-family: var(--font-mono);
@@ -1124,6 +1126,24 @@ a.pill:hover {
   flex-wrap: wrap;
   gap: 8px;
   margin-bottom: 24px;
+}
+
+.topic-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.topic-toolbar .section-label {
+  margin-bottom: 0;
+}
+
+.topic-filter-strip {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .pagination {

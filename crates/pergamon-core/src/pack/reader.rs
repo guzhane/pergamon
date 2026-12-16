@@ -617,7 +617,22 @@ impl PackReader {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<DocumentRecord>> {
+        self.list_documents_by_taxon_fast_filtered(taxon_slug, None, limit, offset)
+    }
+
+    /// Fast index-backed variant of [`list_documents_by_taxon`] with an optional
+    /// `doc_type` whitelist (`None` returns all document types).
+    pub fn list_documents_by_taxon_fast_filtered(
+        &self,
+        taxon_slug: &str,
+        doc_types: Option<&[DocType]>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<DocumentRecord>> {
         if limit == 0 {
+            return Ok(Vec::new());
+        }
+        if matches!(doc_types, Some([])) {
             return Ok(Vec::new());
         }
 
@@ -626,33 +641,113 @@ impl PackReader {
         let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
 
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT d.doc_id, d.slug, d.parent_doc_id, d.doc_type, d.title, d.subtitle,
-                    d.author, d.published_year, d.language, d.summary, d.content_format,
-                    d.block_id, d.block_offset, d.block_length, d.toc_json,
-                    d.metadata_json, d.word_count
-             FROM documents d
-             WHERE d.doc_id IN (
-                 SELECT DISTINCT dt.doc_id
-                 FROM document_taxonomy dt
-                 WHERE dt.taxon_slug = ?1 OR (dt.taxon_slug >= ?2 AND dt.taxon_slug < ?3)
-                 LIMIT ?4 OFFSET ?5
-             )
-             ORDER BY d.doc_id ASC",
-        )?;
-
-        let mut rows = stmt.query(params![
-            taxon_slug,
-            range_start,
-            range_end,
-            limit_i64,
-            offset_i64
-        ])?;
         let mut docs = Vec::new();
-        while let Some(row) = rows.next()? {
-            docs.push(raw_document_from_row(row)?.into_record()?);
+
+        match doc_types {
+            None => {
+                let mut stmt = conn.prepare(
+                    "SELECT d.doc_id, d.slug, d.parent_doc_id, d.doc_type, d.title, d.subtitle,
+                            d.author, d.published_year, d.language, d.summary, d.content_format,
+                            d.block_id, d.block_offset, d.block_length, d.toc_json,
+                            d.metadata_json, d.word_count
+                     FROM documents d
+                     WHERE d.doc_id IN (
+                         SELECT DISTINCT dt.doc_id
+                         FROM document_taxonomy dt
+                         WHERE dt.taxon_slug = ?1 OR (dt.taxon_slug >= ?2 AND dt.taxon_slug < ?3)
+                         LIMIT ?4 OFFSET ?5
+                     )
+                     ORDER BY d.doc_id ASC",
+                )?;
+
+                let mut rows = stmt.query(params![
+                    taxon_slug,
+                    range_start,
+                    range_end,
+                    limit_i64,
+                    offset_i64
+                ])?;
+                while let Some(row) = rows.next()? {
+                    docs.push(raw_document_from_row(row)?.into_record()?);
+                }
+            }
+            Some(types) => {
+                // O(1) index probe on idx_documents_type so single-type packs (e.g. Wikipedia
+                // article packs) exit immediately without scanning document_taxonomy.
+                let probe_placeholders = (1..=types.len())
+                    .map(|idx| format!("?{idx}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let probe_sql = format!(
+                    "SELECT 1 FROM documents WHERE doc_type IN ({probe_placeholders}) LIMIT 1"
+                );
+                let type_values: Vec<Value> = types
+                    .iter()
+                    .map(|dt| Value::Text(dt.to_string()))
+                    .collect();
+                let has_any: Option<i64> = conn
+                    .query_row(&probe_sql, params_from_iter(type_values.iter()), |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                if has_any.is_none() {
+                    return Ok(Vec::new());
+                }
+
+                let filter_placeholders = (0..types.len())
+                    .map(|idx| format!("?{}", idx + 6))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT d.doc_id, d.slug, d.parent_doc_id, d.doc_type, d.title, d.subtitle,
+                            d.author, d.published_year, d.language, d.summary, d.content_format,
+                            d.block_id, d.block_offset, d.block_length, d.toc_json,
+                            d.metadata_json, d.word_count
+                     FROM documents d
+                     WHERE d.doc_id IN (
+                         SELECT DISTINCT dt.doc_id
+                         FROM document_taxonomy dt
+                         JOIN documents d2 ON d2.doc_id = dt.doc_id
+                         WHERE (dt.taxon_slug = ?1 OR (dt.taxon_slug >= ?2 AND dt.taxon_slug < ?3))
+                           AND d2.doc_type IN ({filter_placeholders})
+                         LIMIT ?4 OFFSET ?5
+                     )
+                     ORDER BY d.doc_id ASC"
+                );
+
+                let mut bind_values = vec![
+                    Value::Text(taxon_slug.to_owned()),
+                    Value::Text(range_start),
+                    Value::Text(range_end),
+                    Value::Integer(limit_i64),
+                    Value::Integer(offset_i64),
+                ];
+                bind_values.extend(type_values);
+
+                let mut stmt = conn.prepare(&sql)?;
+                let mut rows = stmt.query(params_from_iter(bind_values.iter()))?;
+                while let Some(row) = rows.next()? {
+                    docs.push(raw_document_from_row(row)?.into_record()?);
+                }
+            }
         }
+
         Ok(docs)
+    }
+
+    /// Returns the distinct [`DocType`] values present in this pack via `idx_documents_type`.
+    pub fn distinct_doc_types(&self) -> Result<Vec<DocType>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare("SELECT DISTINCT doc_type FROM documents")?;
+        let mut rows = stmt.query([])?;
+        let mut types = Vec::new();
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(0)?;
+            if let Ok(dt) = DocType::from_str(&raw) {
+                types.push(dt);
+            }
+        }
+        Ok(types)
     }
 
     /// Counts distinct documents matching exact `taxon_slug` or subtopic prefix `"{taxon_slug}/..."`
@@ -1531,6 +1626,75 @@ mod tests {
             .search_fts("\"Composting\" OR \"Joinery\"", 10)
             .expect("OR query");
         assert_eq!(or_hits.len(), 2);
+    }
+
+    #[test]
+    fn list_documents_by_taxon_fast_filtered_and_distinct_doc_types() {
+        let guard = TempFileGuard::new("taxon_filtered");
+        let meta_input = PackMetaInput {
+            pack_id: "mixed-types".to_owned(),
+            title: "Mixed Types".to_owned(),
+            description: "Mixed doc types for taxon filtering".to_owned(),
+            source_url: "https://example.org/mixed".to_owned(),
+            license: "CC0-1.0".to_owned(),
+            language: "en".to_owned(),
+            media_tier: MediaTier::Text,
+            created_at: "2026-04-01T00:00:00Z".to_owned(),
+        };
+
+        let mut writer =
+            PackWriter::create(&guard.path, meta_input, SolidBlockConfig::default())
+                .expect("create pack");
+
+        for (slug, doc_type, title) in [
+            ("wiki-stub", DocType::Article, "Wiki Stub Article"),
+            ("field-book", DocType::Book, "Complete Field Book"),
+            ("field-book-ch1", DocType::Chapter, "Chapter 1"),
+            ("trauma-manual", DocType::Manual, "Trauma Manual"),
+            ("qa-thread", DocType::Qa, "First Aid Q&A"),
+        ] {
+            let mut doc = make_doc(slug, title, title, &["medicine/first-aid"], false);
+            doc.doc_type = doc_type;
+            writer.add_document(doc);
+        }
+        writer.finish().expect("finish pack");
+
+        let reader = PackReader::open(&guard.path, 1024, 2).expect("open reader");
+
+        let distinct = reader.distinct_doc_types().expect("distinct_doc_types");
+        assert_eq!(distinct.len(), 5);
+        assert!(distinct.contains(&DocType::Book));
+        assert!(distinct.contains(&DocType::Manual));
+        assert!(distinct.contains(&DocType::Article));
+        assert!(distinct.contains(&DocType::Chapter));
+        assert!(distinct.contains(&DocType::Qa));
+
+        let books_and_manuals = reader
+            .list_documents_by_taxon_fast_filtered(
+                "medicine",
+                Some(&[DocType::Book, DocType::Manual]),
+                10,
+                0,
+            )
+            .expect("books & manuals");
+        let slugs: Vec<&str> = books_and_manuals.iter().map(|d| d.slug.as_str()).collect();
+        assert_eq!(slugs, vec!["field-book", "trauma-manual"]);
+
+        let articles = reader
+            .list_documents_by_taxon_fast_filtered("medicine", Some(&[DocType::Article]), 10, 0)
+            .expect("articles");
+        let article_slugs: Vec<&str> = articles.iter().map(|d| d.slug.as_str()).collect();
+        assert_eq!(article_slugs, vec!["wiki-stub"]);
+
+        let videos = reader
+            .list_documents_by_taxon_fast_filtered("medicine", Some(&[DocType::Video]), 10, 0)
+            .expect("videos");
+        assert!(videos.is_empty());
+
+        let all = reader
+            .list_documents_by_taxon_fast_filtered("medicine", None, 10, 0)
+            .expect("all");
+        assert_eq!(all.len(), 5);
     }
 
     #[test]
