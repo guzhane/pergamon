@@ -60,8 +60,7 @@
 .ark-kicker {
   color: var(--fg-soft);
   font-size: var(--text-xs);
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  letter-spacing: 0;
 }
 
 .ark-fit-tag {
@@ -179,7 +178,7 @@
 
 .ark-build-est {
   margin-top: 4px;
-  padding-top: 10px;
+  padding-top: 12px;
   border-top: 1px solid var(--border);
   font-size: var(--text-xs);
   color: var(--fg-soft);
@@ -260,7 +259,7 @@
 .ark-meter {
   display: flex;
   width: 100%;
-  height: 10px;
+  height: 8px;
   background-color: var(--paper);
   border: 1px solid var(--border);
   overflow: hidden;
@@ -269,7 +268,6 @@
 .ark-meter-seg {
   height: 100%;
   min-width: 0;
-  transition: width var(--dur-med) var(--ease);
 }
 
 .ark-meter-packs {
@@ -295,7 +293,7 @@
 .ark-meter-legend span {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 
 .ark-swatch {
@@ -306,7 +304,7 @@
 
 .ark-summary-actions {
   display: grid;
-  gap: 10px;
+  gap: 8px;
   margin-top: 4px;
 }
 
@@ -350,7 +348,7 @@
   font-weight: var(--weight-medium);
   line-height: var(--leading-heading);
   letter-spacing: var(--tracking-h3);
-  margin-bottom: 6px;
+  margin-bottom: 4px;
 }
 
 .ark-group-lead {
@@ -373,7 +371,7 @@
 .ark-choice {
   position: relative;
   display: grid;
-  gap: 6px;
+  gap: 8px;
   align-content: start;
   width: 100%;
   padding: 16px;
@@ -455,7 +453,7 @@
   align-items: center;
   gap: 12px;
   min-height: var(--tap);
-  padding: 10px 16px;
+  padding: 12px 16px;
   background-color: var(--paper-2);
   border: 1px solid var(--border);
   cursor: pointer;
@@ -550,7 +548,7 @@ input:indeterminate + .ark-check-box::after {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  gap: 14px;
+  gap: 16px;
   padding: 16px 4px;
 }
 
@@ -578,14 +576,14 @@ input:indeterminate + .ark-check-box::after {
 
 .ark-pillar-info {
   display: grid;
-  gap: 3px;
+  gap: 4px;
   min-width: 0;
 }
 
 .ark-pillar-title-line {
   display: flex;
   align-items: baseline;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
@@ -629,9 +627,9 @@ input:indeterminate + .ark-check-box::after {
 .ark-expand-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   min-height: 36px;
-  padding: 4px 10px;
+  padding: 4px 12px;
   background-color: transparent;
   color: var(--fg-muted);
   border: 1px solid var(--border);
@@ -660,7 +658,7 @@ input:indeterminate + .ark-check-box::after {
 .ark-packs-panel {
   display: grid;
   gap: 8px;
-  padding: 0 0 16px 46px;
+  padding: 0 0 16px 48px;
 }
 
 .ark-packs-panel[hidden] {
@@ -673,7 +671,7 @@ input:indeterminate + .ark-check-box::after {
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: start;
   gap: 12px;
-  padding: 12px 14px;
+  padding: 12px 16px;
   background-color: var(--paper-2);
   border: 1px solid var(--border);
   cursor: pointer;
@@ -704,7 +702,7 @@ input:indeterminate + .ark-check-box::after {
 
 .ark-pack-copy {
   display: grid;
-  gap: 3px;
+  gap: 4px;
   min-width: 0;
 }
 
@@ -791,7 +789,7 @@ input:indeterminate + .ark-check-box::after {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 10px 16px;
+  padding: 12px 16px;
   background-color: var(--forest);
   color: var(--paper);
   font-size: var(--text-xs);

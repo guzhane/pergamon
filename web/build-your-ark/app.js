@@ -1478,7 +1478,7 @@
   }
 
   function formatSize(bytes) {
-    if (!bytes || bytes <= 0) return "0 GB";
+    if (!bytes || bytes <= 0) return "0.0 GB";
     if (bytes < GIB) {
       return Math.round(bytes / MIB) + " MB";
     }
@@ -1487,7 +1487,7 @@
   }
 
   function formatShortSize(bytes) {
-    if (!bytes || bytes <= 0) return "0 GB";
+    if (!bytes || bytes <= 0) return "0.0 GB";
     if (bytes < GIB) {
       return Math.round(bytes / MIB) + " MB";
     }
@@ -2145,7 +2145,7 @@
         "/" +
         packs.length +
         "</span>" +
-        '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
+        '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
 
       expandBtn.addEventListener("click", function () {
         if (state.expandedPillars.has(pillar.id)) {

@@ -103,7 +103,8 @@
 }
 
 html.js .reveal-word {
-  opacity: 0.3;
+  color: var(--fg);
+  opacity: 1;
 }
 
 html.js .reveal-word.is-lit {
@@ -214,18 +215,18 @@ html.js .reveal-word.is-lit {
   border: 0;
   margin: 0;
   width: 100%;
-  padding: 14px 16px;
+  padding: 16px;
   font: inherit;
   color: inherit;
   text-align: left;
   cursor: pointer;
   display: grid;
   align-content: start;
-  gap: 6px;
+  gap: 8px;
   background-color: var(--bg);
   transition:
-    background-color 240ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+    background-color var(--dur-med) var(--ease),
+    transform var(--dur-med) var(--ease);
 }
 
 .inside-cell:hover {
@@ -271,20 +272,18 @@ html.js .reveal-word.is-lit {
 
 .inside-cell-tag {
   font-size: var(--text-xs);
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  letter-spacing: 0;
 }
 
 .inside-cell-state {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 11px;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
+  gap: 8px;
+  font-size: var(--text-xs);
+  letter-spacing: 0;
   color: var(--accent);
   opacity: 0;
-  transition: opacity 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: opacity var(--dur-med) var(--ease);
 }
 
 .inside-cell-state::before {
@@ -303,7 +302,7 @@ html.js .reveal-word.is-lit {
   font-size: var(--text-body);
   font-weight: var(--weight-medium);
   line-height: var(--leading-tight);
-  letter-spacing: -0.01em;
+  letter-spacing: 0;
   color: var(--fg);
 }
 
@@ -329,7 +328,7 @@ html.js .reveal-word.is-lit {
 .crt-chassis {
   position: relative;
   width: 100%;
-  padding: 14px 14px 12px;
+  padding: 16px 16px 12px;
   background-color: #DFD7C4;
   border: 2px solid #968B74;
   box-shadow:
@@ -339,7 +338,7 @@ html.js .reveal-word.is-lit {
 }
 
 .crt-bezel {
-  padding: 10px;
+  padding: 12px;
   background-color: #201E1A;
   border: 2px solid #141310;
   box-shadow:
@@ -360,7 +359,7 @@ html.js .reveal-word.is-lit {
   align-items: center;
   justify-content: space-between;
   gap: 8px 12px;
-  padding: 7px 12px;
+  padding: 8px 12px;
   background-color: #122920;
   border-bottom: 1px solid #2A4B3D;
   font-size: var(--text-xs);
@@ -373,7 +372,7 @@ html.js .reveal-word.is-lit {
 }
 
 .app-frame-status {
-  letter-spacing: 0.02em;
+  letter-spacing: 0;
 }
 
 .app-frame-media {
@@ -389,7 +388,7 @@ html.js .reveal-word.is-lit {
   object-fit: cover;
   display: block;
   opacity: 1;
-  transition: opacity 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: opacity var(--dur-med) var(--ease);
 }
 
 .app-frame-img.is-swapping {
@@ -445,12 +444,12 @@ html.js .reveal-word.is-lit {
 .crt-controls {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
 }
 
 .crt-knob {
-  width: 14px;
-  height: 14px;
+  width: 12px;
+  height: 12px;
   background-color: #CFC6B2;
   border: 1px solid #8E8470;
   box-shadow: inset 1px 1px 0 #ECE6D6, inset -1px -1px 0 #A79D88;
@@ -459,7 +458,7 @@ html.js .reveal-word.is-lit {
 .crt-power {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   padding: 4px 8px;
   background-color: #CFC6B2;
   border: 1px solid #8E8470;
@@ -467,16 +466,16 @@ html.js .reveal-word.is-lit {
 }
 
 .crt-led {
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
   background-color: #23864E;
   border: 1px solid #124829;
-  box-shadow: 0 0 6px rgba(35, 134, 78, 0.65);
+  box-shadow: inset 1px 1px 0 #34A865;
 }
 
 .crt-power-label {
-  font-size: 10px;
-  letter-spacing: 0.08em;
+  font-size: var(--text-xs);
+  letter-spacing: 0.04em;
   color: #48433A;
   line-height: 1;
 }
@@ -516,7 +515,7 @@ html.js .reveal-word.is-lit {
 
 @media (min-width: 768px) {
   .crt-chassis {
-    padding: 16px 18px 14px;
+    padding: 16px 20px 16px;
   }
 
   .crt-bezel {
@@ -528,7 +527,7 @@ html.js .reveal-word.is-lit {
   }
 
   .crt-stand-base {
-    height: 18px;
+    height: 16px;
   }
 }
 
@@ -587,8 +586,7 @@ html.js .reveal-word.is-lit {
 .catalogue-kicker {
   color: var(--fg-soft);
   font-size: var(--text-xs);
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  letter-spacing: 0;
 }
 
 .catalogue-hero-lead {
@@ -637,7 +635,7 @@ html.js .reveal-word.is-lit {
 
 .catalogue-stat {
   display: grid;
-  gap: 6px;
+  gap: 8px;
   align-content: start;
 }
 
@@ -681,7 +679,7 @@ html.js .reveal-word.is-lit {
   align-items: center;
   gap: 8px;
   min-height: 44px;
-  padding: 8px 14px;
+  padding: 8px 16px;
   margin-top: -1px;
   margin-left: -1px;
   background-color: var(--paper-2);
@@ -771,8 +769,8 @@ html.js .reveal-word.is-lit {
 }
 
 .catalogue-tier {
-  min-height: 42px;
-  padding: 6px 12px;
+  min-height: 44px;
+  padding: 8px 12px;
   background-color: transparent;
   color: var(--fg-muted);
   border: 0;
@@ -874,7 +872,7 @@ html.js .reveal-word.is-lit {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   align-items: baseline;
-  gap: 14px;
+  gap: 16px;
   min-width: 0;
 }
 
@@ -882,12 +880,12 @@ html.js .reveal-word.is-lit {
   color: var(--accent);
   font-size: var(--text-xs);
   font-weight: var(--weight-medium);
-  letter-spacing: 0.04em;
+  letter-spacing: 0;
 }
 
 .catalogue-pillar-text {
   display: grid;
-  gap: 2px;
+  gap: 4px;
   min-width: 0;
 }
 
@@ -962,7 +960,7 @@ html.js .reveal-word.is-lit {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
 }
 
 .catalogue-entry-title {
@@ -985,10 +983,9 @@ html.js .reveal-word.is-lit {
   background-color: var(--forest-100);
   color: var(--forest);
   border: 1px solid var(--forest-200);
-  font-size: 11px;
+  font-size: var(--text-xs);
   font-weight: var(--weight-medium);
-  letter-spacing: 0.02em;
-  text-transform: uppercase;
+  letter-spacing: 0;
 }
 
 .catalogue-entry-size,
@@ -1008,18 +1005,17 @@ html.js .reveal-word.is-lit {
 
 .catalogue-sources {
   display: grid;
-  gap: 6px;
-  padding: 12px 14px;
+  gap: 8px;
+  padding: 12px 16px;
   background-color: var(--paper-2);
   border: 1px solid var(--border);
 }
 
 .catalogue-sources-label {
   color: var(--fg-soft);
-  font-size: 11px;
+  font-size: var(--text-xs);
   font-weight: var(--weight-medium);
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  letter-spacing: 0;
 }
 
 .catalogue-source-list {
@@ -1054,7 +1050,7 @@ html.js .reveal-word.is-lit {
 .catalogue-row {
   display: grid;
   gap: 12px;
-  padding: 18px 20px;
+  padding: 20px;
   border-bottom: 1px solid var(--border);
 }
 
@@ -1076,7 +1072,7 @@ html.js .reveal-word.is-lit {
 
 .catalogue-row-main {
   display: grid;
-  gap: 6px;
+  gap: 8px;
 }
 
 .catalogue-row-source {
@@ -1089,7 +1085,7 @@ html.js .reveal-word.is-lit {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: 6px 16px;
+  gap: 8px 16px;
   color: var(--fg-soft);
   font-size: var(--text-xs);
 }
@@ -1106,8 +1102,8 @@ html.js .reveal-word.is-lit {
 .catalogue-empty {
   display: grid;
   justify-items: start;
-  gap: 10px;
-  padding: 28px 24px;
+  gap: 12px;
+  padding: 24px;
   background-color: var(--surface);
   border: 1px solid var(--border);
 }
@@ -1145,7 +1141,7 @@ html.js .reveal-word.is-lit {
 
 .catalogue-foot-note code {
   font-size: var(--text-xs);
-  padding: 1px 5px;
+  padding: 2px 4px;
   background-color: var(--surface);
   border: 1px solid var(--border);
 }
@@ -1173,15 +1169,14 @@ html.js .reveal-word.is-lit {
 
 .setup-head-copy {
   display: grid;
-  gap: 14px;
+  gap: 12px;
   max-width: 680px;
 }
 
 .setup-kicker {
   color: var(--accent);
   font-size: var(--text-xs);
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  letter-spacing: 0;
 }
 
 .setup-actions {
@@ -1225,9 +1220,9 @@ html.js .reveal-word.is-lit {
 
 .setup-rail-track {
   position: absolute;
-  left: 3px;
-  top: 6px;
-  bottom: 6px;
+  left: 4px;
+  top: 8px;
+  bottom: 8px;
   width: 1px;
   background-color: var(--border);
 }
@@ -1256,13 +1251,13 @@ html.js .setup-rail-fill {
 .setup-rail-item {
   position: relative;
   display: grid;
-  gap: 10px;
+  gap: 8px;
   cursor: pointer;
   transition: opacity var(--dur-med) var(--ease);
 }
 
 html.js .setup-rail-item {
-  opacity: 0.45;
+  opacity: 1;
 }
 
 html.js .setup-rail-item.is-reached {
@@ -1272,9 +1267,9 @@ html.js .setup-rail-item.is-reached {
 .setup-rail-node {
   position: absolute;
   left: -36px;
-  top: 5px;
-  width: 7px;
-  height: 7px;
+  top: 4px;
+  width: 8px;
+  height: 8px;
   background-color: var(--bg);
   border: 1px solid var(--border);
   transition: background-color var(--dur-med) var(--ease), border-color var(--dur-med) var(--ease);
@@ -1288,7 +1283,7 @@ html.js .setup-rail-item.is-reached {
 .setup-rail-meta {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   color: var(--fg-soft);
 }
 
@@ -1302,7 +1297,7 @@ html.js .setup-rail-item.is-reached {
 
 .setup-rail-num {
   font-size: var(--text-xs);
-  letter-spacing: 0.04em;
+  letter-spacing: 0;
 }
 
 .setup-rail-title {
@@ -1332,7 +1327,7 @@ html.js .setup-rail-item.is-reached {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 10px 14px;
+  padding: 12px 16px;
   background-color: var(--forest);
   color: var(--paper);
   border-bottom: 1px solid var(--forest-deep);
@@ -1347,7 +1342,7 @@ html.js .setup-rail-item.is-reached {
 .imager-dots {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 
 .imager-dot {
@@ -1362,7 +1357,7 @@ html.js .setup-rail-item.is-reached {
   gap: 8px;
   font-size: var(--text-sm);
   font-weight: var(--weight-medium);
-  letter-spacing: -0.01em;
+  letter-spacing: 0;
 }
 
 .imager-title-meta {
@@ -1382,7 +1377,7 @@ html.js .setup-rail-item.is-reached {
   border: 0;
   border-right: 1px solid var(--border);
   margin: 0;
-  padding: 11px 12px;
+  padding: 12px;
   background-color: transparent;
   color: var(--fg-muted);
   font-family: var(--font-sans);
@@ -1393,8 +1388,8 @@ html.js .setup-rail-item.is-reached {
   justify-content: center;
   gap: 8px;
   cursor: pointer;
-  transition: background-color 240ms cubic-bezier(0.22, 1, 0.36, 1),
-    color 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: background-color var(--dur-med) var(--ease),
+    color var(--dur-med) var(--ease);
 }
 
 .imager-tab:last-child {
@@ -1461,13 +1456,13 @@ html.js .setup-rail-item.is-reached {
 
 .imager-list {
   display: grid;
-  gap: 10px;
+  gap: 8px;
 }
 
 .imager-option {
   display: grid;
   gap: 4px;
-  padding: 12px 14px;
+  padding: 12px 16px;
   background-color: var(--paper-2);
   border: 1px solid var(--border);
 }
@@ -1506,8 +1501,8 @@ html.js .setup-rail-item.is-reached {
 .imager-notice {
   display: flex;
   align-items: flex-start;
-  gap: 10px;
-  padding: 10px 12px;
+  gap: 8px;
+  padding: 12px;
   background-color: var(--forest-100);
   border: 1px solid var(--forest-200);
   color: var(--forest);
@@ -1517,12 +1512,12 @@ html.js .setup-rail-item.is-reached {
 
 .imager-notice svg {
   flex-shrink: 0;
-  margin-top: 1px;
+  margin-top: 2px;
 }
 
 .imager-progress-track {
   width: 100%;
-  height: 10px;
+  height: 8px;
   background-color: var(--paper-2);
   border: 1px solid var(--border);
   overflow: hidden;
@@ -1543,15 +1538,14 @@ html.js .setup-rail-item.is-reached {
   grid-template-columns: 48px minmax(0, 1fr);
   align-items: baseline;
   gap: 12px;
-  padding: 11px 0;
+  padding: 12px 0;
   border-bottom: 1px solid var(--border);
   font-size: var(--text-xs);
 }
 
 .imager-phase-tag {
-  font-size: 11px;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  font-size: var(--text-xs);
+  letter-spacing: 0;
   color: var(--fg-soft);
 }
 
@@ -1580,7 +1574,7 @@ html.js .setup-rail-item.is-reached {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding-top: 14px;
+  padding-top: 16px;
   border-top: 1px solid var(--border);
 }
 
@@ -1596,7 +1590,7 @@ html.js .setup-rail-item.is-reached {
   align-items: center;
   justify-content: center;
   min-height: 36px;
-  padding: 6px 12px;
+  padding: 8px 12px;
   background-color: var(--paper-2);
   color: var(--fg);
   border: 1px solid var(--border);
@@ -1604,8 +1598,8 @@ html.js .setup-rail-item.is-reached {
   font-size: var(--text-xs);
   font-weight: var(--weight-medium);
   cursor: pointer;
-  transition: background-color 240ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: background-color var(--dur-med) var(--ease),
+    transform var(--dur-med) var(--ease);
 }
 
 .imager-btn:hover {
@@ -1708,8 +1702,7 @@ html.js .setup-rail-item.is-reached {
 .download-kicker {
   color: var(--fg-soft);
   font-size: var(--text-xs);
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  letter-spacing: 0;
 }
 
 .download-grid {
@@ -1721,7 +1714,7 @@ html.js .setup-rail-item.is-reached {
   gap: 12px;
   align-content: start;
   background-color: var(--forest-deep);
-  transition: background-color 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: background-color var(--dur-med) var(--ease);
 }
 
 .download-card.is-detected {
@@ -1749,10 +1742,9 @@ html.js .setup-rail-item.is-reached {
   padding: 2px 8px;
   background-color: var(--paper);
   color: var(--forest);
-  font-size: 11px;
+  font-size: var(--text-xs);
   font-weight: var(--weight-medium);
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  letter-spacing: 0;
 }
 
 .download-card.is-detected .download-badge {
@@ -1773,7 +1765,7 @@ html.js .setup-rail-item.is-reached {
 
 .download-card-foot {
   display: grid;
-  gap: 10px;
+  gap: 8px;
   margin-top: 8px;
 }
 
