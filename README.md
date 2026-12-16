@@ -14,7 +14,7 @@ Named after the ancient Library of Pergamon, Pergamon preserves the breadth of h
 - **Zero-CDN archival UI**: Server-rendered HTML and CSS with **Archival Light**, **Night Study Dark**, and **E-Ink High Contrast** themes, printable single-file field sheets, and full functionality with JavaScript disabled.
 - **Living library & sneakernet sync**: Optional local profiles, bookmarks, highlights, margin notes, single-file Pi-side uploads, and a revisioned local Markdown wiki—all exportable and conflict-safely mergeable between disconnected nodes over USB (`.perg-delta`).
 - **Optional Library Keeper AI**: Tiered local RAG assistant (`tier0`–`tier4`) against any local OpenAI-compatible server (`llama-server` / `ollama`) with mandatory inline citations, safety banners, SSE streaming, no-JS fallback, and optional `.perg-vec` embedding sidecars. Completely hidden with zero overhead when disabled.
-- **Turnkey deployment & distribution**: Hardened systemd + Avahi/mDNS (`pergamon.local`) units, dedicated Kiosk + off-grid `PERGAMON-LIBRARY` Wi-Fi Ark Hotspot recipes, Ed25519-signed catalogs (`pergamon publish`), resumable HTTP/BitTorrent downloader (`pergamon-get`), and a static **"Build Your Ark"** web configurator (`web/build-your-ark/`).
+- **Turnkey deployment & distribution**: Hardened systemd + Avahi/mDNS (`pergamon.local`) units, dedicated Kiosk + off-grid `PERGAMON-LIBRARY` Wi-Fi Ark Hotspot recipes, Ed25519-signed catalogs (`pergamon publish`), resumable HTTP/BitTorrent downloader (`pergamon-get`), and a static Astro website ([`web/`](./web/)) featuring the **"Plan your vault"** configurator (`/plan`) backed by `web/src/data/catalog.json`.
 
 ## Quick start
 
@@ -40,7 +40,7 @@ cargo build --release --bin pergamon --bin pergamon-get
 
 Then open `http://localhost:8080` (or `http://pergamon.local:8080` on your LAN).
 
-> **Building a full corpus**: Official hosted `.perg` mirrors are not live yet—the bundled [Build Your Ark configurator](./web/build-your-ark/) currently ships with a sample preview catalog. In the meantime, you can build your own packs from open upstream dumps using `pergamon build` (`folder`, `gutenberg`, `wikipedia`, `manuals`, `stackexchange`, `video`, `maps`) or the automated [scripts/download_corpus.sh](./scripts/download_corpus.sh) pipeline.
+> **Building a full corpus**: Official hosted `.perg` mirrors are not live yet—the bundled [Plan your vault configurator](./web/) (`/plan`, backed by `web/src/data/catalog.json`) currently ships with a sample preview catalog. In the meantime, you can build your own packs from open upstream dumps using `pergamon build` (`folder`, `gutenberg`, `wikipedia`, `manuals`, `stackexchange`, `video`, `maps`) or the automated [scripts/download_corpus.sh](./scripts/download_corpus.sh) pipeline.
 
 ## CLI overview
 

@@ -8,3 +8,6 @@ models/
 .DS_Store
 *.swp
 .wrangler/
+web/node_modules/
+web/dist/
+web/.astro/

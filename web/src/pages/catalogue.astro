@@ -1,0 +1,666 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import catalog from '../data/catalog.json';
+import {
+  KEEPER_MODEL_SOURCES,
+  LANGUAGE_SOURCES,
+  PACK_SOURCES,
+  REGION_SOURCES,
+  SPECIALIST_SOURCES,
+  type SourceSegment,
+} from '../data/catalogue-sources';
+
+const MIB = 1024 * 1024;
+const GIB = 1024 * 1024 * 1024;
+
+function formatBytes(bytes: number): string {
+  if (bytes === 0) return '0 MB';
+  if (bytes < GIB) return `${Math.round(bytes / MIB)} MB`;
+  return `${(bytes / GIB).toFixed(1)} GB`;
+}
+
+function formatPillarNum(id: number): string {
+  return String(id).padStart(2, '0');
+}
+
+function formatMinRam(minRamGb: number): string {
+  return minRamGb >= 1 ? `${minRamGb} GB` : `${Math.round(minRamGb * 1024)} MB`;
+}
+
+function buildSearchText(...parts: Array<string | undefined | null>): string {
+  return parts
+    .filter((part): part is string => Boolean(part && part.trim()))
+    .join(' ')
+    .toLowerCase();
+}
+
+function segmentText(segments: SourceSegment[] = []): string {
+  return segments
+    .map((seg) => ('label' in seg ? seg.label : 'code' in seg ? seg.code : seg.text))
+    .join(' ');
+}
+
+const totalPacks = catalog.pillars.reduce((sum, pillar) => sum + pillar.packs.length, 0);
+const totalMaps = catalog.regions.length;
+const totalLanguages = catalog.languages.length;
+const localizedLanguageCount = catalog.languages.filter((lang) => !lang.included_in_base).length;
+const totalModels = catalog.keeper_models.length + catalog.keeper_specialists.length;
+const totalAll = totalPacks + totalMaps + totalLanguages + totalModels;
+
+const packTotals = catalog.pillars.reduce(
+  (acc, pillar) => {
+    for (const pack of pillar.packs) {
+      acc.diagrams += pack.sizes_bytes.diagrams;
+      acc.standard += pack.sizes_bytes.standard;
+      acc.full += pack.sizes_bytes.full;
+    }
+    return acc;
+  },
+  { diagrams: 0, standard: 0, full: 0 },
+);
+
+const mapsTotalBytes = catalog.regions.reduce((sum, region) => sum + region.size_bytes, 0);
+
+const pillarsWithTotals = catalog.pillars.map((pillar) => {
+  const bytes = pillar.packs.reduce(
+    (acc, pack) => {
+      acc.diagrams += pack.sizes_bytes.diagrams;
+      acc.standard += pack.sizes_bytes.standard;
+      acc.full += pack.sizes_bytes.full;
+      return acc;
+    },
+    { diagrams: 0, standard: 0, full: 0 },
+  );
+  return {
+    ...pillar,
+    num: formatPillarNum(pillar.id),
+    sizes: {
+      diagrams: formatBytes(bytes.diagrams),
+      standard: formatBytes(bytes.standard),
+      full: formatBytes(bytes.full),
+    },
+  };
+});
+---
+
+<BaseLayout
+  title="Catalogue: Pergamon"
+  description="Complete human readable catalogue of every Pergamon knowledge pack, offline OpenStreetMap region, language pack, and local Library Keeper AI model with upstream source data and open licenses."
+  ogTitle="Catalogue: Pergamon"
+  ogDescription="Every knowledge pack, offline map region, language pack, and local Keeper AI model in Pergamon, with upstream source data, open licenses, and compressed sizes."
+  currentPath="/catalogue"
+>
+  <section class="catalogue-hero band-inverse">
+    <div class="wrap catalogue-hero-inner">
+      <div class="catalogue-hero-copy">
+        <p class="catalogue-kicker mono">Archive inventory · Catalog v{catalog.catalog_version}</p>
+        <h1>Everything in the catalogue</h1>
+        <p class="catalogue-hero-lead">
+          Every knowledge pack, offline map region, language pack, and local Keeper AI model we ship, with its upstream source data, open license, and compressed footprint
+        </p>
+        <div class="catalogue-hero-actions">
+          <a class="btn btn-primary" href="/plan">Plan your vault</a>
+          <a class="text-link" href="/">Back to overview</a>
+        </div>
+      </div>
+
+      <div class="rail-grid catalogue-stats catalogue-stats-inverse" aria-label="Catalogue totals">
+        <div class="catalogue-stat">
+          <span class="catalogue-stat-num mono">{totalPacks}</span>
+          <span class="catalogue-stat-label">Knowledge packs across {catalog.pillars.length} pillars</span>
+        </div>
+        <div class="catalogue-stat">
+          <span class="catalogue-stat-num mono">{totalMaps}</span>
+          <span class="catalogue-stat-label">Offline OpenStreetMap map regions</span>
+        </div>
+        <div class="catalogue-stat">
+          <span class="catalogue-stat-num mono">{totalLanguages}</span>
+          <span class="catalogue-stat-label">Languages (English plus {localizedLanguageCount} packs)</span>
+        </div>
+        <div class="catalogue-stat">
+          <span class="catalogue-stat-num mono">{totalModels}</span>
+          <span class="catalogue-stat-label">Local Keeper AI and specialist models</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="catalogue" class="band band-paper catalogue-main-band">
+    <div class="wrap catalogue-wrap">
+      <div class="catalogue-toolbar">
+        <div class="catalogue-tabs" role="tablist" aria-label="Catalogue categories">
+          <button
+            type="button"
+            class="catalogue-tab is-active"
+            role="tab"
+            id="tab-packs"
+            aria-selected="true"
+            aria-controls="panel-packs"
+            data-tab="packs"
+          >
+            <span>Knowledge packs</span>
+            <span class="catalogue-tab-count mono">{totalPacks}</span>
+          </button>
+          <button
+            type="button"
+            class="catalogue-tab"
+            role="tab"
+            id="tab-maps"
+            aria-selected="false"
+            aria-controls="panel-maps"
+            data-tab="maps"
+          >
+            <span>Offline maps</span>
+            <span class="catalogue-tab-count mono">{totalMaps}</span>
+          </button>
+          <button
+            type="button"
+            class="catalogue-tab"
+            role="tab"
+            id="tab-languages"
+            aria-selected="false"
+            aria-controls="panel-languages"
+            data-tab="languages"
+          >
+            <span>Languages</span>
+            <span class="catalogue-tab-count mono">{totalLanguages}</span>
+          </button>
+          <button
+            type="button"
+            class="catalogue-tab"
+            role="tab"
+            id="tab-models"
+            aria-selected="false"
+            aria-controls="panel-models"
+            data-tab="models"
+          >
+            <span>Keeper AI</span>
+            <span class="catalogue-tab-count mono">{totalModels}</span>
+          </button>
+          <button
+            type="button"
+            class="catalogue-tab"
+            role="tab"
+            id="tab-all"
+            aria-selected="false"
+            aria-controls="catalogue-panels"
+            data-tab="all"
+          >
+            <span>All</span>
+            <span class="catalogue-tab-count mono">{totalAll}</span>
+          </button>
+        </div>
+
+        <div class="catalogue-controls">
+          <label class="catalogue-search-wrap" for="catalogue-search">
+            <span class="sr-only">Filter catalogue by pack, topic, source, or license</span>
+            <svg
+              class="catalogue-search-icon"
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="square"
+              stroke-linejoin="miter"
+              aria-hidden="true"
+            >
+              <circle cx="10.5" cy="10.5" r="6.5" />
+              <path d="M15.5 15.5L21 21" />
+            </svg>
+            <input
+              type="search"
+              id="catalogue-search"
+              class="catalogue-search"
+              placeholder="Filter packs or sources"
+              autocomplete="off"
+            />
+          </label>
+
+          <div class="catalogue-tiers" id="catalogue-tiers" role="group" aria-label="Media tier size preview">
+            <button type="button" class="catalogue-tier is-active mono" data-tier="diagrams" aria-pressed="true">
+              Diagrams
+            </button>
+            <button type="button" class="catalogue-tier mono" data-tier="standard" aria-pressed="false">
+              +Photos
+            </button>
+            <button type="button" class="catalogue-tier mono" data-tier="full" aria-pressed="false">
+              +Video
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="catalogue-meta-bar">
+        <p class="catalogue-status mono" id="catalogue-status" role="status" aria-live="polite">
+          {totalPacks} knowledge packs · {formatBytes(packTotals.diagrams)} in Diagrams tier ({formatBytes(packTotals.standard)} +Photos · {formatBytes(packTotals.full)} +Video)
+        </p>
+        <button type="button" class="btn btn-secondary btn-sm" id="catalogue-toggle-all">
+          Expand all pillars
+        </button>
+      </div>
+
+      <div id="catalogue-panels" class="catalogue-panels">
+        <div class="catalogue-panel" id="panel-packs" role="tabpanel" aria-labelledby="tab-packs" data-panel="packs">
+          <div class="catalogue-group-heading">
+            <h2 class="catalogue-group-title">Knowledge packs by Civilization Pillar</h2>
+            <span class="catalogue-group-meta mono">{catalog.pillars.length} pillars · {totalPacks} .perg archives</span>
+          </div>
+
+          <div class="catalogue-pillars">
+            {pillarsWithTotals.map((pillar, index) => (
+              <details class="disclosure catalogue-pillar" data-pillar={pillar.num} open={index === 0}>
+                <summary class="catalogue-pillar-summary">
+                  <div class="catalogue-pillar-id">
+                    <span class="catalogue-num mono">{pillar.num}</span>
+                    <div class="catalogue-pillar-text">
+                      <span class="catalogue-pillar-name">{pillar.title}</span>
+                      <span class="catalogue-pillar-desc">{pillar.description}</span>
+                    </div>
+                  </div>
+                  <div class="catalogue-pillar-right">
+                    <span class="catalogue-pillar-count mono">
+                      {pillar.packs.length} {pillar.packs.length === 1 ? 'pack' : 'packs'}
+                    </span>
+                    <span
+                      class="catalogue-pillar-size mono"
+                      data-size-diagrams={pillar.sizes.diagrams}
+                      data-size-standard={pillar.sizes.standard}
+                      data-size-full={pillar.sizes.full}
+                    >
+                      {pillar.sizes.diagrams}
+                    </span>
+                    <svg
+                      class="disclosure-chevron"
+                      width="16"
+                      height="16"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.5"
+                      stroke-linecap="square"
+                      stroke-linejoin="miter"
+                      aria-hidden="true"
+                    >
+                      <path d="m6 9 6 6 6-6" />
+                    </svg>
+                  </div>
+                </summary>
+                <div class="disclosure-body catalogue-pillar-body">
+                  {pillar.packs.map((pack) => {
+                    const meta = PACK_SOURCES[pack.id];
+                    const dSize = formatBytes(pack.sizes_bytes.diagrams);
+                    const sSize = formatBytes(pack.sizes_bytes.standard);
+                    const fSize = formatBytes(pack.sizes_bytes.full);
+                    const sourceSearch = meta ? meta.sourceLines.map(segmentText).join(' ') : '';
+                    const search = buildSearchText(
+                      pillar.title,
+                      pack.title,
+                      pack.filename,
+                      pack.license,
+                      pack.sources,
+                      pack.essential ? 'essential' : '',
+                      sourceSearch,
+                      meta?.keywords,
+                    );
+
+                    return (
+                      <article class="catalogue-entry" data-search={search}>
+                        <div class="catalogue-entry-top">
+                          <div class="catalogue-entry-title-row">
+                            <h3 class="catalogue-entry-title">{pack.title}</h3>
+                            {pack.essential && <span class="catalogue-badge mono">Essential</span>}
+                          </div>
+                          <span
+                            class="catalogue-entry-size mono"
+                            data-size-diagrams={dSize}
+                            data-size-standard={sSize}
+                            data-size-full={fSize}
+                          >
+                            {dSize}
+                          </span>
+                        </div>
+                        <p class="catalogue-entry-summary">{meta?.summary ?? pack.sources}</p>
+                        <div class="catalogue-sources">
+                          <span class="catalogue-sources-label mono">Source data</span>
+                          <ul class="catalogue-source-list">
+                            {meta ? (
+                              meta.sourceLines.map((line) => (
+                                <li>
+                                  {line.map((seg) =>
+                                    'href' in seg ? (
+                                      <a
+                                        class="text-link"
+                                        href={seg.href}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                      >
+                                        {seg.label}
+                                      </a>
+                                    ) : 'code' in seg ? (
+                                      <code>{seg.code}</code>
+                                    ) : (
+                                      seg.text
+                                    ),
+                                  )}
+                                </li>
+                              ))
+                            ) : (
+                              <li>{pack.sources}</li>
+                            )}
+                          </ul>
+                        </div>
+                        <div class="catalogue-entry-meta mono">
+                          <span>{pack.filename}</span>
+                          <span>{pack.license}</span>
+                          <span class="catalogue-tier-breakdown">
+                            {dSize} · {sSize} · {fSize}
+                          </span>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              </details>
+            ))}
+          </div>
+        </div>
+
+        <div class="catalogue-panel" id="panel-maps" role="tabpanel" aria-labelledby="tab-maps" data-panel="maps">
+          <div class="catalogue-group-heading">
+            <h2 class="catalogue-group-title">Offline vector map regions</h2>
+            <span class="catalogue-group-meta mono">
+              {totalMaps} .perg-map packs · {formatBytes(mapsTotalBytes)} worldwide · OpenStreetMap ODbL-1.0
+            </span>
+          </div>
+
+          <div class="catalogue-table" role="list">
+            {catalog.regions.map((region) => {
+              const meta = REGION_SOURCES[region.id];
+              const search = buildSearchText(
+                'map',
+                region.name,
+                region.filename,
+                region.detail,
+                region.license,
+                segmentText(meta?.sourceParts),
+                meta?.keywords,
+              );
+
+              return (
+                <article class="catalogue-row" role="listitem" data-search={search}>
+                  <div class="catalogue-row-main">
+                    {meta?.badge ? (
+                      <div class="catalogue-entry-title-row">
+                        <h3 class="catalogue-entry-title">{region.name}</h3>
+                        <span class="catalogue-badge mono">{meta.badge}</span>
+                      </div>
+                    ) : (
+                      <h3 class="catalogue-entry-title">{region.name}</h3>
+                    )}
+                    <p class="catalogue-entry-summary">{region.detail}.</p>
+                    {meta && (
+                      <p class="catalogue-row-source">
+                        Source:{' '}
+                        {meta.sourceParts.map((seg) =>
+                          'href' in seg ? (
+                            <a class="text-link" href={seg.href} target="_blank" rel="noopener noreferrer">
+                              {seg.label}
+                            </a>
+                          ) : 'code' in seg ? (
+                            <code>{seg.code}</code>
+                          ) : (
+                            seg.text
+                          ),
+                        )}
+                      </p>
+                    )}
+                  </div>
+                  <div class="catalogue-row-meta mono">
+                    <span class="catalogue-row-size">{formatBytes(region.size_bytes)}</span>
+                    <span>{region.filename}</span>
+                    <span>{region.license}</span>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </div>
+
+        <div
+          class="catalogue-panel"
+          id="panel-languages"
+          role="tabpanel"
+          aria-labelledby="tab-languages"
+          data-panel="languages"
+        >
+          <div class="catalogue-group-heading">
+            <h2 class="catalogue-group-title">Language packs</h2>
+            <span class="catalogue-group-meta mono">
+              English base + {localizedLanguageCount} localized core .perg packs
+            </span>
+          </div>
+
+          <div class="catalogue-table" role="list">
+            {catalog.languages.map((lang) => {
+              const meta = LANGUAGE_SOURCES[lang.code];
+              const pack = lang.pack;
+              const search = buildSearchText(
+                'language',
+                lang.name,
+                lang.native,
+                lang.code,
+                pack?.filename,
+                pack?.license,
+                segmentText(meta?.sourceParts),
+                meta?.keywords,
+              );
+
+              return (
+                <article class="catalogue-row" role="listitem" data-search={search}>
+                  <div class="catalogue-row-main">
+                    {lang.included_in_base || !pack ? (
+                      <>
+                        <div class="catalogue-entry-title-row">
+                          <h3 class="catalogue-entry-title">{lang.name}</h3>
+                          {meta?.badge && <span class="catalogue-badge mono">{meta.badge}</span>}
+                        </div>
+                        <p class="catalogue-entry-summary">{meta?.summary}</p>
+                      </>
+                    ) : (
+                      <>
+                        <h3 class="catalogue-entry-title">
+                          {lang.name}{' '}
+                          <span class="catalogue-native" dir={meta?.rtl ? 'rtl' : undefined}>
+                            {lang.native}
+                          </span>
+                        </h3>
+                        <p class="catalogue-entry-summary">{meta?.summary}</p>
+                        {meta?.sourceParts && (
+                          <p class="catalogue-row-source">
+                            Source:{' '}
+                            {meta.sourceParts.map((seg) =>
+                              'href' in seg ? (
+                                <a class="text-link" href={seg.href} target="_blank" rel="noopener noreferrer">
+                                  {seg.label}
+                                </a>
+                              ) : 'code' in seg ? (
+                                <code>{seg.code}</code>
+                              ) : (
+                                seg.text
+                              ),
+                            )}
+                          </p>
+                        )}
+                      </>
+                    )}
+                  </div>
+                  <div class="catalogue-row-meta mono">
+                    {lang.included_in_base || !pack ? (
+                      <>
+                        <span class="catalogue-row-size">Base</span>
+                        <span>All {totalPacks} core packs</span>
+                        <span>Open licenses</span>
+                      </>
+                    ) : (
+                      <>
+                        <span
+                          class="catalogue-row-size"
+                          data-size-diagrams={formatBytes(pack.sizes_bytes.diagrams)}
+                          data-size-standard={formatBytes(pack.sizes_bytes.standard)}
+                          data-size-full={formatBytes(pack.sizes_bytes.full)}
+                        >
+                          {formatBytes(pack.sizes_bytes.diagrams)}
+                        </span>
+                        <span>{pack.filename}</span>
+                        <span>{pack.license}</span>
+                      </>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </div>
+
+        <div class="catalogue-panel" id="panel-models" role="tabpanel" aria-labelledby="tab-models" data-panel="models">
+          <div class="catalogue-group-heading">
+            <h2 class="catalogue-group-title">Library Keeper AI models (Tier 0 to Tier 4)</h2>
+            <span class="catalogue-group-meta mono">
+              {catalog.keeper_models.length} core tiers · quantized GGUF · 100% offline
+            </span>
+          </div>
+
+          <div class="catalogue-table" role="list">
+            {catalog.keeper_models.map((model) => {
+              const meta = KEEPER_MODEL_SOURCES[model.id];
+              const search = buildSearchText(
+                'keeper ai',
+                model.id,
+                model.name,
+                model.tier_label,
+                model.quant,
+                model.capability,
+                model.filename,
+                model.license,
+                segmentText(meta?.sourceParts),
+                meta?.keywords,
+              );
+
+              return (
+                <article class="catalogue-row" role="listitem" data-search={search}>
+                  <div class="catalogue-row-main">
+                    <div class="catalogue-entry-title-row">
+                      <h3 class="catalogue-entry-title">{model.name}</h3>
+                      {meta?.badge && <span class="catalogue-badge mono">{meta.badge}</span>}
+                    </div>
+                    <p class="catalogue-entry-summary">{model.capability}</p>
+                    {meta && (
+                      <p class="catalogue-row-source">
+                        {meta.sourcePrefix ?? 'Source:'}{' '}
+                        {meta.sourceParts.map((seg) =>
+                          'href' in seg ? (
+                            <a class="text-link" href={seg.href} target="_blank" rel="noopener noreferrer">
+                              {seg.label}
+                            </a>
+                          ) : 'code' in seg ? (
+                            <code>{seg.code}</code>
+                          ) : (
+                            seg.text
+                          ),
+                        )}
+                      </p>
+                    )}
+                  </div>
+                  <div class="catalogue-row-meta mono">
+                    <span class="catalogue-row-size">{formatBytes(model.size_bytes)}</span>
+                    <span>{model.filename ?? `${model.tok_s} · ${formatMinRam(model.min_ram_gb)}+ RAM`}</span>
+                    <span>{model.license}</span>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+
+          <div class="catalogue-group-heading catalogue-group-heading-sub">
+            <h2 class="catalogue-group-title">Optional offline specialist models</h2>
+            <span class="catalogue-group-meta mono">
+              {catalog.keeper_specialists.length} specialists · voice, translation, and vision
+            </span>
+          </div>
+
+          <div class="catalogue-table" role="list">
+            {catalog.keeper_specialists.map((spec) => {
+              const meta = SPECIALIST_SOURCES[spec.id];
+              const search = buildSearchText(
+                'specialist',
+                spec.id,
+                spec.name,
+                spec.role,
+                spec.filename,
+                spec.license,
+                segmentText(meta?.sourceParts),
+                meta?.keywords,
+              );
+
+              return (
+                <article class="catalogue-row" role="listitem" data-search={search}>
+                  <div class="catalogue-row-main">
+                    <div class="catalogue-entry-title-row">
+                      <h3 class="catalogue-entry-title">{spec.name}</h3>
+                      {meta?.badge && <span class="catalogue-badge mono">{meta.badge}</span>}
+                    </div>
+                    <p class="catalogue-entry-summary">{meta?.summary ?? spec.role}</p>
+                    {meta && (
+                      <p class="catalogue-row-source">
+                        Source:{' '}
+                        {meta.sourceParts.map((seg) =>
+                          'href' in seg ? (
+                            <a class="text-link" href={seg.href} target="_blank" rel="noopener noreferrer">
+                              {seg.label}
+                            </a>
+                          ) : 'code' in seg ? (
+                            <code>{seg.code}</code>
+                          ) : (
+                            seg.text
+                          ),
+                        )}
+                      </p>
+                    )}
+                  </div>
+                  <div class="catalogue-row-meta mono">
+                    <span class="catalogue-row-size">{formatBytes(spec.size_bytes)}</span>
+                    <span>{spec.filename}</span>
+                    <span>{spec.license}</span>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </div>
+
+        <div class="catalogue-empty" id="catalogue-empty" hidden>
+          <p class="catalogue-empty-title">No packs or sources matched your filter.</p>
+          <p class="catalogue-empty-sub">
+            Try searching by a broader topic like medicine, Wikipedia, solar, OpenStreetMap, or Qwen.
+          </p>
+          <button type="button" class="btn btn-secondary btn-sm" id="catalogue-clear-search">
+            Clear search
+          </button>
+        </div>
+      </div>
+
+      <div class="catalogue-foot">
+        <p class="catalogue-foot-note">
+          Every entry above maps directly to <code>web/src/data/catalog.json</code> and can be toggled in the configurator or built from open upstream dumps with <code>scripts/download_corpus.sh</code>.
+        </p>
+        <a class="btn btn-primary" href="/plan">Plan your vault</a>
+      </div>
+    </div>
+  </section>
+</BaseLayout>
+
+<script>
+  import '../scripts/site';
+</script>

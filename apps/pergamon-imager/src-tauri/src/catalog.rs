@@ -7,8 +7,8 @@ use thiserror::Error;
 
 use crate::vault_code::VaultSelection;
 
-/// Embedded fallback catalog compiled directly from `web/build-your-ark/catalog.json`.
-pub const EMBEDDED_CATALOG_JSON: &str = include_str!("../../../../web/build-your-ark/catalog.json");
+/// Embedded fallback catalog compiled directly from `web/src/data/catalog.json`.
+pub const EMBEDDED_CATALOG_JSON: &str = include_str!("../../../../web/src/data/catalog.json");
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
@@ -34,7 +34,7 @@ pub enum CatalogError {
     UnknownMediaTier(String),
 }
 
-/// Top-level catalog structure matching `web/build-your-ark/catalog.json`.
+/// Top-level catalog structure matching `web/src/data/catalog.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Catalog {
     pub schema_version: u32,

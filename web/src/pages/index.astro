@@ -1,0 +1,702 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import Header from '../components/Header.astro';
+import {
+  GITHUB_LATEST_RELEASE_URL,
+  GITHUB_RELEASES_URL,
+  GITHUB_REPO_URL,
+} from '../data/site';
+---
+
+<BaseLayout
+  title="Pergamon: All of human knowledge. One USB drive."
+  description="Download Pergamon Imager for Windows, macOS, or Linux, plug in a 256 GB USB drive, and create a bootable offline library with local RAG AI Keeper, offline vector maps, Field Notes wiki, and full text search."
+  includeHeader={false}
+  footerLogoHref="#top"
+  currentPath="/"
+>
+  <section class="hero band-inverse" id="top">
+    <canvas class="ascii-canvas hero-scene" id="ascii-world" aria-hidden="true"></canvas>
+
+    <Header variant="hero" currentPath="/" />
+
+    <div class="wrap hero-inner">
+      <div class="hero-copy">
+        <h1>All of human knowledge.<br />One USB drive.</h1>
+        <p class="hero-lead">Plug a 256 GB flash drive into Windows, macOS, or Linux and let Pergamon Imager create a bootable offline library with zero terminal commands. Search every manual, ask the local AI Keeper, browse offline maps, and write Field Notes in any browser.</p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" id="hero-download-btn" href="#download-imager">Download Pergamon Imager</a>
+          <a class="text-link" href="/plan">Plan your vault online</a>
+        </div>
+        <p class="hero-spec mono">Free · Open source AGPL v3 · Windows, macOS, and Linux</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="why" class="band band-paper">
+    <div class="wrap why-wrap">
+      <div class="why-head">
+        <h2>Built to outlast the network</h2>
+        <p class="band-lead">Free, open-source software that turns an ordinary USB drive into a permanent library</p>
+      </div>
+
+      <div class="grid-3 pillar-grid">
+        <article class="pillar-item">
+          <div class="pillar-frame">
+            <canvas class="ascii-canvas pillar-canvas" data-art="drive" aria-hidden="true"></canvas>
+          </div>
+          <h3 class="pillar-title">1.3 TB shrunk onto one stick</h3>
+          <p class="pillar-body">Medicine, water, agriculture, traditional craft, STEM textbooks, Wikipedia, 70,000 books, and offline maps compressed into portable .perg packs on a 256 GB to 1 TB flash drive.</p>
+        </article>
+
+        <article class="pillar-item">
+          <div class="pillar-frame">
+            <canvas class="ascii-canvas pillar-canvas" data-art="boot" aria-hidden="true"></canvas>
+          </div>
+          <h3 class="pillar-title">Boot any PC, pull it anytime</h3>
+          <p class="pillar-body">The stick carries its own read-only operating system so any 64-bit PC boots straight into the library. Unplug it mid-session without corruption, mount it on Linux or a Raspberry Pi, or open its exFAT drive on Windows and macOS.</p>
+        </article>
+
+        <article class="pillar-item">
+          <div class="pillar-frame">
+            <canvas class="ascii-canvas pillar-canvas" data-art="vault" aria-hidden="true"></canvas>
+          </div>
+          <h3 class="pillar-title">Verified for fifty years</h3>
+          <p class="pillar-body">Every block is sealed with BLAKE3 to catch silent bit rot, Pergamon Imager can clone one stick onto another with zero internet, and every pack exports back to plain SQLite readable by standard tools.</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="band band-vellum tagline-band" aria-label="Core idea">
+    <div class="wrap tagline-inner">
+      <p class="tagline-statement" id="tagline-reveal">
+        <span class="reveal-word">Great</span>
+        <span class="reveal-word">libraries</span>
+        <span class="reveal-word">used</span>
+        <span class="reveal-word">to</span>
+        <span class="reveal-word">belong</span>
+        <span class="reveal-word">to</span>
+        <span class="reveal-word">empires.</span><br />
+        <span class="reveal-word">Now</span>
+        <span class="reveal-word">one</span>
+        <span class="reveal-word">fits</span>
+        <span class="reveal-word">on</span>
+        <span class="reveal-word">your</span>
+        <span class="reveal-word">keychain.</span>
+      </p>
+    </div>
+  </section>
+
+  <section id="inside" class="band band-paper">
+    <div class="wrap inside-wrap">
+      <div class="inside-head">
+        <h2>A complete offline app, not a folder of files</h2>
+        <p class="band-lead">Boot the drive and open a full web interface: ask a local AI grounded in your packs, browse offline topographic maps, search every manual in milliseconds, and keep your own Field Notes.</p>
+        <div>
+          <a class="text-link" href="/catalogue">Browse the full pack and source catalogue</a>
+        </div>
+      </div>
+
+      <div class="inside-stage">
+        <div class="inside-tabs" role="tablist" aria-orientation="vertical" aria-label="Select a Pergamon screen to preview">
+          <button
+            type="button"
+            class="inside-cell is-active"
+            id="inside-tab-home"
+            role="tab"
+            aria-selected="true"
+            aria-controls="inside-screen-panel"
+            data-screen-src="/assets/home-screen.png"
+            data-screen-url="pergamon.local/"
+            data-screen-status="10 packs mounted · 32 documents · 100% offline"
+            data-screen-alt="Pergamon Home page showing the offline search bar, Emergency quick guides, navigation for Library, Field Notes, Maps, and Keeper, and the 10 Civilization Pillars"
+          >
+            <span class="inside-cell-head">
+              <span class="inside-cell-meta">
+                <svg class="inside-cell-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                  <circle cx="10.5" cy="10.5" r="6.5" />
+                  <path d="M15.5 15.5L21 21" />
+                </svg>
+                <span class="inside-cell-tag mono">01 · Home and search</span>
+              </span>
+              <span class="inside-cell-state mono" aria-hidden="true">Live</span>
+            </span>
+            <span class="inside-cell-title">Instant search and reader</span>
+            <span class="inside-cell-body">Search across all 10 Civilization Pillars in milliseconds with one-click Emergency quick guides, plus Forest, White, Dark, and E-Ink reading themes.</span>
+          </button>
+
+          <button
+            type="button"
+            class="inside-cell"
+            id="inside-tab-keeper"
+            role="tab"
+            aria-selected="false"
+            aria-controls="inside-screen-panel"
+            tabindex="-1"
+            data-screen-src="/assets/keeper-screen.png"
+            data-screen-url="pergamon.local/keeper"
+            data-screen-status="Local RAG · Qwen2.5-7B-Q4 · 100% offline"
+            data-screen-alt="Pergamon Library Keeper AI answering a biosand water filter question offline with clickable source citations"
+          >
+            <span class="inside-cell-head">
+              <span class="inside-cell-meta">
+                <svg class="inside-cell-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                  <path d="M4 5h16v11H9l-5 4V5z" />
+                  <path d="M9 10h6" />
+                  <path d="M9 13h4" />
+                </svg>
+                <span class="inside-cell-tag mono">02 · Local RAG</span>
+              </span>
+              <span class="inside-cell-state mono" aria-hidden="true">Live</span>
+            </span>
+            <span class="inside-cell-title">Library Keeper AI</span>
+            <span class="inside-cell-body">Ask questions in plain language to a local language model running straight off the drive, grounded in your mounted packs with clickable inline citations.</span>
+          </button>
+
+          <button
+            type="button"
+            class="inside-cell"
+            id="inside-tab-maps"
+            role="tab"
+            aria-selected="false"
+            aria-controls="inside-screen-panel"
+            tabindex="-1"
+            data-screen-src="/assets/maps-screen.png"
+            data-screen-url="pergamon.local/maps?q=Bergama"
+            data-screen-status="Verified PMTiles v3 · 25 m contours · 100% offline"
+            data-screen-alt="Pergamon Offline Maps showing topographic contours, Kestel Reservoir, and gazetteer pins around Bergama and Pergamon Acropolis"
+          >
+            <span class="inside-cell-head">
+              <span class="inside-cell-meta">
+                <svg class="inside-cell-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                  <path d="M3 6l6-2 6 2 6-2v14l-6 2-6-2-6 2V6z" />
+                  <path d="M9 4v14" />
+                  <path d="M15 6v14" />
+                </svg>
+                <span class="inside-cell-tag mono">03 · Topographic</span>
+              </span>
+              <span class="inside-cell-state mono" aria-hidden="true">Live</span>
+            </span>
+            <span class="inside-cell-title">Offline Maps UI</span>
+            <span class="inside-cell-body">Pan from a world overview down to streets, trails, and topographic contours with zero internet. Includes a 2D fallback for older laptops and Raspberry Pi boards.</span>
+          </button>
+
+          <button
+            type="button"
+            class="inside-cell"
+            id="inside-tab-notes"
+            role="tab"
+            aria-selected="false"
+            aria-controls="inside-screen-panel"
+            tabindex="-1"
+            data-screen-src="/assets/field-notes-screen.png"
+            data-screen-url="pergamon.local/wiki/north-spring-biosand-log"
+            data-screen-status="Local wiki · rev 7f3a1c · 100% offline"
+            data-screen-alt="Pergamon Field Notes showing the North Spring Biosand Filter Log with sieve measurements and flow rate readings"
+          >
+            <span class="inside-cell-head">
+              <span class="inside-cell-meta">
+                <svg class="inside-cell-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                  <path d="M4 4h11l5 5v11H4V4z" />
+                  <path d="M15 4v5h5" />
+                  <path d="M8 13h8" />
+                  <path d="M8 16h5" />
+                </svg>
+                <span class="inside-cell-tag mono">04 · Local wiki</span>
+              </span>
+              <span class="inside-cell-state mono" aria-hidden="true">Live</span>
+            </span>
+            <span class="inside-cell-title">Field Notes and wiki</span>
+            <span class="inside-cell-body">Write Markdown pages with revision history, highlight passages, add margin notes, save bookmarks, and merge edits between drives over USB.</span>
+          </button>
+        </div>
+
+        <figure class="crt-monitor" aria-label="Pergamon offline interface preview">
+          <div class="crt-chassis">
+            <div class="crt-bezel">
+              <div class="crt-screen" id="inside-screen-panel" role="tabpanel" aria-labelledby="inside-tab-home">
+                <div class="app-frame-bar" aria-hidden="true">
+                  <span class="app-frame-url mono" id="inside-screen-url">pergamon.local/</span>
+                  <span class="app-frame-status mono" id="inside-screen-status">10 packs mounted · 32 documents · 100% offline</span>
+                </div>
+                <div class="app-frame-media">
+                  <img
+                    class="app-frame-img"
+                    id="inside-screen-img"
+                    src="/assets/home-screen.png"
+                    alt="Pergamon Home page showing the offline search bar, Emergency quick guides, navigation for Library, Field Notes, Maps, and Keeper, and the 10 Civilization Pillars"
+                    width="1280"
+                    height="785"
+                  />
+                  <div class="crt-glass-overlay" aria-hidden="true"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="crt-chin" aria-hidden="true">
+              <div class="crt-badge">
+                <svg class="crt-badge-mark" width="14" height="14" viewBox="0 0 120 120" fill="none">
+                  <path fill="currentColor" fill-rule="evenodd" d="M 16 8 H 60 A 40 40 0 0 1 76 84.66 V 46.5 H 44 V 100 L 32 112 H 16 Z M 36 24 H 84 V 32 H 36 Z M 39 36 H 81 L 76 42.5 H 44 Z" />
+                  <path fill="currentColor" d="M 50 93 L 50 55.5 A 3.5 3.5 0 0 1 57 55.5 L 57 87.5 Z M 63 85 L 63 55.5 A 3.5 3.5 0 0 1 70 55.5 L 70 85 Z" />
+                </svg>
+                <span class="crt-badge-text mono">PERGAMON // CRT-14</span>
+              </div>
+
+              <div class="crt-controls">
+                <span class="crt-knob" title="Brightness"></span>
+                <span class="crt-knob" title="Contrast"></span>
+                <span class="crt-power">
+                  <span class="crt-led"></span>
+                  <span class="crt-power-label mono">PWR</span>
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div class="crt-stand" aria-hidden="true">
+            <div class="crt-stand-neck"></div>
+            <div class="crt-stand-base"></div>
+          </div>
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <section id="setup" class="band band-vellum">
+    <div class="wrap setup-wrap">
+      <div class="setup-head">
+        <div class="setup-head-copy">
+          <p class="setup-kicker mono">Pergamon Imager · Windows, macOS, Linux</p>
+          <h2>Three steps to your own drive</h2>
+          <p class="band-lead">Our free desktop app flashes the bootable system and streams verified packs straight onto your USB stick. No terminal commands, no config files, and no 150 GB of spare laptop storage required.</p>
+          <div class="setup-actions">
+            <a class="text-link" href="/plan">Plan your vault online</a>
+          </div>
+        </div>
+
+        <div class="rail-grid grid-3 setup-facts" aria-label="Pergamon Imager capabilities">
+          <div class="setup-fact">
+            <span class="setup-fact-label">Host disk space</span>
+            <span class="setup-fact-val mono">Streams to USB</span>
+          </div>
+          <div class="setup-fact">
+            <span class="setup-fact-label">Drive safety</span>
+            <span class="setup-fact-val mono">System disks blocked</span>
+          </div>
+          <div class="setup-fact">
+            <span class="setup-fact-label">Stick tools</span>
+            <span class="setup-fact-val mono">Resume, add, clone</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="setup-stage">
+        <div class="setup-rail-wrap">
+          <div class="setup-rail-track" aria-hidden="true">
+            <div class="setup-rail-fill" id="setup-rail-fill"></div>
+          </div>
+
+          <ol class="setup-rail-list" id="setup-steps">
+            <li class="setup-rail-item is-active is-reached" data-step="0">
+              <span class="setup-rail-node" aria-hidden="true"></span>
+              <div class="setup-rail-meta">
+                <svg class="setup-rail-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                  <rect x="6" y="8" width="12" height="13" />
+                  <path d="M9 8V3h6v5" />
+                  <path d="M10 13h4" />
+                </svg>
+                <span class="setup-rail-num mono">01</span>
+              </div>
+              <h3 class="setup-rail-title">Choose your vault</h3>
+              <p class="setup-rail-desc">Open Pergamon Imager on Windows, macOS, or Linux and pick the 256 GB Core, 512 GB With Photos, or 1 TB With Video preset. Customize your region, language, packs, and Keeper tier, or paste a Vault Code from the online planner.</p>
+            </li>
+
+            <li class="setup-rail-item" data-step="1">
+              <span class="setup-rail-node" aria-hidden="true"></span>
+              <div class="setup-rail-meta">
+                <svg class="setup-rail-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                  <path d="M12 3L4 6v6c0 5 3.4 8.4 8 10 4.6-1.6 8-5 8-10V6l-8-3z" />
+                  <path d="M8.5 12.2l2.3 2.3 4.7-4.8" />
+                </svg>
+                <span class="setup-rail-num mono">02</span>
+              </div>
+              <h3 class="setup-rail-title">Choose your USB drive</h3>
+              <p class="setup-rail-desc">Plug in any 256 GB, 512 GB, or 1 TB USB flash drive or portable SSD. Pergamon Imager lists only removable USB drives and blocks internal system disks so you can never overwrite your computer.</p>
+            </li>
+
+            <li class="setup-rail-item" data-step="2">
+              <span class="setup-rail-node" aria-hidden="true"></span>
+              <div class="setup-rail-meta">
+                <svg class="setup-rail-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                  <rect x="3" y="4" width="18" height="12" />
+                  <path d="M2 20h20" />
+                  <path d="M8 10h8" />
+                </svg>
+                <span class="setup-rail-num mono">03</span>
+              </div>
+              <h3 class="setup-rail-title">Stream, verify, and boot</h3>
+              <p class="setup-rail-desc">One admin prompt flashes the bootable Live OS and formats the cross-platform PERGAMON partition. Packs stream straight onto the stick with pause and resume, BLAKE3 verification, and optional peer-to-peer downloads. When finished, boot any 64-bit PC, or clone your stick offline inside the app.</p>
+            </li>
+          </ol>
+        </div>
+
+        <figure class="imager-window" id="imager-preview" aria-label="Pergamon Imager desktop utility preview">
+          <div class="imager-titlebar">
+            <div class="imager-title-left">
+              <span class="imager-dots" aria-hidden="true">
+                <span class="imager-dot"></span>
+                <span class="imager-dot"></span>
+                <span class="imager-dot"></span>
+              </span>
+              <span class="imager-title-name">
+                <svg width="14" height="14" viewBox="0 0 120 120" fill="none" aria-hidden="true">
+                  <path fill="currentColor" fill-rule="evenodd" d="M 16 8 H 60 A 40 40 0 0 1 76 84.66 V 46.5 H 44 V 100 L 32 112 H 16 Z M 36 24 H 84 V 32 H 36 Z M 39 36 H 81 L 76 42.5 H 44 Z" />
+                  <path fill="currentColor" d="M 50 93 L 50 55.5 A 3.5 3.5 0 0 1 57 55.5 L 57 87.5 Z M 63 85 L 63 55.5 A 3.5 3.5 0 0 1 70 55.5 L 70 85 Z" />
+                </svg>
+                <span>Pergamon Imager</span>
+              </span>
+            </div>
+            <span class="imager-title-meta mono">Desktop utility</span>
+          </div>
+
+          <div class="imager-stepper" role="tablist" aria-label="Pergamon Imager steps">
+            <button type="button" class="imager-tab is-active" role="tab" id="imager-tab-0" aria-selected="true" aria-controls="imager-panel-0" data-imager-tab="0">
+              <span class="imager-tab-num mono">01</span>
+              <span>Vault</span>
+            </button>
+            <button type="button" class="imager-tab" role="tab" id="imager-tab-1" aria-selected="false" aria-controls="imager-panel-1" tabindex="-1" data-imager-tab="1">
+              <span class="imager-tab-num mono">02</span>
+              <span>USB drive</span>
+            </button>
+            <button type="button" class="imager-tab" role="tab" id="imager-tab-2" aria-selected="false" aria-controls="imager-panel-2" tabindex="-1" data-imager-tab="2">
+              <span class="imager-tab-num mono">03</span>
+              <span>Create</span>
+            </button>
+          </div>
+
+          <div class="imager-body">
+            <div class="imager-screen" id="imager-panel-0" role="tabpanel" aria-labelledby="imager-tab-0" data-imager-screen="0">
+              <div class="imager-screen-head">
+                <span class="imager-screen-title">Choose your vault</span>
+                <span class="imager-screen-meta mono">Customize · Vault Code</span>
+              </div>
+
+              <div class="imager-list">
+                <div class="imager-option is-selected">
+                  <div class="imager-option-top">
+                    <span class="imager-option-title">256 GB Core</span>
+                    <span class="imager-option-size mono">145.4 GB</span>
+                  </div>
+                  <p class="imager-option-sub">All 10 pillars, diagrams, regional maps, and compact Keeper AI.</p>
+                </div>
+
+                <div class="imager-option">
+                  <div class="imager-option-top">
+                    <span class="imager-option-title">512 GB With Photos</span>
+                    <span class="imager-option-size mono">252.1 GB</span>
+                  </div>
+                  <p class="imager-option-sub">Adds clinical, repair, and botanical identification photos.</p>
+                </div>
+
+                <div class="imager-option">
+                  <div class="imager-option-top">
+                    <span class="imager-option-title">1 TB With Video</span>
+                    <span class="imager-option-size mono">493.3 GB</span>
+                  </div>
+                  <p class="imager-option-sub">Adds 480p STEM, trauma, and traditional craft video lessons.</p>
+                </div>
+              </div>
+
+              <div class="imager-footer">
+                <span class="imager-footer-links mono">Clone stick · Update stick</span>
+                <button type="button" class="imager-btn imager-btn-primary" data-imager-goto="1">Next: USB drive</button>
+              </div>
+            </div>
+
+            <div class="imager-screen" id="imager-panel-1" role="tabpanel" aria-labelledby="imager-tab-1" data-imager-screen="1" hidden>
+              <div class="imager-screen-head">
+                <span class="imager-screen-title">Choose your USB drive</span>
+                <span class="imager-screen-meta mono">Removable drives only</span>
+              </div>
+
+              <div class="imager-list">
+                <div class="imager-option is-selected">
+                  <div class="imager-option-top">
+                    <span class="imager-option-title">SanDisk Extreme Pro</span>
+                    <span class="imager-option-size mono">256 GB · USB 3.0</span>
+                  </div>
+                  <p class="imager-option-sub">Fits 256 GB Core with 8 GB reserved for journaled Field Notes.</p>
+                </div>
+
+                <div class="imager-option">
+                  <div class="imager-option-top">
+                    <span class="imager-option-title">Samsung BAR Plus</span>
+                    <span class="imager-option-size mono">512 GB · USB 3.1</span>
+                  </div>
+                  <p class="imager-option-sub">Fits 256 GB Core or 512 GB With Photos with extra headroom.</p>
+                </div>
+              </div>
+
+              <div class="imager-notice">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                  <path d="M12 3L4 6v6c0 5 3.4 8.4 8 10 4.6-1.6 8-5 8-10V6l-8-3z" />
+                  <path d="M8.5 12.2l2.3 2.3 4.7-4.8" />
+                </svg>
+                <span>Internal system drives are hidden and locked so your computer cannot be overwritten.</span>
+              </div>
+
+              <div class="imager-footer">
+                <button type="button" class="imager-btn" data-imager-goto="0">Back</button>
+                <button type="button" class="imager-btn imager-btn-primary" data-imager-goto="2">Create and verify</button>
+              </div>
+            </div>
+
+            <div class="imager-screen" id="imager-panel-2" role="tabpanel" aria-labelledby="imager-tab-2" data-imager-screen="2" hidden>
+              <div class="imager-screen-head">
+                <span class="imager-screen-title">Streaming packs directly to USB</span>
+                <span class="imager-screen-meta mono">68%</span>
+              </div>
+
+              <div class="imager-progress-track" role="progressbar" aria-label="Sample vault creation progress" aria-valuenow="68" aria-valuemin="0" aria-valuemax="100">
+                <div class="imager-progress-fill" style="width: 68%"></div>
+              </div>
+
+              <div class="imager-phases">
+                <div class="imager-phase is-done">
+                  <span class="imager-phase-tag mono">Done</span>
+                  <span class="imager-phase-text">Bootable Live OS flashed and verified (448 MB)</span>
+                </div>
+                <div class="imager-phase is-done">
+                  <span class="imager-phase-tag mono">Done</span>
+                  <span class="imager-phase-text">PERGAMON exFAT partition mounted on USB</span>
+                </div>
+                <div class="imager-phase is-active">
+                  <span class="imager-phase-tag mono">Live</span>
+                  <span class="imager-phase-text">English Wikipedia Core · 42.6 MB/s · BLAKE3 verified</span>
+                </div>
+              </div>
+
+              <div class="imager-footer">
+                <span class="imager-footer-links mono">Pause · Peer to peer: Off</span>
+                <span class="imager-footer-stat mono">0.4 GB host space used</span>
+              </div>
+            </div>
+          </div>
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <section id="download-imager" class="band band-inverse download-band">
+    <div class="wrap download-wrap">
+      <div class="download-head">
+        <div class="download-head-copy">
+          <p class="download-kicker mono">Free desktop utility · AGPL v3</p>
+          <h2>Download Pergamon Imager</h2>
+          <p class="band-lead">Install the desktop app on Windows, macOS, or Linux, plug in a blank 256 GB to 1 TB USB drive, and create a verified offline vault in one pass</p>
+        </div>
+        <div class="download-head-action">
+          <a class="text-link" href="/plan">Plan your vault online first</a>
+        </div>
+      </div>
+
+      <div class="rail-grid grid-3 download-grid">
+        <article class="download-card" data-os="windows">
+          <div class="download-card-top">
+            <h3 class="download-card-title">Windows</h3>
+            <span class="download-badge mono" data-os-badge>Detected</span>
+          </div>
+          <p class="download-card-meta mono">Windows 10 and 11 · x86_64</p>
+          <p class="download-card-desc">Guided NSIS installer and MSI package with scoped administrator prompt for flashing removable USB drives.</p>
+          <div class="download-card-foot">
+            <a class="btn btn-primary download-btn" href={GITHUB_LATEST_RELEASE_URL} target="_blank" rel="noopener noreferrer">Download for Windows</a>
+            <span class="download-formats mono">.exe · .msi</span>
+          </div>
+        </article>
+
+        <article class="download-card" data-os="macos">
+          <div class="download-card-top">
+            <h3 class="download-card-title">macOS</h3>
+            <span class="download-badge mono" data-os-badge>Detected</span>
+          </div>
+          <p class="download-card-meta mono">macOS 13 or later · Universal</p>
+          <p class="download-card-desc">Universal disk image for Apple Silicon and Intel Macs with native removable disk detection and exFAT formatting.</p>
+          <div class="download-card-foot">
+            <a class="btn btn-primary download-btn" href={GITHUB_LATEST_RELEASE_URL} target="_blank" rel="noopener noreferrer">Download for macOS</a>
+            <span class="download-formats mono">Universal .dmg</span>
+          </div>
+        </article>
+
+        <article class="download-card" data-os="linux">
+          <div class="download-card-top">
+            <h3 class="download-card-title">Linux</h3>
+            <span class="download-badge mono" data-os-badge>Detected</span>
+          </div>
+          <p class="download-card-meta mono">Linux · x86_64</p>
+          <p class="download-card-desc">Portable AppImage and Debian package shipping a scoped polkit helper for safe raw USB writing.</p>
+          <div class="download-card-foot">
+            <a class="btn btn-primary download-btn" href={GITHUB_LATEST_RELEASE_URL} target="_blank" rel="noopener noreferrer">Download for Linux</a>
+            <span class="download-formats mono">.AppImage · .deb</span>
+          </div>
+        </article>
+      </div>
+
+      <div class="download-verify">
+        <p class="download-verify-text mono">Ed25519 signed releases · BLAKE3 checksums published on GitHub · Preview builds in active development</p>
+        <a class="text-link" href={GITHUB_RELEASES_URL} target="_blank" rel="noopener noreferrer">View all releases and checksums</a>
+      </div>
+    </div>
+  </section>
+
+  <section id="faq" class="band band-paper">
+    <div class="wrap split-4-8 faq-split">
+      <div class="band-intro">
+        <h2>Questions</h2>
+        <p class="band-lead">Plain answers about how Pergamon works today</p>
+      </div>
+
+      <div class="faq-list">
+        <details class="disclosure">
+          <summary>
+            <span>How does the Library Keeper AI work offline?</span>
+            <svg class="disclosure-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+              <path d="m6 9 6 6 6-6" />
+            </svg>
+          </summary>
+          <div class="disclosure-body">
+            <p>Keeper pairs a local GGUF language model with retrieval-augmented generation across your mounted packs and Field Notes. Every answer includes clickable citations to the exact source passage, plus safety verification banners for medical and emergency topics. You can scale from a compact model on a Raspberry Pi to a larger model on a laptop, or turn Keeper off completely.</p>
+          </div>
+        </details>
+
+        <details class="disclosure">
+          <summary>
+            <span>Can I add my own notes and use maps without the internet?</span>
+            <svg class="disclosure-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+              <path d="m6 9 6 6 6-6" />
+            </svg>
+          </summary>
+          <div class="disclosure-body">
+            <p>Yes. Field Notes gives you a local Markdown wiki with revision history, bookmarks, highlights, and file uploads stored right on the drive. The Maps view renders offline vector tiles and topographic contours straight from your regional map pack.</p>
+          </div>
+        </details>
+
+        <details class="disclosure">
+          <summary>
+            <span>How do I create a Pergamon USB drive?</span>
+            <svg class="disclosure-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+              <path d="m6 9 6 6 6-6" />
+            </svg>
+          </summary>
+          <div class="disclosure-body">
+            <p>Use Pergamon Imager on Windows, macOS, or Linux. Pick a 256 GB, 512 GB, or 1 TB vault (or open a Vault Code from the online planner), choose your removable USB drive, and start. The app flashes the bootable Live OS, formats the cross-platform PERGAMON partition, streams every pack directly onto the stick without filling your laptop SSD, and verifies each file with BLAKE3.</p>
+          </div>
+        </details>
+
+        <details class="disclosure">
+          <summary>
+            <span>Can I pause a long download or add packs later?</span>
+            <svg class="disclosure-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+              <path d="m6 9 6 6 6-6" />
+            </svg>
+          </summary>
+          <div class="disclosure-body">
+            <p>Yes. Pergamon Imager streams packs straight onto the USB drive with full pause and resume across restarts or dropped connections. Plugging an existing Pergamon stick back into the Imager lets you resume an unfinished download or add new languages and packs without erasing your drive or personal Field Notes.</p>
+          </div>
+        </details>
+
+        <details class="disclosure">
+          <summary>
+            <span>What computers can run the drive?</span>
+            <svg class="disclosure-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+              <path d="m6 9 6 6 6-6" />
+            </svg>
+          </summary>
+          <div class="disclosure-body">
+            <p>Any 64-bit x86 PC with 2 GB of RAM or more can boot straight from the stick over UEFI or legacy BIOS. You can also mount the same drive on a running Linux machine or a Raspberry Pi, and any phone, tablet, or Mac on your local Ethernet network can browse it in a regular browser. Because the PERGAMON pack partition uses exFAT, plugging the stick into Windows, macOS, or Linux also lets you read its README and inspect your packs natively.</p>
+          </div>
+        </details>
+
+        <details class="disclosure">
+          <summary>
+            <span>What USB drive should I buy?</span>
+            <svg class="disclosure-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+              <path d="m6 9 6 6 6-6" />
+            </svg>
+          </summary>
+          <div class="disclosure-body">
+            <p>Any reliable 256 GB, 512 GB, or 1 TB USB 3.0 flash drive or portable SSD works. A 256 GB stick holds the full core library plus a dedicated 8 GB journaled data partition for your Field Notes, uploads, and local wiki edits.</p>
+          </div>
+        </details>
+
+        <details class="disclosure">
+          <summary>
+            <span>What happens if the power fails or the stick is pulled?</span>
+            <svg class="disclosure-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+              <path d="m6 9 6 6 6-6" />
+            </svg>
+          </summary>
+          <div class="disclosure-body">
+            <p>The operating system runs read-only in memory, and personal notes live on a dedicated journaled ext4 partition written in SQLite WAL mode. Pulling the stick or losing power mid-session will not corrupt the system or the library.</p>
+          </div>
+        </details>
+
+        <details class="disclosure">
+          <summary>
+            <span>Can I copy my drive for someone else without the internet?</span>
+            <svg class="disclosure-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+              <path d="m6 9 6 6 6-6" />
+            </svg>
+          </summary>
+          <div class="disclosure-body">
+            <p>Yes. Plug both drives into any Windows, macOS, or Linux computer and choose Clone an existing stick in Pergamon Imager. It duplicates the bootable system and all packs onto a blank USB drive completely offline, with a fresh configuration and your choice of whether to include personal Field Notes.</p>
+          </div>
+        </details>
+
+        <details class="disclosure">
+          <summary>
+            <span>Are Pergamon Imager and official .perg mirrors live yet?</span>
+            <svg class="disclosure-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+              <path d="m6 9 6 6 6-6" />
+            </svg>
+          </summary>
+          <div class="disclosure-body">
+            <p>Not yet. Both Pergamon Imager and the official .perg mirrors are in active development. You can preview vault sizes and choose your packs in the online vault planner today, or build packs directly from open public dumps using the CLI and corpus pipeline.</p>
+          </div>
+        </details>
+
+        <details class="disclosure">
+          <summary>
+            <span>Who builds Pergamon and what is the license?</span>
+            <svg class="disclosure-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+              <path d="m6 9 6 6 6-6" />
+            </svg>
+          </summary>
+          <div class="disclosure-body">
+            <p>Pergamon is an independent open-source project licensed under AGPL v3. No accounts, no subscriptions, no telemetry, and no internet required.</p>
+          </div>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <Fragment slot="footer-cta">
+    <section class="band cta-band">
+      <div class="wrap split-5-7 cta-inner">
+        <h2>Keep a copy you own</h2>
+        <div class="band-intro">
+          <p class="band-lead">Download Pergamon Imager for Windows, macOS, or Linux, or plan your drive size, region, and packs online first</p>
+          <div class="cta-actions">
+            <a class="btn btn-primary" id="cta-download-btn" href="#download-imager">Download Pergamon Imager</a>
+            <a class="text-link" href="/plan">Plan your vault</a>
+            <a class="text-link" href={GITHUB_REPO_URL} target="_blank" rel="noopener noreferrer">GitHub</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </Fragment>
+
+  <script>
+    import '../scripts/site';
+  </script>
+</BaseLayout>

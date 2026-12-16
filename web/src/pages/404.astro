@@ -1,0 +1,30 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+---
+
+<BaseLayout
+  title="Page not found: Pergamon"
+  description="The requested page could not be found on Pergamon."
+  currentPath="/404"
+  mainClass="band-paper doc-page"
+>
+  <div class="wrap-prose">
+    <a class="back-link" href="/">Back to Pergamon</a>
+
+    <article class="doc-prose">
+      <div>
+        <p class="mono">404</p>
+        <h1>Page not found</h1>
+      </div>
+      <p>The page you requested is not in this archive.</p>
+      <div style="display: flex; flex-wrap: wrap; gap: 16px;">
+        <a class="btn btn-primary" href="/">Return home</a>
+        <a class="btn btn-secondary" href="/plan">Plan your vault</a>
+      </div>
+    </article>
+  </div>
+
+  <script>
+    import '../scripts/site';
+  </script>
+</BaseLayout>
