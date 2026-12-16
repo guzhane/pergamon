@@ -6,6 +6,7 @@ members = [
     "crates/pergamon-server",
     "crates/pergamon-cli",
 ]
+exclude = ["apps/pergamon-imager/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

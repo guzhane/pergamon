@@ -1,0 +1,31 @@
+[package]
+name = "pergamon-imager"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+description = "Cross-platform desktop utility for creating, updating, and cloning bootable Pergamon USB vaults"
+default-run = "pergamon-imager"
+
+[lib]
+name = "pergamon_imager_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "pergamon-imager"
+path = "src/main.rs"
+
+[[bin]]
+name = "pergamon-imager-helper"
+path = "src/bin/pergamon-imager-helper.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+pergamon-core = { path = "../../../crates/pergamon-core" }
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+blake3 = "1.8"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "fs", "io-util", "time", "process"] }

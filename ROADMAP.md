@@ -532,7 +532,7 @@ Companion specifications: [docs/IMAGER.md](./docs/IMAGER.md) and [docs/LIVE_USB.
   - Legacy single-partition `ext4` `PERGAMON` sticks continue to mount and run unchanged.
   - Plugging an Option A stick into Windows 10/11 and macOS mounts `PERGAMON` natively (showing `README.txt` and `packs/`) and triggers zero *"Format this disk?"* prompts for `PERG-DATA`.
 
-### `[ ]` PGM-1002 — Scaffold `apps/pergamon-imager` (Tauri v2) & Native-Looking 3-Step Utility UI
+### `[x]` PGM-1002 — Scaffold `apps/pergamon-imager` (Tauri v2) & Native-Looking 3-Step Utility UI
 - **Priority**: `P0` · **Size**: `M` · **Depends on**: `PGM-606`
 - **Scope**: Create `apps/pergamon-imager/` using Tauri v2 linked against `crates/pergamon-core`, with a compact (~720×520) native-feeling desktop utility UI: OS-native titlebar, system fonts, OS light/dark theme adaptation, no web chrome/text-selection/browser context menus, and the 3-step wizard (*1. Choose Vault + Customize sheet → 2. Choose USB Drive → 3. Create & Verify*). Load the curated pack/map/language/Keeper catalog with live drive-fit validation and plain-English copy (no `.toml` or `/dev/sdb` exposed in the main flow).
 - **Acceptance Criteria**:

@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Pergamon Imager</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="top-bar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 9l9-5 9 5" />
+              <path d="M4 10h16" />
+              <path d="M6 10v8M12 10v8M18 10v8" />
+              <path d="M3 19h18" />
+            </svg>
+          </span>
+          <span class="brand-title">Pergamon Imager</span>
+        </div>
+
+        <nav class="stepper" aria-label="Setup steps">
+          <div class="step-pill active" data-step-pill="1">
+            <span class="step-num">1</span>
+            <span>Choose Vault</span>
+          </div>
+          <span class="step-sep" aria-hidden="true">·</span>
+          <div class="step-pill" data-step-pill="2">
+            <span class="step-num">2</span>
+            <span>Choose Drive</span>
+          </div>
+          <span class="step-sep" aria-hidden="true">·</span>
+          <div class="step-pill" data-step-pill="3">
+            <span class="step-num">3</span>
+            <span>Create &amp; Verify</span>
+          </div>
+        </nav>
+      </header>
+
+      <main class="main-stage">
+        <!-- STEP 1: CHOOSE VAULT -->
+        <section id="step-1" class="step-view active" aria-label="Choose Vault">
+          <div class="section-head">
+            <div>
+              <h1>Choose your vault size</h1>
+              <p class="muted">
+                Every preset builds a bootable USB drive with offline search, maps, and verified packs.
+              </p>
+            </div>
+            <button id="btn-customize" type="button" class="btn btn-secondary">
+              Customize…
+            </button>
+          </div>
+
+          <div id="preset-grid" class="preset-grid" role="radiogroup" aria-label="Vault presets">
+            <!-- Populated by app.js -->
+          </div>
+
+          <div class="summary-strip">
+            <div class="summary-meta">
+              <span id="summary-size-label" class="summary-strong">—</span>
+              <span id="summary-fit-badge" class="badge badge-ok">Fits drive</span>
+            </div>
+            <div class="vault-code-group">
+              <input
+                id="vault-code-input"
+                type="text"
+                class="text-input"
+                placeholder="Vault code (e.g. 256G-NA-EN-ALL)"
+                aria-label="Vault code or deep link"
+                spellcheck="false"
+                autocomplete="off"
+              />
+              <button id="btn-apply-code" type="button" class="btn btn-subtle">Apply</button>
+            </div>
+          </div>
+          <div id="vault-code-feedback" class="inline-feedback" aria-live="polite"></div>
+
+          <footer class="action-bar">
+            <div class="secondary-links">
+              <button id="btn-clone-stick" type="button" class="link-btn">
+                Clone existing stick
+              </button>
+              <span class="link-sep" aria-hidden="true">·</span>
+              <button id="btn-update-stick" type="button" class="link-btn">
+                Update existing stick
+              </button>
+            </div>
+            <button id="btn-step1-next" type="button" class="btn btn-primary">
+              Choose Drive →
+            </button>
+          </footer>
+        </section>
+
+        <!-- STEP 2: CHOOSE DRIVE -->
+        <section id="step-2" class="step-view" aria-label="Choose USB Drive">
+          <div class="section-head">
+            <div>
+              <h1>Choose your USB drive</h1>
+              <p class="muted">
+                Only removable USB drives are shown. Internal and system disks are always protected.
+              </p>
+            </div>
+            <button id="btn-refresh-drives" type="button" class="btn btn-secondary">
+              Refresh
+            </button>
+          </div>
+
+          <div id="drive-list" class="drive-list" role="listbox" aria-label="Removable USB drives">
+            <!-- Populated by app.js -->
+          </div>
+
+          <div id="capacity-banner" class="banner hidden" role="status">
+            <span id="capacity-banner-text"></span>
+          </div>
+
+          <footer class="action-bar">
+            <button id="btn-step2-back" type="button" class="btn btn-secondary">
+              ← Back
+            </button>
+            <button id="btn-step2-next" type="button" class="btn btn-primary" disabled>
+              Create Vault…
+            </button>
+          </footer>
+        </section>
+
+        <!-- STEP 3: CREATE & VERIFY -->
+        <section id="step-3" class="step-view" aria-label="Create and Verify Vault">
+          <div id="progress-panel" class="progress-panel">
+            <div class="section-head">
+              <div>
+                <h1 id="progress-title">Creating your Pergamon vault</h1>
+                <p id="progress-subtitle" class="muted">
+                  Packs stream directly to the USB drive and are verified before completion.
+                </p>
+              </div>
+              <label class="toggle-inline" title="Optional BitTorrent + WebSeed acceleration (off by default)">
+                <input id="toggle-p2p" type="checkbox" />
+                <span>Use P2P (BitTorrent)</span>
+              </label>
+            </div>
+
+            <ol class="phase-track" aria-label="Progress phases">
+              <li class="phase-item" data-phase="os_download">1. Boot system</li>
+              <li class="phase-item" data-phase="flashing">2. Flash USB</li>
+              <li class="phase-item" data-phase="packs">3. Download packs</li>
+              <li class="phase-item" data-phase="done">4. Ready</li>
+            </ol>
+
+            <div class="progress-card">
+              <div class="progress-row">
+                <span id="progress-item-name" class="progress-item">Waiting to start…</span>
+                <span id="progress-percent" class="progress-percent">0%</span>
+              </div>
+              <div id="progress-bar-track" class="progress-bar-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                <div id="progress-bar-fill" class="progress-bar-fill" style="width: 0%"></div>
+              </div>
+              <div class="progress-stats muted">
+                <span id="progress-bytes">0 B / 0 B</span>
+                <span id="progress-speed">—</span>
+                <span id="progress-eta">ETA —</span>
+              </div>
+              <div id="progress-error-banner" class="banner danger hidden" role="alert"></div>
+            </div>
+
+            <details class="details-disclosure">
+              <summary>Details</summary>
+              <div id="progress-log" class="details-log">Ready.</div>
+            </details>
+
+            <footer class="action-bar">
+              <button id="btn-cancel-op" type="button" class="btn btn-secondary">
+                Cancel
+              </button>
+              <button id="btn-pause-resume" type="button" class="btn btn-primary">
+                Pause
+              </button>
+            </footer>
+          </div>
+
+          <div id="done-panel" class="done-panel hidden">
+            <div class="done-icon" aria-hidden="true">✓</div>
+            <h1>Vault ready — Safe to eject</h1>
+            <p id="done-summary" class="muted">
+              Your bootable Pergamon USB vault has been created and verified.
+            </p>
+            <div class="boot-guide">
+              <strong>How to boot your vault</strong>
+              <ol>
+                <li>Safely eject the USB drive and plug it into any computer.</li>
+                <li>Turn on the computer and open the Boot Menu (F12, F2, Esc, or Option on Mac).</li>
+                <li>Select your USB drive to launch Pergamon offline.</li>
+              </ol>
+            </div>
+            <footer class="action-bar done-actions">
+              <button id="btn-start-over" type="button" class="btn btn-primary">
+                Create Another Vault
+              </button>
+            </footer>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- CUSTOMIZE MODAL SHEET -->
+    <div id="modal-customize" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="customize-title">
+      <div class="modal-sheet modal-large">
+        <div class="modal-header">
+          <h2 id="customize-title">Customize Vault</h2>
+          <button id="btn-close-customize" type="button" class="icon-btn" aria-label="Close">✕</button>
+        </div>
+
+        <div class="sheet-tabs" role="tablist">
+          <button type="button" class="tab-btn active" data-tab="regions" role="tab" aria-selected="true" aria-controls="tab-regions">Regions</button>
+          <button type="button" class="tab-btn" data-tab="languages" role="tab" aria-selected="false" aria-controls="tab-languages">Languages</button>
+          <button type="button" class="tab-btn" data-tab="packs" role="tab" aria-selected="false" aria-controls="tab-packs">Knowledge Packs</button>
+          <button type="button" class="tab-btn" data-tab="keeper" role="tab" aria-selected="false" aria-controls="tab-keeper">Keeper AI</button>
+        </div>
+
+        <div class="sheet-body">
+          <div id="tab-regions" class="tab-panel active" role="tabpanel"></div>
+          <div id="tab-languages" class="tab-panel" role="tabpanel"></div>
+          <div id="tab-packs" class="tab-panel" role="tabpanel"></div>
+          <div id="tab-keeper" class="tab-panel" role="tabpanel"></div>
+        </div>
+
+        <div class="modal-footer">
+          <div class="sheet-estimate">
+            <span id="sheet-size-summary">—</span>
+          </div>
+          <div class="modal-actions">
+            <button id="btn-reset-preset" type="button" class="btn btn-subtle">Reset to Preset</button>
+            <button id="btn-save-customize" type="button" class="btn btn-primary">Done</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- DESTRUCTIVE ERASE CONFIRMATION MODAL -->
+    <div id="modal-confirm" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+      <div class="modal-sheet modal-compact">
+        <div class="modal-header">
+          <h2 id="confirm-title">Erase USB drive?</h2>
+          <button id="btn-close-confirm" type="button" class="icon-btn" aria-label="Close">✕</button>
+        </div>
+        <div class="confirm-body">
+          <p>
+            All existing files on <strong id="confirm-drive-name">—</strong>
+            (<strong id="confirm-drive-size">—</strong>) will be permanently erased.
+          </p>
+          <p class="muted">
+            Your operating system will ask once for administrator permission to write the bootable Pergamon system.
+          </p>
+          <label class="toggle-inline confirm-p2p" title="Optional BitTorrent + WebSeed acceleration (off by default)">
+            <input id="toggle-p2p-confirm" type="checkbox" />
+            <span>Use peer-to-peer (BitTorrent) for faster pack downloads</span>
+          </label>
+        </div>
+        <div class="modal-footer">
+          <span></span>
+          <div class="modal-actions">
+            <button id="btn-cancel-confirm" type="button" class="btn btn-secondary">Cancel</button>
+            <button id="btn-confirm-erase" type="button" class="btn btn-danger">Erase &amp; Create Vault</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- SECONDARY ACTION MODAL (CLONE / UPDATE) -->
+    <div id="modal-secondary" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="secondary-title">
+      <div class="modal-sheet modal-compact">
+        <div class="modal-header">
+          <h2 id="secondary-title">Existing Stick</h2>
+          <button id="btn-close-secondary" type="button" class="icon-btn" aria-label="Close">✕</button>
+        </div>
+        <div id="secondary-body" class="confirm-body"></div>
+        <div class="modal-footer">
+          <span></span>
+          <div class="modal-actions">
+            <button id="btn-secondary-ok" type="button" class="btn btn-primary">Close</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script src="app.js"></script>
+  </body>
+</html>
