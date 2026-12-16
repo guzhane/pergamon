@@ -556,7 +556,7 @@ Companion specifications: [docs/IMAGER.md](./docs/IMAGER.md) and [docs/LIVE_USB.
   - Pausing, closing the Imager, or disconnecting Wi-Fi mid-download resumes cleanly from the `.part` offset on restart with zero corrupted bytes.
   - Corrupted or tampered downloads fail BLAKE3 verification, retry the next mirror, and never promote into `packs/`.
 
-### `[ ]` PGM-1005 — Optional Embedded BitTorrent + WebSeed P2P Accelerator
+### `[x]` PGM-1005 — Optional Embedded BitTorrent + WebSeed P2P Accelerator
 - **Priority**: `P1` · **Size**: `M` · **Depends on**: `PGM-1004`
 - **Scope**: Add an opt-in *"Use peer-to-peer (BitTorrent) for faster downloads"* toggle in the Imager backed by an embedded BitTorrent + HTTP WebSeed engine (evaluate pure-Rust `librqbit` vs. bundled `aria2c` sidecar). Default to HTTPS-only so corporate/school/hotel networks never block downloads; when P2P is enabled, combine peers with `archive.org`/CDN WebSeeds and verify final files with BLAKE3.
 - **Acceptance Criteria**:
