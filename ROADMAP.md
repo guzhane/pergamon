@@ -570,7 +570,7 @@ Companion specifications: [docs/IMAGER.md](./docs/IMAGER.md) and [docs/LIVE_USB.
   - Re-plugging an existing stick and adding one language pack downloads only that pack and leaves existing packs and `PERG-DATA` untouched.
   - Offline cloning duplicates a working stick onto a blank USB drive with networking disabled; the clone boots cleanly and generates a fresh `admin_token` on first boot.
 
-### `[ ]` PGM-1007 — Vault Code & `pergamon://` Deep-Link Handoff
+### `[x]` PGM-1007 — Vault Code & `pergamon://` Deep-Link Handoff
 - **Priority**: `P1` · **Size**: `S` · **Depends on**: `PGM-1002`
 - **Scope**: Define a compact, URL-safe **Vault Code** format (encoding drive tier, regions, languages, pack selections, and Keeper tier) and register the `pergamon://` URL scheme in the Tauri v2 Imager. Update `web/build-your-ark` (when ready for launch) so the primary CTA is *"Download Pergamon Imager"* + *"Open in Pergamon Imager"* (`pergamon://`) + copyable Vault Code, moving `vault-manifest.toml` and CLI commands into an *"Advanced / CLI"* disclosure.
 - **Acceptance Criteria**:
