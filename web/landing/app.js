@@ -1056,6 +1056,230 @@
     });
   }
 
+  /**
+   * Interactive Pack & Source Catalogue (#catalogue).
+   * Enhances static HTML with category tabs, media tier size preview,
+   * live multi-word filtering, and expand/collapse controls.
+   */
+  function initCatalogue() {
+    const section = document.getElementById('catalogue');
+    if (!section) return;
+
+    const tabs = Array.from(section.querySelectorAll('.catalogue-tab[data-tab]'));
+    const panels = Array.from(section.querySelectorAll('.catalogue-panel[data-panel]'));
+    const tierButtons = Array.from(section.querySelectorAll('.catalogue-tier[data-tier]'));
+    const tierGroup = document.getElementById('catalogue-tiers');
+    const searchInput = document.getElementById('catalogue-search');
+    const statusEl = document.getElementById('catalogue-status');
+    const toggleAllBtn = document.getElementById('catalogue-toggle-all');
+    const emptyEl = document.getElementById('catalogue-empty');
+    const clearSearchBtn = document.getElementById('catalogue-clear-search');
+    const pillars = Array.from(section.querySelectorAll('.catalogue-pillar'));
+    const sizedEls = Array.from(section.querySelectorAll('[data-size-diagrams]'));
+
+    const TIER_TOTALS = {
+      diagrams: '125.1 GB in Diagrams tier (231.8 GB +Photos · 473.0 GB +Video)',
+      standard: '231.8 GB in +Photos tier (125.1 GB Diagrams · 473.0 GB +Video)',
+      full: '473.0 GB in +Video tier (125.1 GB Diagrams · 231.8 GB +Photos)',
+    };
+
+    let activeTab = 'packs';
+    let activeTier = 'diagrams';
+
+    const updateToggleAllLabel = () => {
+      if (!toggleAllBtn) return;
+      const visiblePillars = pillars.filter((p) => !p.hidden);
+      const anyClosed = visiblePillars.some((p) => !p.open);
+      toggleAllBtn.textContent = anyClosed ? 'Expand all pillars' : 'Collapse all pillars';
+    };
+
+    const applyTier = (tier) => {
+      activeTier = tier;
+      const attr = `data-size-${tier}`;
+      sizedEls.forEach((el) => {
+        const val = el.getAttribute(attr);
+        if (val) el.textContent = val;
+      });
+      tierButtons.forEach((btn) => {
+        const isCurrent = btn.getAttribute('data-tier') === tier;
+        btn.classList.toggle('is-active', isCurrent);
+        btn.setAttribute('aria-pressed', String(isCurrent));
+      });
+    };
+
+    const applyFilterAndTabs = () => {
+      const rawQuery = (searchInput?.value || '').trim();
+      const terms = rawQuery ? rawQuery.toLowerCase().split(/\s+/).filter(Boolean) : [];
+      const isSearching = terms.length > 0;
+
+      const matchesItem = (el) => {
+        if (!isSearching) return true;
+        const haystack = `${el.getAttribute('data-search') || ''} ${el.textContent || ''}`.toLowerCase();
+        return terms.every((t) => haystack.includes(t));
+      };
+
+      let visibleCount = 0;
+      let broadened = false;
+
+      const evaluatePanel = (panel) => {
+        const panelKey = panel.getAttribute('data-panel');
+        let panelMatches = 0;
+
+        if (panelKey === 'packs') {
+          pillars.forEach((pillar) => {
+            const entries = Array.from(pillar.querySelectorAll('.catalogue-entry'));
+            let pillarMatches = 0;
+            entries.forEach((entry) => {
+              const ok = matchesItem(entry);
+              entry.hidden = !ok;
+              if (ok) pillarMatches += 1;
+            });
+            pillar.hidden = pillarMatches === 0;
+            if (isSearching && pillarMatches > 0) {
+              pillar.open = true;
+            }
+            panelMatches += pillarMatches;
+          });
+        } else {
+          const rows = Array.from(panel.querySelectorAll('.catalogue-row'));
+          rows.forEach((row) => {
+            const ok = matchesItem(row);
+            row.hidden = !ok;
+            if (ok) panelMatches += 1;
+          });
+        }
+
+        return panelMatches;
+      };
+
+      panels.forEach((panel) => {
+        const panelKey = panel.getAttribute('data-panel');
+        const panelEnabled = activeTab === 'all' || activeTab === panelKey;
+        if (!panelEnabled) {
+          panel.hidden = true;
+          return;
+        }
+        const panelMatches = evaluatePanel(panel);
+        panel.hidden = isSearching && panelMatches === 0;
+        visibleCount += panelMatches;
+      });
+
+      if (isSearching && visibleCount === 0 && activeTab !== 'all') {
+        panels.forEach((panel) => {
+          const panelMatches = evaluatePanel(panel);
+          panel.hidden = panelMatches === 0;
+          visibleCount += panelMatches;
+        });
+        if (visibleCount > 0) broadened = true;
+      }
+
+      if (emptyEl) {
+        emptyEl.hidden = !(isSearching && visibleCount === 0);
+      }
+
+      if (tierGroup) {
+        tierGroup.hidden = !broadened && (activeTab === 'maps' || activeTab === 'models');
+      }
+
+      if (toggleAllBtn) {
+        const packsPanel = section.querySelector('#panel-packs');
+        const showToggle = Boolean(packsPanel && !packsPanel.hidden && visibleCount > 0);
+        toggleAllBtn.hidden = !showToggle;
+        if (showToggle) updateToggleAllLabel();
+      }
+
+      if (statusEl) {
+        if (isSearching) {
+          const noun = visibleCount === 1 ? 'item' : 'items';
+          const scope = broadened ? ' across all categories' : '';
+          statusEl.textContent = `${visibleCount} ${noun} matching "${rawQuery}"${scope}`;
+        } else if (activeTab === 'packs') {
+          statusEl.textContent = `21 knowledge packs · ${TIER_TOTALS[activeTier]}`;
+        } else if (activeTab === 'maps') {
+          statusEl.textContent = '7 offline OpenStreetMap regions · 75.0 GB worldwide · ODbL-1.0';
+        } else if (activeTab === 'languages') {
+          statusEl.textContent = '8 languages · English base plus 7 localized core packs';
+        } else if (activeTab === 'models') {
+          statusEl.textContent = '8 Library Keeper tiers (Tier 0–4) plus 3 offline specialist models';
+        } else {
+          statusEl.textContent = `47 catalogue entries across packs, maps, languages, and Keeper AI · ${TIER_TOTALS[activeTier]}`;
+        }
+      }
+    };
+
+    const selectTab = (tabKey) => {
+      activeTab = tabKey;
+      tabs.forEach((tab) => {
+        const isCurrent = tab.getAttribute('data-tab') === tabKey;
+        tab.classList.toggle('is-active', isCurrent);
+        tab.setAttribute('aria-selected', String(isCurrent));
+      });
+      applyFilterAndTabs();
+    };
+
+    tabs.forEach((tab, index) => {
+      tab.addEventListener('click', () => {
+        selectTab(tab.getAttribute('data-tab') || 'packs');
+      });
+      tab.addEventListener('keydown', (e) => {
+        if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+        e.preventDefault();
+        const nextIdx = e.key === 'ArrowRight'
+          ? (index + 1) % tabs.length
+          : (index - 1 + tabs.length) % tabs.length;
+        tabs[nextIdx].focus();
+        selectTab(tabs[nextIdx].getAttribute('data-tab') || 'packs');
+      });
+    });
+
+    tierButtons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        applyTier(btn.getAttribute('data-tier') || 'diagrams');
+        applyFilterAndTabs();
+      });
+    });
+
+    if (searchInput) {
+      searchInput.addEventListener('input', () => {
+        if (!searchInput.value.trim()) {
+          pillars.forEach((p, idx) => {
+            p.open = idx === 0;
+          });
+        }
+        applyFilterAndTabs();
+      });
+    }
+
+    if (clearSearchBtn && searchInput) {
+      clearSearchBtn.addEventListener('click', () => {
+        searchInput.value = '';
+        pillars.forEach((p, idx) => {
+          p.open = idx === 0;
+        });
+        applyFilterAndTabs();
+        searchInput.focus();
+      });
+    }
+
+    if (toggleAllBtn) {
+      toggleAllBtn.addEventListener('click', () => {
+        const visiblePillars = pillars.filter((p) => !p.hidden);
+        const shouldOpen = visiblePillars.some((p) => !p.open);
+        visiblePillars.forEach((p) => {
+          p.open = shouldOpen;
+        });
+        updateToggleAllLabel();
+      });
+    }
+
+    pillars.forEach((p) => {
+      p.addEventListener('toggle', updateToggleAllLabel);
+    });
+
+    applyTier('diagrams');
+    selectTab('packs');
+  }
+
   const init = () => {
     initPergamonHillScene();
     initPillarArt();
@@ -1065,6 +1289,7 @@
     initMobileMenu();
     initActiveNav();
     initCopyButtons();
+    initCatalogue();
   };
 
   if (document.readyState === 'loading') {

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "catalog_version": "2026.12",
-  "description": "Curated Pergamon Build Your Ark catalog covering all 10 Civilization Pillars, regional OSM vector maps, multilingual packs, and Tier 0-4 offline Library Keeper GGUF models.",
+  "description": "Curated Pergamon Build Your Vault catalog covering all 10 Civilization Pillars, regional OSM vector maps, multilingual packs, and Tier 0-4 offline Library Keeper GGUF models.",
   "hardware_profiles": [
     {
       "id": "pi-zero-2w",
@@ -58,7 +58,7 @@
       "recommended_keeper_tier": 2,
       "recommended_model_id": "qwen2.5-1.5b",
       "is_pi": true,
-      "summary": "Balanced household Ark. Supports multi-passage RAG and reliable citations with Tier 2 Compact Keeper."
+      "summary": "Balanced household Vault. Supports multi-passage RAG and reliable citations with Tier 2 Compact Keeper."
     },
     {
       "id": "pi-5",
@@ -122,7 +122,7 @@
     {
       "gb": 64,
       "label": "64 GB",
-      "tag": "Pocket Ark",
+      "tag": "Pocket Vault",
       "headroom_gb": 6,
       "recommended_preset": "essential-64",
       "description": "Fits on a single microSD card or rugged thumb drive. Essential survival manuals, medical guides, Simple Wikipedia, and world map."
@@ -749,7 +749,7 @@
         {
           "id": "wikipedia-simple",
           "title": "Simple English Wikipedia & Pocket Reference",
-          "sources": "Simple English Wikipedia distilled for rapid reading, youth education, and 64 GB Pocket Arks",
+          "sources": "Simple English Wikipedia distilled for rapid reading, youth education, and 64 GB Pocket Vaults",
           "license": "CC-BY-SA-4.0",
           "essential": true,
           "filename": "wikipedia-simple.perg",
