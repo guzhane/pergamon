@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Pergamon</vendor>
+  <vendor_url>https://pergamon.org</vendor_url>
+
+  <action id="org.pergamon.imager.flash">
+    <description>Flash a removable USB drive with Pergamon Live OS</description>
+    <message>Authentication is required to write the Pergamon Live OS image to a removable USB drive.</message>
+    <icon_name>drive-removable-media-usb</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/pergamon-imager-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">false</annotate>
+  </action>
+
+  <action id="org.pergamon.imager.flash.usr-bin">
+    <description>Flash a removable USB drive with Pergamon Live OS</description>
+    <message>Authentication is required to write the Pergamon Live OS image to a removable USB drive.</message>
+    <icon_name>drive-removable-media-usb</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/pergamon-imager-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">false</annotate>
+  </action>
+</policyconfig>

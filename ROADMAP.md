@@ -540,7 +540,7 @@ Companion specifications: [docs/IMAGER.md](./docs/IMAGER.md) and [docs/LIVE_USB.
   - Users can select 256 GB / 512 GB / 1 TB presets or open the *Customize* sheet to toggle regions, languages, knowledge packs, and Keeper tier with live size & headroom updates.
   - Verified catalog loading falls back cleanly to an embedded catalog when offline.
 
-### `[ ]` PGM-1003 — Cross-Platform Removable Drive Discovery & Privileged Flash Helper
+### `[x]` PGM-1003 — Cross-Platform Removable Drive Discovery & Privileged Flash Helper
 - **Priority**: `P0` · **Size**: `L` · **Depends on**: `PGM-1001`, `PGM-1002`
 - **Scope**: Implement removable USB drive enumeration (model name, capacity, bus/interface, mount point) that strictly filters out internal/boot/system disks, plus a minimal privileged helper (`pergamon-imager-helper`) invoked via UAC (Windows), Authorization Services / admin prompt (macOS), or `pkexec` (Linux). The helper unmounts the target USB stick, writes `pergamon-live.img.zst` (Partitions 1–3) after verifying its BLAKE3 + Ed25519 signature, writes the Option A GPT entries for `PERGAMON` and unformatted `PERG-DATA`, formats `PERGAMON` as `exFAT`, and hands the mounted path back to the unprivileged Imager.
 - **Acceptance Criteria**:
