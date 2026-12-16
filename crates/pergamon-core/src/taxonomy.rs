@@ -784,15 +784,11 @@ pub const CIVILIZATION_PILLARS: &[Pillar] = &[
                     "posix",
                     "filesystem",
                     "syscall",
-                    "process",
-                    "thread",
                     "scheduler",
-                    "shell",
                     "bash",
                     "daemon",
                     "bootloader",
                     "firmware",
-                    "operating",
                 ],
             },
             Subtopic {
@@ -807,9 +803,6 @@ pub const CIVILIZATION_PILLARS: &[Pillar] = &[
                     "bytecode",
                     "linker",
                     "assembler",
-                    "assembly",
-                    "rust",
-                    "python",
                     "algorithm",
                     "algorithms",
                     "programming",
@@ -820,8 +813,8 @@ pub const CIVILIZATION_PILLARS: &[Pillar] = &[
                 slug: "computing/networking",
                 title: "Networking & Protocols",
                 keywords: &[
-                    "tcp", "udp", "ip", "http", "dns", "tls", "ethernet", "router", "packet",
-                    "packets", "socket", "rfc", "protocol", "mesh", "subnet",
+                    "tcp", "udp", "ip", "http", "dns", "tls", "ethernet", "router", "rfc",
+                    "protocol", "subnet",
                 ],
             },
             Subtopic {
@@ -833,11 +826,8 @@ pub const CIVILIZATION_PILLARS: &[Pillar] = &[
                     "risc",
                     "riscv",
                     "risc-v",
-                    "arm",
                     "microcontroller",
                     "fpga",
-                    "register",
-                    "registers",
                     "uart",
                     "spi",
                     "i2c",
@@ -1135,12 +1125,44 @@ pub fn is_valid_taxon(slug: &str) -> bool {
     })
 }
 
+/// Extracts unique valid top-level pillar slugs from a list of taxonomy slugs
+/// (e.g. `["culture", "culture/literature"]` -> `["culture"]`).
+#[must_use]
+pub fn extract_pillar_slugs(taxa: &[String]) -> Vec<&'static str> {
+    let mut pillars = Vec::new();
+    for taxon in taxa {
+        let root = taxon.split('/').next().unwrap_or(taxon.as_str());
+        if let Some(pillar) = find_pillar(root)
+            && !pillars.contains(&pillar.slug)
+        {
+            pillars.push(pillar.slug);
+        }
+    }
+    pillars
+}
+
 /// Classifies a document into up to 3 matching subtopics plus their parent pillar slugs.
 ///
 /// Uses whole-word case-insensitive keyword scoring where `title` and `hints`
 /// are weighted higher than `plain_text`. Output order is deterministic.
 #[must_use]
 pub fn classify_taxonomy(title: &str, hints: &[&str], plain_text: &str) -> Vec<String> {
+    classify_taxonomy_scoped(title, hints, plain_text, None)
+}
+
+/// Classifies a document into up to 3 matching subtopics plus their parent pillar slugs,
+/// optionally restricted to subtopics belonging to `allowed_pillars`.
+///
+/// Passing `Some(&["culture"])` ensures a pack explicitly declared under Pillar 8
+/// only auto-classifies into `culture/*` subtopics and never leaks into unrelated
+/// pillars due to incidental body-text keywords.
+#[must_use]
+pub fn classify_taxonomy_scoped(
+    title: &str,
+    hints: &[&str],
+    plain_text: &str,
+    allowed_pillars: Option<&[&str]>,
+) -> Vec<String> {
     const TITLE_WEIGHT: u32 = 6;
     const HINT_WEIGHT: u32 = 4;
     const BODY_WEIGHT: u32 = 1;
@@ -1158,6 +1180,12 @@ pub fn classify_taxonomy(title: &str, hints: &[&str], plain_text: &str) -> Vec<S
 
     let mut scored: Vec<(&'static str, &'static str, u32)> = Vec::new();
     for pillar in CIVILIZATION_PILLARS {
+        if let Some(allowed) = allowed_pillars
+            && !allowed.is_empty()
+            && !allowed.contains(&pillar.slug)
+        {
+            continue;
+        }
         for subtopic in pillar.subtopics {
             let mut score = 0u32;
             for &kw in subtopic.keywords {
@@ -1368,5 +1396,26 @@ mod tests {
         );
         assert!(dental.contains(&"medicine".to_string()), "{dental:?}");
         assert!(is_valid_taxon("medicine/dentistry"));
+    }
+
+    #[test]
+    fn classify_scoped_stays_within_declared_pillars_and_avoids_generic_computing_false_positives() {
+        let novel_body = "He raised his arm as the rusty packet ship crossed the assembly of shells and threads.";
+        let unscoped = classify_taxonomy("Twenty Thousand Leagues Under the Sea", &[], novel_body);
+        assert!(
+            !unscoped.iter().any(|t| t.starts_with("computing")),
+            "generic novel words must not trigger computing: {unscoped:?}"
+        );
+
+        let scoped = classify_taxonomy_scoped(
+            "Emergency Tourniquet and Wound Care",
+            &["trauma"],
+            "Apply a tourniquet above the bleeding wound and read classic poetry.",
+            Some(&["culture"]),
+        );
+        assert!(
+            scoped.iter().all(|t| t == "culture" || t.starts_with("culture/")),
+            "scoped classification must stay inside declared pillars: {scoped:?}"
+        );
     }
 }

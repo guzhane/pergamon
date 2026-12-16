@@ -197,8 +197,14 @@ fn process_epub(
 
     let book_slug = unique_slug(&slugify(&title), seen_slugs);
 
-    let mut taxonomy_hints: Vec<&str> = opf.subjects.iter().map(String::as_str).collect();
-    taxonomy_hints.push("literature");
+    let opf_subjects = (!opf.subjects.is_empty()).then(|| opf.subjects.join("; "));
+    let book_taxonomy = classify_gutenberg_culture_taxonomy(
+        &title,
+        None,
+        opf_subjects.as_deref(),
+        None,
+        &options.default_taxonomy,
+    );
 
     let cover_asset_path = ingest_epub_cover(
         &mut archive,
@@ -336,7 +342,7 @@ fn process_epub(
             seen_slugs,
         );
 
-        let chapter_doc = make_html_document_with_media_tier(
+        let mut chapter_doc = make_html_document_with_media_tier(
             chapter_slug.clone(),
             Some(book_slug.clone()),
             DocType::Chapter,
@@ -346,11 +352,12 @@ fn process_epub(
             opf.published_year,
             language.clone(),
             &rewritten_html,
-            &taxonomy_hints,
+            &[],
             &options.default_taxonomy,
             None,
             options.media_tier,
         );
+        chapter_doc.taxonomy = book_taxonomy.clone();
 
         toc_entries.push(TocEntry {
             level: 1,
@@ -383,11 +390,12 @@ fn process_epub(
         opf.published_year,
         language,
         &book_html,
-        &taxonomy_hints,
+        &[],
         &options.default_taxonomy,
         None,
         options.media_tier,
     );
+    book_doc.taxonomy = book_taxonomy;
     // Book index pages list child chapters via the reader's Chapters sidebar (/read/{pack}/{slug}),
     // not in-page `#` anchors.
     book_doc.toc_json = None;
@@ -494,26 +502,172 @@ fn process_standalone_html(
         extract_html_meta_content(&raw_html, &["dc.date", "dcterms.created", "date"])
             .and_then(|d| parse_year(&d));
 
+    let subjects = extract_html_meta_content(&raw_html, &["keywords", "dc.subject"]);
+    let locc = extract_html_meta_content(&raw_html, &["gutenberg.locc"]);
+    let bookshelves = extract_html_meta_content(&raw_html, &["gutenberg.bookshelves"]);
+
     let book_slug = unique_slug(&slugify(&title), seen_slugs);
-    let doc = make_html_document_with_media_tier(
+    let mut doc = make_html_document_with_media_tier(
         book_slug,
         None,
         DocType::Book,
-        title,
+        title.clone(),
         None,
         author,
         published_year,
         language,
         &raw_html,
-        &["literature"],
+        &[],
         &options.default_taxonomy,
         None,
         options.media_tier,
+    );
+    // Replace noisy body-text classification with deterministic Pillar 8 (`culture`)
+    // subtopics derived from Project Gutenberg catalog metadata (LoCC, Subjects, Bookshelves)
+    // and title, keeping Gutenberg strictly inside Pillar 8.
+    doc.taxonomy = classify_gutenberg_culture_taxonomy(
+        &title,
+        locc.as_deref(),
+        subjects.as_deref(),
+        bookshelves.as_deref(),
+        &options.default_taxonomy,
     );
 
     writer.add_document(doc);
     *docs_emitted += 1;
     Ok(())
+}
+
+/// Maps Project Gutenberg catalog metadata (`LoCC`, `Subjects`, `Bookshelves`) and `title`
+/// to Pillar 8 (`culture`) subtopics without leaking into unrelated survival/technical pillars.
+fn classify_gutenberg_culture_taxonomy(
+    title: &str,
+    locc: Option<&str>,
+    subjects: Option<&str>,
+    bookshelves: Option<&str>,
+    default_taxonomy: &[String],
+) -> Vec<String> {
+    let mut taxa = Vec::new();
+    let mut push = |slug: &str| {
+        if !taxa.iter().any(|t: &String| t == slug) {
+            taxa.push(slug.to_string());
+        }
+    };
+
+    // Preserve any explicit non-subtopic or explicit Pillar 8 defaults.
+    for t in default_taxonomy {
+        if t == "culture" || t.starts_with("culture/") {
+            push(t);
+        }
+    }
+    push("culture");
+
+    let mut subtopics: Vec<&'static str> = Vec::new();
+    let mut push_sub = |slug: &'static str| {
+        if !subtopics.contains(&slug) {
+            subtopics.push(slug);
+        }
+    };
+
+    let subj_lower = subjects.unwrap_or("").to_ascii_lowercase();
+    let shelf_lower = bookshelves.unwrap_or("").to_ascii_lowercase();
+    let title_lower = title.to_ascii_lowercase();
+    let meta_combined = format!("{subj_lower} {shelf_lower} {title_lower}");
+
+    if let Some(locc_raw) = locc {
+        for raw_code in locc_raw.split(';') {
+            let code = raw_code.trim().to_ascii_uppercase();
+            if code.is_empty() {
+                continue;
+            }
+            let prefix2: String = code.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+            match prefix2.as_str() {
+                "D" | "DA" | "DB" | "DC" | "DD" | "DE" | "DF" | "DG" | "DH" | "DJ" | "DK"
+                | "DL" | "DP" | "DQ" | "DR" | "DS" | "DT" | "DU" | "DX" | "E" | "F" | "C"
+                | "CB" | "CC" | "CD" | "CE" | "CJ" | "CN" | "CR" | "CS" | "CT" => {
+                    push_sub("culture/history");
+                }
+                "K" | "KA" | "KB" | "KD" | "KE" | "KF" | "KG" | "KH" | "KJ" | "KK" | "KL"
+                | "KM" | "KN" | "KP" | "KQ" | "KR" | "KS" | "KT" | "KU" | "KV" | "KW" | "KZ"
+                | "J" | "JA" | "JC" | "JF" | "JJ" | "JK" | "JL" | "JN" | "JQ" | "JS" | "JV"
+                | "JX" | "JZ" => {
+                    push_sub("culture/law");
+                }
+                "B" | "BC" | "BD" | "BF" | "BH" | "BJ" | "BL" | "BM" | "BP" | "BQ" | "BR"
+                | "BS" | "BT" | "BV" | "BX" => {
+                    push_sub("culture/philosophy");
+                }
+                "M" | "ML" | "MT" => {
+                    push_sub("culture/music");
+                }
+                "P" | "PA" | "PB" | "PC" | "PD" | "PE" | "PF" | "PG" | "PH" | "PJ" | "PK"
+                | "PL" | "PM" => {
+                    if meta_combined.contains("dictionar")
+                        || meta_combined.contains("grammar")
+                        || meta_combined.contains("linguist")
+                        || meta_combined.contains("vocabulary")
+                        || meta_combined.contains("lexicon")
+                        || meta_combined.contains("glossary")
+                        || meta_combined.contains("etymology")
+                        || meta_combined.contains("phonetic")
+                        || meta_combined.contains("language")
+                    {
+                        push_sub("culture/languages");
+                    } else {
+                        push_sub("culture/literature");
+                    }
+                }
+                "PN" | "PQ" | "PR" | "PS" | "PT" | "PZ" => {
+                    push_sub("culture/literature");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Refine/supplement from explicit catalog Subjects & Bookshelves.
+    let meta_only = format!("{subj_lower} {shelf_lower}");
+    if meta_only.contains("history") || meta_only.contains("historical") {
+        push_sub("culture/history");
+    }
+    if meta_only.contains("law & criminology")
+        || meta_only.contains("united states law")
+        || meta_only.contains("constitution")
+        || meta_only.contains("statute")
+        || meta_only.contains("jurisprudence")
+    {
+        push_sub("culture/law");
+    }
+    if meta_only.contains("philosophy") || meta_only.contains("ethics") {
+        push_sub("culture/philosophy");
+    }
+    if meta_only.contains("music") || meta_only.contains("opera") || meta_only.contains("symphon") {
+        push_sub("culture/music");
+    }
+    if meta_only.contains("dictionar")
+        || meta_only.contains("grammar")
+        || meta_only.contains("linguist")
+        || meta_only.contains("language")
+    {
+        push_sub("culture/languages");
+    }
+    if meta_only.contains("fiction")
+        || meta_only.contains("novel")
+        || meta_only.contains("poetry")
+        || meta_only.contains("drama")
+        || meta_only.contains("literature")
+    {
+        push_sub("culture/literature");
+    }
+
+    drop(push_sub);
+    if subtopics.is_empty() {
+        subtopics.push("culture/literature");
+    }
+    for sub in subtopics.into_iter().take(3) {
+        push(sub);
+    }
+    taxa
 }
 
 fn find_opf_path(archive: &mut ZipArchive<File>) -> Result<String> {
@@ -1585,5 +1739,29 @@ mod tests {
             matches!(err, PergamonError::InvalidPack(_)),
             "expected InvalidPack, got {err:?}"
         );
+    }
+
+    #[test]
+    fn gutenberg_culture_taxonomy_uses_locc_and_never_leaks_pillars() {
+        let constitution = classify_gutenberg_culture_taxonomy(
+            "The United States Constitution",
+            Some("JK; KF"),
+            Some("United States. Constitution"),
+            Some("United States Law; Category: History - American; Category: Law & Criminology"),
+            &["culture".to_string()],
+        );
+        assert!(constitution.contains(&"culture".to_string()));
+        assert!(constitution.contains(&"culture/law".to_string()));
+        assert!(constitution.contains(&"culture/history".to_string()));
+        assert!(constitution.iter().all(|t| t == "culture" || t.starts_with("culture/")));
+
+        let novel = classify_gutenberg_culture_taxonomy(
+            "A Apple Pie",
+            Some("PZ"),
+            Some("Children's stories"),
+            Some("Category: Children & Young Adult Reading"),
+            &["culture".to_string()],
+        );
+        assert_eq!(novel, vec!["culture".to_string(), "culture/literature".to_string()]);
     }
 }

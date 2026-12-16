@@ -3524,7 +3524,7 @@ def run_part_6(ctx: PipelineContext) -> None:
             description="Classic literature, philosophy, history, law, and science from Project Gutenberg.",
             source_url="https://www.gutenberg.org/",
             license_id="Public Domain",
-            taxonomies=["culture", "culture/literature", "culture/history", "culture/philosophy"],
+            taxonomies=["culture"],
         )
         return
 
@@ -3570,7 +3570,7 @@ def run_part_6(ctx: PipelineContext) -> None:
                     description="Classic world literature, philosophy, history, constitutions, and foundational science.",
                     source_url="https://www.gutenberg.org/",
                     license_id="Public Domain",
-                    taxonomies=["culture", "culture/literature", "culture/history", "culture/philosophy"],
+                    taxonomies=["culture"],
                 )
             shutil.rmtree(work / f"batch_{vol:02d}", ignore_errors=True)
 
@@ -3645,6 +3645,8 @@ def _load_gutenberg_catalog(gz_path: Path) -> dict[int, dict[str, str]]:
             issued = (row.get("Issued") or "")[:4]
             lang = (row.get("Language") or "en").split(";")[0].strip() or "en"
             subjects = (row.get("Subjects") or "").strip()
+            locc = (row.get("LoCC") or "").strip()
+            bookshelves = (row.get("Bookshelves") or "").strip()
             cat[int(tid)] = {
                 "type": (row.get("Type") or "Text").strip(),
                 "title": title,
@@ -3652,6 +3654,8 @@ def _load_gutenberg_catalog(gz_path: Path) -> dict[int, dict[str, str]]:
                 "year": issued if issued.isdigit() else "",
                 "lang": lang,
                 "subjects": subjects,
+                "locc": locc,
+                "bookshelves": bookshelves,
             }
     return cat
 
@@ -3687,6 +3691,8 @@ def _gutenberg_txt_to_html(
     year = (meta or {}).get("year") or ""
     lang = (meta or {}).get("lang") or "en"
     subjects = (meta or {}).get("subjects") or ""
+    locc = (meta or {}).get("locc") or ""
+    bookshelves = (meta or {}).get("bookshelves") or ""
 
     paragraphs = re.split(r"\n\s*\n", text)
     html_paras: list[str] = []
@@ -3705,12 +3711,18 @@ def _gutenberg_txt_to_html(
 
     year_meta = f'<meta name="dc.date" content="{html.escape(year)}">' if year else ""
     subj_meta = f'<meta name="keywords" content="{html.escape(subjects)}">' if subjects else ""
+    locc_meta = f'<meta name="gutenberg.locc" content="{html.escape(locc)}">' if locc else ""
+    shelf_meta = (
+        f'<meta name="gutenberg.bookshelves" content="{html.escape(bookshelves)}">'
+        if bookshelves
+        else ""
+    )
     return (
         f'<!DOCTYPE html>\n<html lang="{html.escape(lang)}">\n<head>\n'
         f'<meta charset="utf-8">\n<title>{html.escape(title)}</title>\n'
         f'<meta name="author" content="{html.escape(author)}">\n'
         f'<meta name="dc.language" content="{html.escape(lang)}">\n'
-        f"{year_meta}\n{subj_meta}\n</head>\n<body>\n"
+        f"{year_meta}\n{subj_meta}\n{locc_meta}\n{shelf_meta}\n</head>\n<body>\n"
         f"<h1>{html.escape(title)}</h1>\n"
         + "\n".join(html_paras)
         + "\n</body>\n</html>\n"
