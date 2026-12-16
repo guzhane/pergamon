@@ -187,6 +187,8 @@
   function getPalette() {
     var eink = document.body.classList.contains("theme-eink");
     var dark = document.body.classList.contains("theme-dark");
+    var white = document.body.classList.contains("theme-white");
+    var archival = document.body.classList.contains("theme-light");
     if (eink) {
       return {
         mode: "eink",
@@ -246,15 +248,47 @@
         hillExag: 0.45,
         text: "#EDE8DF",
         textMuted: "#A8A095",
-        halo: "rgba(20,22,24,0.88)",
-        pin: "#D68A3E",
-        pinSelected: "#F4EDE2"
+        halo: "rgba(17,22,20,0.88)",
+        pin: "#A8C4B6",
+        pinSelected: "#F5F1E8"
+      };
+    }
+    if (white) {
+      return {
+        mode: "white",
+        bg: "#F7F7F5",
+        earth: "#FFFFFF",
+        forest: "#DDEAE2",
+        park: "#E4EFE8",
+        urban: "#F2F1ED",
+        water: "#C6DCEB",
+        waterLine: "#6C97B3",
+        building: "#ECEAE4",
+        buildingLine: "#D0CCC2",
+        boundary: "#7D786E",
+        highway: "#C97D2E",
+        majorRoad: "#DDA85E",
+        minorRoad: "#FFFFFF",
+        path: "#8B7458",
+        roadCasing: "#C8C4BA",
+        contourMinor: "rgba(95,88,76,0.28)",
+        contourIndex: "rgba(62,58,50,0.62)",
+        contourText: "#524D44",
+        hillShadow: "#3B423D",
+        hillHighlight: "#FFFFFF",
+        hillAccent: "#6E685D",
+        hillExag: 0.38,
+        text: "#161512",
+        textMuted: "#524D44",
+        halo: "rgba(255,255,255,0.92)",
+        pin: "#19382C",
+        pinSelected: "#161512"
       };
     }
     return {
-      mode: "light",
-      bg: "#EFEAE0",
-      earth: "#F5F1E6",
+      mode: archival ? "light" : "forest",
+      bg: archival ? "#EFEAE0" : "#EFEADE",
+      earth: archival ? "#F5F1E6" : "#F5F1E8",
       forest: "#D6E3CA",
       park: "#DCE8D1",
       urban: "#EAE4D8",
@@ -275,11 +309,11 @@
       hillHighlight: "#FFFDF7",
       hillAccent: "#8B7458",
       hillExag: 0.42,
-      text: "#241F1B",
-      textMuted: "#5E544A",
-      halo: "rgba(255,253,248,0.9)",
-      pin: "#8B4513",
-      pinSelected: "#1E1B18"
+      text: "#161512",
+      textMuted: "#524D44",
+      halo: "rgba(245,241,232,0.9)",
+      pin: archival ? "#9A3B26" : "#19382C",
+      pinSelected: "#161512"
     };
   }
 

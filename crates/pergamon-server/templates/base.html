@@ -74,8 +74,10 @@
             <hr class="dropdown-divider">
             <div class="dropdown-label">Reading Theme</div>
             <div class="theme-row" role="group" aria-label="Theme">
+              <a class="theme-opt{% if theme.as_str() == "forest" %} is-active{% endif %}" href="/theme?mode=forest"{% if theme.as_str() == "forest" %} aria-current="true"{% endif %}>Forest</a>
+              <a class="theme-opt{% if theme.as_str() == "white" %} is-active{% endif %}" href="/theme?mode=white"{% if theme.as_str() == "white" %} aria-current="true"{% endif %}>White</a>
+              <a class="theme-opt{% if theme.as_str() == "dark" %} is-active{% endif %}" href="/theme?mode=dark"{% if theme.as_str() == "dark" %} aria-current="true"{% endif %}>Dark</a>
               <a class="theme-opt{% if theme.as_str() == "light" %} is-active{% endif %}" href="/theme?mode=light"{% if theme.as_str() == "light" %} aria-current="true"{% endif %}>Archival</a>
-              <a class="theme-opt{% if theme.as_str() == "dark" %} is-active{% endif %}" href="/theme?mode=dark"{% if theme.as_str() == "dark" %} aria-current="true"{% endif %}>Night</a>
               <a class="theme-opt{% if theme.as_str() == "eink" %} is-active{% endif %}" href="/theme?mode=eink"{% if theme.as_str() == "eink" %} aria-current="true"{% endif %}>E-Ink</a>
             </div>
           </div>

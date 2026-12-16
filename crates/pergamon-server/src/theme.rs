@@ -1,7 +1,7 @@
 //! Theme selection for the Pergamon web UI.
 //!
 //! Theme switching is zero-JavaScript: the header links point at
-//! `GET /theme?mode=<light|dark|eink>`, which responds with
+//! `GET /theme?mode=<forest|white|dark|light|eink>`, which responds with
 //! [`Theme::set_cookie_header_value`] and redirects back. Every later request
 //! carries the choice in the `pergamon_theme` cookie, parsed by
 //! [`Theme::from_cookie_header`].
@@ -35,14 +35,18 @@ pub const MANROPE_700_WOFF2: &[u8] = include_bytes!("../static/fonts/manrope-700
 /// One year, in seconds.
 const COOKIE_MAX_AGE_SECS: u64 = 31_536_000;
 
-/// The three supported reading themes.
+/// The supported reading themes.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum Theme {
-    /// Archival Light: warm paper and ink. Default.
+    /// Forest (Landing Aesthetic): rag paper, vellum, gall ink, and deep oxide forest chrome. Default.
     #[default]
-    Light,
-    /// Night Study Dark: warm charcoal and parchment ink.
+    Forest,
+    /// White: pure bright white ground with gall ink and oxide forest accent.
+    White,
+    /// Dark: deep forest-charcoal ground with rag-paper ink.
     Dark,
+    /// Archival Light: warm paper and terracotta ink.
+    Light,
     /// E-Ink High Contrast: pure black on white, no transitions, shadows or gradients.
     Eink,
 }
@@ -51,8 +55,10 @@ impl Theme {
     /// CSS class placed on `<body>`; matches the selectors in `archival.css`.
     pub fn css_class(&self) -> &'static str {
         match self {
-            Theme::Light => "theme-light",
+            Theme::Forest => "theme-forest",
+            Theme::White => "theme-white",
             Theme::Dark => "theme-dark",
+            Theme::Light => "theme-light",
             Theme::Eink => "theme-eink",
         }
     }
@@ -60,18 +66,22 @@ impl Theme {
     /// Short mode name used in URLs and cookie values.
     pub fn as_str(&self) -> &'static str {
         match self {
-            Theme::Light => "light",
+            Theme::Forest => "forest",
+            Theme::White => "white",
             Theme::Dark => "dark",
+            Theme::Light => "light",
             Theme::Eink => "eink",
         }
     }
 
-    /// Parses a mode name (`light`, `dark`, `eink`). Case-insensitive, surrounding
-    /// whitespace ignored. Returns `None` for anything else.
+    /// Parses a mode name (`forest`, `white`, `dark`, `light`, `eink`). Case-insensitive,
+    /// surrounding whitespace ignored. Returns `None` for anything else.
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "light" => Some(Theme::Light),
+            "forest" => Some(Theme::Forest),
+            "white" => Some(Theme::White),
             "dark" => Some(Theme::Dark),
+            "light" | "archival" => Some(Theme::Light),
             "eink" => Some(Theme::Eink),
             _ => None,
         }
@@ -82,7 +92,7 @@ impl Theme {
     /// Tolerates missing headers, other cookies, extra whitespace and quoted
     /// values. If several `pergamon_theme` cookies are present, the first one
     /// with a recognised value wins. Anything unrecognised falls back to
-    /// [`Theme::default`] (`Light`).
+    /// [`Theme::default`] (`Forest`).
     pub fn from_cookie_header(header: Option<&str>) -> Self {
         header
             .into_iter()
@@ -107,20 +117,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_cookie_header_defaults_to_light() {
-        assert_eq!(Theme::from_cookie_header(None), Theme::Light);
+    fn missing_cookie_header_defaults_to_forest() {
+        assert_eq!(Theme::from_cookie_header(None), Theme::Forest);
     }
 
     #[test]
-    fn empty_cookie_header_defaults_to_light() {
-        assert_eq!(Theme::from_cookie_header(Some("")), Theme::Light);
+    fn empty_cookie_header_defaults_to_forest() {
+        assert_eq!(Theme::from_cookie_header(Some("")), Theme::Forest);
     }
 
     #[test]
-    fn unrelated_cookies_default_to_light() {
+    fn unrelated_cookies_default_to_forest() {
         assert_eq!(
             Theme::from_cookie_header(Some("session=abc; other=dark")),
-            Theme::Light
+            Theme::Forest
         );
     }
 
@@ -157,14 +167,14 @@ mod tests {
     }
 
     #[test]
-    fn unknown_value_defaults_to_light() {
+    fn unknown_value_defaults_to_forest() {
         assert_eq!(
             Theme::from_cookie_header(Some("pergamon_theme=neon")),
-            Theme::Light
+            Theme::Forest
         );
         assert_eq!(
             Theme::from_cookie_header(Some("pergamon_theme=")),
-            Theme::Light
+            Theme::Forest
         );
     }
 
@@ -172,7 +182,7 @@ mod tests {
     fn similarly_named_cookie_is_ignored() {
         assert_eq!(
             Theme::from_cookie_header(Some("xpergamon_theme=dark; pergamon_theme_old=eink")),
-            Theme::Light
+            Theme::Forest
         );
     }
 
@@ -190,7 +200,10 @@ mod tests {
 
     #[test]
     fn parse_accepts_known_modes_only() {
+        assert_eq!(Theme::parse("forest"), Some(Theme::Forest));
+        assert_eq!(Theme::parse("WHITE"), Some(Theme::White));
         assert_eq!(Theme::parse("light"), Some(Theme::Light));
+        assert_eq!(Theme::parse("archival"), Some(Theme::Light));
         assert_eq!(Theme::parse("DARK"), Some(Theme::Dark));
         assert_eq!(Theme::parse(" eink "), Some(Theme::Eink));
         assert_eq!(Theme::parse("sepia"), None);
@@ -198,15 +211,19 @@ mod tests {
     }
 
     #[test]
-    fn default_is_light() {
-        assert_eq!(Theme::default(), Theme::Light);
+    fn default_is_forest() {
+        assert_eq!(Theme::default(), Theme::Forest);
     }
 
     #[test]
     fn css_class_and_as_str_mapping() {
+        assert_eq!(Theme::Forest.css_class(), "theme-forest");
+        assert_eq!(Theme::White.css_class(), "theme-white");
         assert_eq!(Theme::Light.css_class(), "theme-light");
         assert_eq!(Theme::Dark.css_class(), "theme-dark");
         assert_eq!(Theme::Eink.css_class(), "theme-eink");
+        assert_eq!(Theme::Forest.as_str(), "forest");
+        assert_eq!(Theme::White.as_str(), "white");
         assert_eq!(Theme::Light.as_str(), "light");
         assert_eq!(Theme::Dark.as_str(), "dark");
         assert_eq!(Theme::Eink.as_str(), "eink");
@@ -214,6 +231,14 @@ mod tests {
 
     #[test]
     fn set_cookie_header_value_format() {
+        assert_eq!(
+            Theme::Forest.set_cookie_header_value(),
+            "pergamon_theme=forest; Path=/; Max-Age=31536000; SameSite=Lax"
+        );
+        assert_eq!(
+            Theme::White.set_cookie_header_value(),
+            "pergamon_theme=white; Path=/; Max-Age=31536000; SameSite=Lax"
+        );
         assert_eq!(
             Theme::Dark.set_cookie_header_value(),
             "pergamon_theme=dark; Path=/; Max-Age=31536000; SameSite=Lax"
@@ -226,7 +251,13 @@ mod tests {
 
     #[test]
     fn set_cookie_round_trips_through_parser() {
-        for theme in [Theme::Light, Theme::Dark, Theme::Eink] {
+        for theme in [
+            Theme::Forest,
+            Theme::White,
+            Theme::Dark,
+            Theme::Light,
+            Theme::Eink,
+        ] {
             let set = theme.set_cookie_header_value();
             // The Set-Cookie value's first segment is the cookie pair itself.
             let pair = set.split(';').next().unwrap();
@@ -257,8 +288,10 @@ mod tests {
 
     #[test]
     fn archival_css_defines_all_theme_scopes() {
-        assert!(ARCHIVAL_CSS.contains("body.theme-light"));
+        assert!(ARCHIVAL_CSS.contains("body.theme-forest"));
+        assert!(ARCHIVAL_CSS.contains("body.theme-white"));
         assert!(ARCHIVAL_CSS.contains("body.theme-dark"));
+        assert!(ARCHIVAL_CSS.contains("body.theme-light"));
         assert!(ARCHIVAL_CSS.contains("body.theme-eink"));
     }
 

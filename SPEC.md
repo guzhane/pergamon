@@ -343,7 +343,7 @@ Official `.perg` packs are built once centrally (deterministically and reproduci
 ## 11. User Interface & Reading Experience
 
 - **Warm Archival / Editorial Aesthetic**: One sans-serif family throughout—navigation, headings, and reading text alike (no serif fonts anywhere, including print)—with monospace for code/tables, and **zero external requests**.
-- **Themes**: **Archival Light**, **Night Study Dark**, and **E-Ink High Contrast** (pure `#FFF`/`#000`, crisp borders, zero animations).
+- **Themes**: **Forest** (default — Pergamon Design System rag paper `#F5F1E8`, vellum `#E8E1D2`, gall ink `#161512`, deep oxide forest `#19382C` topbar & footer, strict 90° geometry), **White** (clean `#FFFFFF` with oxide forest accent), **Dark** (deep forest-charcoal night study), **Archival** (warm paper and terracotta ink), and **E-Ink High Contrast** (pure `#FFF`/`#000`, crisp borders, zero animations).
 - **100% Server-Rendered HTML + CSS** with minimal progressive vanilla JS (works on Kindle/Kobo e-ink and ancient phones).
 - **Home Page & Navigation**:
   - **Unified Search Bar** front and center + **10 Civilization Pillars** taxonomy grid.
