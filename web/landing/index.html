@@ -127,83 +127,62 @@
     </section>
 
     <section id="setup" class="band band-paper">
-      <div class="wrap split-5-7 setup-split">
-        <div class="band-intro">
-          <h2>Flash a drive in three steps</h2>
-          <p class="band-lead">Buy a blank USB drive, write the bootable library with pergamon-flash, and verify every block before putting it away.</p>
-
-          <div class="step-tabs" role="tablist" aria-label="Setup steps">
-            <button type="button" class="step-tab is-active" role="tab" aria-selected="true" data-step="0">
-              <span class="step-num mono">01</span>
-              <span class="step-content">
-                <span class="step-title">Flash the stick</span>
-                <span class="step-desc">Write the lean bootable OS, binaries, and compressed .perg packs onto a 256 GB to 1 TB USB drive.</span>
-              </span>
-            </button>
-
-            <button type="button" class="step-tab" role="tab" aria-selected="false" data-step="1">
-              <span class="step-num mono">02</span>
-              <span class="step-content">
-                <span class="step-title">Verify integrity</span>
-                <span class="step-desc">Check any pack on the drive for silent bit rot before sealing it or after years in storage.</span>
-              </span>
-            </button>
-
-            <button type="button" class="step-tab" role="tab" aria-selected="false" data-step="2">
-              <span class="step-num mono">03</span>
-              <span class="step-content">
-                <span class="step-title">Clone offline</span>
-                <span class="step-desc">Duplicate a finished stick onto a blank USB drive with zero internet so one library can seed others.</span>
-              </span>
-            </button>
+      <div class="wrap split-4-8 setup-split">
+        <div class="band-intro setup-intro">
+          <h2>Three steps to your own drive</h2>
+          <p class="band-lead">Buy a blank USB stick, load it once, and plug it into any computer.</p>
+          <div>
+            <a class="text-link" href="../build-your-ark/index.html">Build your ark</a>
           </div>
         </div>
 
-        <div class="setup-terminal">
-          <div class="setup-terminal-bar">
-            <span class="mono" id="setup-step-label">01 / Flash the stick</span>
-            <div class="setup-bar-controls">
-              <div class="setup-size-group" role="group" aria-label="USB drive size">
-                <button type="button" class="setup-size-btn is-active" data-drive-size="256" aria-pressed="true">256 GB</button>
-                <button type="button" class="setup-size-btn" data-drive-size="512" aria-pressed="false">512 GB</button>
-                <button type="button" class="setup-size-btn" data-drive-size="1000" aria-pressed="false">1 TB</button>
+        <div class="setup-rail-wrap">
+          <div class="setup-rail-track" aria-hidden="true">
+            <div class="setup-rail-fill" id="setup-rail-fill"></div>
+          </div>
+
+          <ol class="setup-rail-list" id="setup-steps">
+            <li class="setup-rail-item is-active is-reached" data-step="0">
+              <span class="setup-rail-node" aria-hidden="true"></span>
+              <div class="setup-rail-meta">
+                <svg class="setup-rail-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                  <rect x="6" y="8" width="12" height="13"/>
+                  <path d="M9 8V3h6v5"/>
+                  <path d="M10 13h4"/>
+                </svg>
+                <span class="setup-rail-num mono">01</span>
               </div>
-              <button type="button" class="setup-run-btn mono" id="setup-run-btn">Replay</button>
-            </div>
-          </div>
+              <h3 class="setup-rail-title">Pick your drive and packs</h3>
+              <p class="setup-rail-desc">Start with any 256 GB, 512 GB, or 1 TB USB flash drive. Choose your region, language, and the knowledge packs you want on it.</p>
+            </li>
 
-          <div class="cmd-bar">
-            <span class="cmd-prompt" aria-hidden="true">$</span>
-            <code class="cmd-code" id="setup-cmd">pergamon-flash --device /dev/sdX --image pergamon-live.img.zst --preset 256gb --scratch /tmp/pergamon-scratch</code>
-            <span class="cmd-status mono" id="setup-copy-status" role="status" aria-live="polite"></span>
-            <button type="button" class="cmd-copy" data-copy-target="setup-cmd">Copy</button>
-          </div>
+            <li class="setup-rail-item" data-step="1">
+              <span class="setup-rail-node" aria-hidden="true"></span>
+              <div class="setup-rail-meta">
+                <svg class="setup-rail-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                  <path d="M12 3L4 6v6c0 5 3.4 8.4 8 10 4.6-1.6 8-5 8-10V6l-8-3z"/>
+                  <path d="M8.5 12.2l2.3 2.3 4.7-4.8"/>
+                </svg>
+                <span class="setup-rail-num mono">02</span>
+              </div>
+              <h3 class="setup-rail-title">Flash and verify once</h3>
+              <p class="setup-rail-desc">Write the bootable library onto your stick in one pass. Every block is sealed with BLAKE3 so silent corruption never slips through.</p>
+            </li>
 
-          <pre class="setup-output mono" id="setup-output" aria-live="polite">Target: /dev/sdX (256 GB USB 3.0) confirmed
-Writing read only OS image (PERG-EFI + PERG-SYS) ... 412 MiB
-Populating 256gb preset packs &amp; models ... 145.4 GB
-Verifying BLAKE3 digests ... 21/21 packs ok. Drive ready.</pre>
-
-          <div class="drive-map" id="drive-map" aria-label="USB drive partition layout">
-            <div class="drive-map-head">
-              <span class="drive-map-title mono" id="drive-map-title">GPT layout · 256 GB USB drive</span>
-              <span class="drive-map-state mono" id="drive-map-state">Drive ready</span>
-            </div>
-
-            <div class="drive-bar" id="drive-bar">
-              <div class="drive-seg seg-efi is-done" id="seg-efi" style="width: 6%" title="PERG-EFI bootloader"></div>
-              <div class="drive-seg seg-sys is-done" id="seg-sys" style="width: 10%" title="PERG-SYS read only OS"></div>
-              <div class="drive-seg seg-data is-done" id="seg-data" style="width: 56%" title="PERGAMON packs and models"></div>
-              <div class="drive-seg seg-free is-done" id="seg-free" style="width: 28%" title="Free space for notes and wiki"></div>
-            </div>
-
-            <div class="drive-legend mono">
-              <span class="drive-leg-item"><i class="drive-swatch seg-efi" aria-hidden="true"></i>PERG-EFI <strong id="leg-efi">512 MiB</strong></span>
-              <span class="drive-leg-item"><i class="drive-swatch seg-sys" aria-hidden="true"></i>PERG-SYS <strong id="leg-sys">2 GiB</strong></span>
-              <span class="drive-leg-item"><i class="drive-swatch seg-data" aria-hidden="true"></i>PERGAMON <strong id="leg-data">145.4 GB</strong></span>
-              <span class="drive-leg-item"><i class="drive-swatch seg-free" aria-hidden="true"></i>Free <strong id="leg-free">90.1 GB</strong></span>
-            </div>
-          </div>
+            <li class="setup-rail-item" data-step="2">
+              <span class="setup-rail-node" aria-hidden="true"></span>
+              <div class="setup-rail-meta">
+                <svg class="setup-rail-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                  <rect x="3" y="4" width="18" height="12"/>
+                  <path d="M2 20h20"/>
+                  <path d="M8 10h8"/>
+                </svg>
+                <span class="setup-rail-num mono">03</span>
+              </div>
+              <h3 class="setup-rail-title">Boot anywhere, or clone offline</h3>
+              <p class="setup-rail-desc">Plug into any 64 bit PC to boot straight into the library, mount it on Linux or a Raspberry Pi, or duplicate your stick onto another drive with zero internet.</p>
+            </li>
+          </ol>
         </div>
       </div>
     </section>
