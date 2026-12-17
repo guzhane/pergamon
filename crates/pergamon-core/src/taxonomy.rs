@@ -1150,12 +1150,40 @@ pub fn classify_taxonomy(title: &str, hints: &[&str], plain_text: &str) -> Vec<S
     classify_taxonomy_scoped(title, hints, plain_text, None)
 }
 
+/// Returns the curated keyword list for a pillar or subtopic slug.
+#[must_use]
+pub fn taxon_keywords(taxon_slug: &str) -> Vec<&'static str> {
+    let mut kws = Vec::new();
+    for pillar in CIVILIZATION_PILLARS {
+        if pillar.slug == taxon_slug {
+            for sub in pillar.subtopics {
+                for &kw in sub.keywords {
+                    if !kws.contains(&kw) {
+                        kws.push(kw);
+                    }
+                }
+            }
+            return kws;
+        }
+        for sub in pillar.subtopics {
+            if sub.slug == taxon_slug {
+                return sub.keywords.to_vec();
+            }
+        }
+    }
+    kws
+}
+
 /// Classifies a document into up to 3 matching subtopics plus their parent pillar slugs,
 /// optionally restricted to subtopics belonging to `allowed_pillars`.
 ///
 /// Passing `Some(&["culture"])` ensures a pack explicitly declared under Pillar 8
 /// only auto-classifies into `culture/*` subtopics and never leaks into unrelated
 /// pillars due to incidental body-text keywords.
+///
+/// The `local` pillar (`local/wiki`, `local/uploads`, `local/field-notes`) is reserved
+/// for user-created local content and is never auto-assigned unless explicitly listed
+/// in `allowed_pillars`.
 #[must_use]
 pub fn classify_taxonomy_scoped(
     title: &str,
@@ -1163,7 +1191,7 @@ pub fn classify_taxonomy_scoped(
     plain_text: &str,
     allowed_pillars: Option<&[&str]>,
 ) -> Vec<String> {
-    const TITLE_WEIGHT: u32 = 6;
+    const TITLE_WEIGHT: u32 = 8;
     const HINT_WEIGHT: u32 = 4;
     const BODY_WEIGHT: u32 = 1;
     const MAX_BODY_HITS_PER_KW: u32 = 5;
@@ -1177,9 +1205,17 @@ pub fn classify_taxonomy_scoped(
         }
     }
     let body_counts = count_words(plain_text);
+    let total_body_words: u32 = body_counts.values().copied().sum();
+    // Scale the body-only threshold gently with document length so 30,000-word
+    // episode lists or statutes don't leak into unrelated pillars on incidental mentions.
+    let min_body_only_score: u32 = (total_body_words / 1200).clamp(4, 16);
+    let explicit_local = allowed_pillars.is_some_and(|a| a.contains(&"local"));
 
     let mut scored: Vec<(&'static str, &'static str, u32)> = Vec::new();
     for pillar in CIVILIZATION_PILLARS {
+        if pillar.slug == "local" && !explicit_local {
+            continue;
+        }
         if let Some(allowed) = allowed_pillars
             && !allowed.is_empty()
             && !allowed.contains(&pillar.slug)
@@ -1187,20 +1223,25 @@ pub fn classify_taxonomy_scoped(
             continue;
         }
         for subtopic in pillar.subtopics {
-            let mut score = 0u32;
+            let mut title_or_hint_score = 0u32;
+            let mut body_score = 0u32;
+            let mut body_distinct_kws = 0u32;
             for &kw in subtopic.keywords {
                 if let Some(&c) = title_counts.get(kw) {
-                    score += c * TITLE_WEIGHT;
+                    title_or_hint_score += c * TITLE_WEIGHT;
                 }
                 if let Some(&c) = hint_counts.get(kw) {
-                    score += c * HINT_WEIGHT;
+                    title_or_hint_score += c * HINT_WEIGHT;
                 }
                 if let Some(&c) = body_counts.get(kw) {
-                    score += c.min(MAX_BODY_HITS_PER_KW) * BODY_WEIGHT;
+                    body_score += c.min(MAX_BODY_HITS_PER_KW) * BODY_WEIGHT;
+                    body_distinct_kws += 1;
                 }
             }
-            if score > 0 {
-                scored.push((subtopic.slug, pillar.slug, score));
+            let qualifies = title_or_hint_score > 0
+                || (body_distinct_kws >= 2 && body_score >= min_body_only_score);
+            if qualifies {
+                scored.push((subtopic.slug, pillar.slug, title_or_hint_score + body_score));
             }
         }
     }
@@ -1416,6 +1457,27 @@ mod tests {
         assert!(
             scoped.iter().all(|t| t == "culture" || t.starts_with("culture/")),
             "scoped classification must stay inside declared pillars: {scoped:?}"
+        );
+    }
+
+    #[test]
+    fn classify_never_auto_assigns_local_and_ignores_incidental_mentions_in_long_lists() {
+        let filler = "episode character plot season cast television broadcast network ".repeat(400);
+        let body = format!(
+            "{filler} In episode 12 a character visits a farm and drinks water. In episode 44 someone goes to a hospital and uploads a note."
+        );
+        let taxa = classify_taxonomy("List of Example Sitcom episodes", &[], &body);
+        assert!(
+            !taxa.iter().any(|t| t == "local" || t.starts_with("local/")),
+            "auto-classification must never assign local/*: {taxa:?}"
+        );
+        assert!(
+            !taxa.iter().any(|t| t == "medicine" || t.starts_with("medicine/")),
+            "incidental mention in long list must not assign medicine: {taxa:?}"
+        );
+        assert!(
+            !taxa.iter().any(|t| t == "agriculture" || t.starts_with("agriculture/")),
+            "incidental mention in long list must not assign agriculture: {taxa:?}"
         );
     }
 }

@@ -876,6 +876,19 @@ impl PackReader {
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<DocumentRecord>, u64)> {
+        self.query_documents_by_taxon_with_known_total(taxon_slug, opts, limit, offset, None)
+    }
+
+    /// Like [`Self::query_documents_by_taxon`], but skips the `SELECT COUNT(*)` scan when
+    /// `known_total` is already known from the in-memory pack catalog cache.
+    pub fn query_documents_by_taxon_with_known_total(
+        &self,
+        taxon_slug: &str,
+        opts: &TopicQueryOptions<'_>,
+        limit: usize,
+        offset: usize,
+        known_total: Option<u64>,
+    ) -> Result<(Vec<DocumentRecord>, u64)> {
         if matches!(opts.doc_types, Some([])) {
             return Ok((Vec::new(), 0));
         }
@@ -974,13 +987,17 @@ impl PackReader {
         }
 
         let where_sql = clauses.join(" AND ");
-        let count_sql = format!("SELECT COUNT(*) FROM documents d WHERE {where_sql}");
-        let total: i64 = conn.query_row(
-            &count_sql,
-            params_from_iter(bind_values.iter()),
-            |r| r.get(0),
-        )?;
-        let total_u64 = u64::try_from(total).unwrap_or(0);
+        let total_u64 = if let Some(cached) = known_total {
+            cached
+        } else {
+            let count_sql = format!("SELECT COUNT(*) FROM documents d WHERE {where_sql}");
+            let total: i64 = conn.query_row(
+                &count_sql,
+                params_from_iter(bind_values.iter()),
+                |r| r.get(0),
+            )?;
+            u64::try_from(total).unwrap_or(0)
+        };
 
         if limit == 0 || total_u64 == 0 {
             return Ok((Vec::new(), total_u64));
@@ -989,6 +1006,15 @@ impl PackReader {
         let order_sql: String = match opts.sort {
             TopicSort::Featured => {
                 "CASE \
+                 WHEN LOWER(d.title) LIKE 'list of %' \
+                   OR LOWER(d.title) LIKE 'timeline of %' \
+                   OR LOWER(d.title) LIKE 'index of %' \
+                   OR LOWER(d.title) LIKE 'glossary of %' \
+                   OR LOWER(d.title) LIKE 'outline of %' \
+                   OR LOWER(d.title) LIKE '% episodes' \
+                   OR LOWER(d.title) LIKE '% characters' \
+                   OR LOWER(d.title) LIKE '% season' \
+                 THEN 3 \
                  WHEN d.word_count >= 15000 \
                   AND d.author IS NOT NULL AND TRIM(d.author) != '' AND LOWER(TRIM(d.author)) != 'unknown' \
                   AND LENGTH(d.title) <= 80 \
@@ -1105,6 +1131,172 @@ impl PackReader {
         }
 
         Ok((docs, total_u64))
+    }
+
+    /// Fast FTS5 title-scoped lookup for topic browsing in large general-purpose
+    /// encyclopedia packs (e.g., sharded Wikipedia). Uses the FTS5 inverted index on
+    /// `title` intersected with `document_taxonomy` to return genuinely on-topic
+    /// articles in milliseconds without scanning hundreds of thousands of rows.
+    pub fn query_documents_by_title_keywords(
+        &self,
+        taxon_slug: &str,
+        keywords: &[&str],
+        doc_types: Option<&[DocType]>,
+        limit: usize,
+    ) -> Result<Vec<DocumentRecord>> {
+        if limit == 0 || matches!(doc_types, Some([])) {
+            return Ok(Vec::new());
+        }
+        // Filter out short/homonymous English words that match unrelated proper nouns
+        // (e.g. "wells" -> H. G. Wells, "assembly" -> Legislative Assembly, "burn" -> Burn Notice).
+        const AMBIGUOUS_TITLE_KWS: &[&str] = &[
+            "assembly", "bleed", "bleeding", "burn", "burning", "burns", "cell", "code",
+            "culture", "earth", "field", "filter", "fire", "food", "grain", "ground",
+            "heart", "heat", "home", "house", "iron", "kernel", "land", "lead", "light",
+            "line", "link", "list", "load", "mail", "map", "mass", "mine", "mode", "moon",
+            "net", "node", "note", "oil", "pack", "pipe", "plan", "plant", "play", "plot",
+            "port", "post", "power", "press", "pump", "radio", "rail", "ring", "road",
+            "rock", "root", "rust", "salt", "sand", "scale", "seed", "shell", "shock",
+            "shop", "shot", "sign", "site", "skin", "soil", "sound", "space", "spring",
+            "star", "state", "steam", "steel", "stone", "storm", "stream", "sun", "table",
+            "tank", "tape", "test", "text", "thread", "time", "tool", "tower", "track",
+            "trade", "train", "tree", "tube", "unit", "valve", "wall", "war", "water",
+            "wave", "well", "wells", "wheel", "wind", "wire", "wood", "work", "wound",
+        ];
+        let mut clean_terms: Vec<String> = keywords
+            .iter()
+            .filter_map(|kw| {
+                let t = kw.trim().to_ascii_lowercase();
+                if t.len() >= 5
+                    && t.bytes().all(|b| b.is_ascii_alphanumeric())
+                    && !AMBIGUOUS_TITLE_KWS.contains(&t.as_str())
+                {
+                    Some(format!("\"{t}\""))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        // Sort longest (most specific) domain keywords first so they aren't truncated.
+        clean_terms.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        clean_terms.dedup();
+        clean_terms.truncate(32);
+        if clean_terms.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let fts_query = format!("title : ({})", clean_terms.join(" OR "));
+        let (range_start, range_end) = taxon_range_bounds(taxon_slug);
+        let conn = self.lock_conn();
+
+        // Candidate cap keeps FTS5 + taxonomy check + ORDER BY sub-20ms on 450k-doc shards.
+        let candidate_cap = i64::try_from(limit.saturating_mul(24).clamp(200, 800)).unwrap_or(500);
+        let limit_i64 = i64::try_from(limit).unwrap_or(25);
+        let mut bind_values: Vec<Value> = vec![
+            Value::Text(fts_query),
+            Value::Integer(candidate_cap),
+            Value::Text(taxon_slug.to_owned()),
+            Value::Text(range_start),
+            Value::Text(range_end),
+        ];
+        let mut type_clause = String::new();
+        if let Some(types) = doc_types {
+            let mut phs = Vec::with_capacity(types.len());
+            for dt in types {
+                bind_values.push(Value::Text(dt.to_string()));
+                phs.push(format!("?{}", bind_values.len()));
+            }
+            type_clause = format!("AND d.doc_type IN ({})", phs.join(", "));
+        }
+        bind_values.push(Value::Integer(limit_i64));
+        let limit_idx = bind_values.len();
+
+        let sql = format!(
+            "WITH cands AS (
+                 SELECT rowid AS doc_id FROM fts_documents WHERE fts_documents MATCH ?1 LIMIT ?2
+             )
+             SELECT d.doc_id, d.slug, d.parent_doc_id, d.doc_type, d.title, d.subtitle,
+                    d.author, d.published_year, d.language, d.summary, d.content_format,
+                    d.block_id, d.block_offset, d.block_length, d.toc_json,
+                    d.metadata_json, d.word_count
+             FROM cands c
+             JOIN documents d ON d.doc_id = c.doc_id
+             WHERE EXISTS (
+                 SELECT 1 FROM document_taxonomy dt
+                 WHERE dt.doc_id = d.doc_id
+                   AND (dt.taxon_slug = ?3 OR (dt.taxon_slug >= ?4 AND dt.taxon_slug < ?5))
+             )
+             {type_clause}
+             ORDER BY
+               CASE
+                 WHEN LOWER(d.title) LIKE 'list of %'
+                   OR LOWER(d.title) LIKE 'timeline of %'
+                   OR LOWER(d.title) LIKE 'index of %'
+                   OR LOWER(d.title) LIKE 'glossary of %'
+                   OR LOWER(d.title) LIKE 'outline of %'
+                   OR LOWER(d.title) LIKE '% episodes'
+                   OR LOWER(d.title) LIKE '% characters'
+                   OR LOWER(d.title) LIKE '% season'
+                   OR LOWER(d.title) LIKE '% election'
+                   OR LOWER(d.title) GLOB '[0-9][0-9][0-9][0-9] in *'
+                 THEN 2
+                 WHEN LENGTH(d.title) <= 45 AND d.word_count >= 1200 THEN 0
+                 ELSE 1
+               END ASC,
+               d.word_count DESC, LOWER(d.title) ASC
+             LIMIT ?{limit_idx}"
+        );
+
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(bind_values.iter()))?;
+        let mut docs = Vec::new();
+        while let Some(row) = rows.next()? {
+            docs.push(raw_document_from_row(row)?.into_record()?);
+        }
+        Ok(docs)
+    }
+
+    /// Fast sampler for flagship encyclopedia articles (no full-table sort, < 15 ms).
+    /// Returns rich, canonical non-list/non-bibliography articles from `documents`.
+    pub fn query_featured_encyclopedia_articles(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<DocumentRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn();
+        let limit_i64 = i64::try_from(limit).unwrap_or(25);
+        let offset_i64 = i64::try_from(offset).unwrap_or(0);
+        let sql = "SELECT d.doc_id, d.slug, d.parent_doc_id, d.doc_type, d.title, d.subtitle,
+                          d.author, d.published_year, d.language, d.summary, d.content_format,
+                          d.block_id, d.block_offset, d.block_length, d.toc_json,
+                          d.metadata_json, d.word_count
+                   FROM documents d
+                   WHERE d.doc_type = 'article'
+                     AND d.word_count >= 6000
+                     AND LENGTH(d.title) <= 42
+                     AND UPPER(SUBSTR(d.title, 1, 1)) BETWEEN 'A' AND 'Z'
+                     AND LOWER(d.title) NOT LIKE 'list of %'
+                     AND LOWER(d.title) NOT LIKE 'timeline of %'
+                     AND LOWER(d.title) NOT LIKE 'index of %'
+                     AND LOWER(d.title) NOT LIKE 'glossary of %'
+                     AND LOWER(d.title) NOT LIKE 'outline of %'
+                     AND LOWER(d.title) NOT LIKE '%bibliography%'
+                     AND LOWER(d.title) NOT LIKE '% episodes'
+                     AND LOWER(d.title) NOT LIKE '% characters'
+                     AND LOWER(d.title) NOT LIKE '% season'
+                     AND LOWER(d.title) NOT LIKE '% election'
+                     AND LOWER(d.title) NOT GLOB '[0-9][0-9][0-9][0-9] in *'
+                   LIMIT ?1 OFFSET ?2";
+        let mut stmt = conn.prepare(sql)?;
+        let mut rows = stmt.query(params![limit_i64, offset_i64])?;
+        let mut docs = Vec::new();
+        while let Some(row) = rows.next()? {
+            docs.push(raw_document_from_row(row)?.into_record()?);
+        }
+        Ok(docs)
     }
 
     /// Counts distinct matching documents for `pillar_slug` and every subtopic under it

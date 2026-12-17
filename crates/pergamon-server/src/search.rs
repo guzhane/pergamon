@@ -553,51 +553,82 @@ pub fn find_related_across_packs(
         return Vec::new();
     }
 
-    let other_entries: Vec<PackCatalogEntry> = registry
+    let all_other: Vec<PackCatalogEntry> = registry
         .list_catalog()
         .into_iter()
         .filter(|e| e.pack_id != current_pack_id)
         .collect();
 
-    if other_entries.is_empty() {
+    if all_other.is_empty() {
         return Vec::new();
     }
+
+    // Cap sibling shards of the same multi-volume family (e.g. `wikipedia-en-01..20`) so
+    // opening a single article never fans out into 19 sequential multi-GB FTS5 scans.
+    let current_family = pack_shard_family(current_pack_id);
+    let mut other_entries: Vec<PackCatalogEntry> = Vec::with_capacity(all_other.len().min(8));
+    let mut sibling_entries: Vec<PackCatalogEntry> = Vec::new();
+    let mut family_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for entry in all_other {
+        let fam = pack_shard_family(&entry.pack_id);
+        let cnt = family_counts.entry(fam.clone()).or_insert(0);
+        if fam == current_family {
+            if sibling_entries.len() < 2 {
+                sibling_entries.push(entry);
+            }
+        } else if *cnt < 2 {
+            *cnt += 1;
+            other_entries.push(entry);
+        }
+    }
+    // Always check distinct packs first, then up to 2 sibling shards (at most 6 total).
+    other_entries.extend(sibling_entries);
+    other_entries.truncate(6);
 
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut hits: Vec<FederatedHit> = Vec::new();
 
     let fts_query = build_related_fts_query(&doc.title);
     if !fts_query.is_empty() {
-        for entry in &other_entries {
-            let Some(reader) = registry.get_reader(&entry.pack_id) else {
-                continue;
-            };
-            let pack_hits = match reader.search_fts(&fts_query, limit) {
-                Ok(h) => h,
-                Err(err) => {
-                    tracing::warn!(
-                        pack_id = %entry.pack_id,
-                        error = %err,
-                        "cross-pack related FTS5 search failed; skipping"
-                    );
-                    continue;
-                }
-            };
+        let per_pack: Vec<Vec<FederatedHit>> = std::thread::scope(|s| {
+            let handles: Vec<_> = other_entries
+                .iter()
+                .map(|entry| {
+                    let fts_q = fts_query.as_str();
+                    s.spawn(move || {
+                        let Some(reader) = registry.get_reader(&entry.pack_id) else {
+                            return Vec::new();
+                        };
+                        let pack_hits = match reader.search_fts(fts_q, limit) {
+                            Ok(h) => h,
+                            Err(err) => {
+                                tracing::warn!(
+                                    pack_id = %entry.pack_id,
+                                    error = %err,
+                                    "cross-pack related FTS5 search failed; skipping"
+                                );
+                                return Vec::new();
+                            }
+                        };
+                        pack_hits
+                            .into_iter()
+                            .enumerate()
+                            .filter(|(_, hit)| !(entry.pack_id == current_pack_id && hit.slug == doc.slug))
+                            .map(|(rank, hit)| FederatedHit::from_catalog_hit(entry, hit, rank))
+                            .collect()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect()
+        });
 
-            for (rank, hit) in pack_hits.into_iter().enumerate() {
-                if entry.pack_id == current_pack_id && hit.slug == doc.slug {
-                    continue;
-                }
-                if seen.insert((entry.pack_id.clone(), hit.slug.clone())) {
-                    let mut fed = FederatedHit::from_catalog_hit(entry, hit, rank);
-                    if fed.summary.is_some() {
-                        let toc_json = reader
-                            .get_document_by_slug(&fed.slug)
-                            .ok()
-                            .and_then(|doc| doc.toc_json);
-                        fed.summary =
-                            clean_summary_with_toc(&fed.title, fed.summary, toc_json.as_deref());
-                    }
+        for batch in per_pack {
+            for fed in batch {
+                if seen.insert((fed.pack_id.clone(), fed.slug.clone())) {
                     hits.push(fed);
                 }
             }
@@ -640,7 +671,32 @@ pub fn find_related_across_packs(
     }
 
     hits.truncate(limit);
+    // Clean summaries only for the final truncated hits (at most `limit`).
+    for fed in &mut hits {
+        if fed.summary.is_some()
+            && let Some(reader) = registry.get_reader(&fed.pack_id)
+        {
+            let toc_json = reader
+                .get_document_by_slug(&fed.slug)
+                .ok()
+                .and_then(|d| d.toc_json);
+            fed.summary = clean_summary_with_toc(&fed.title, fed.summary.take(), toc_json.as_deref());
+        }
+    }
     hits
+}
+
+/// Strips a trailing `-NN` shard suffix (e.g. `wikipedia-en-07` -> `wikipedia-en`)
+/// so multi-volume shard packs can be grouped as one family.
+fn pack_shard_family(pack_id: &str) -> String {
+    if let Some((prefix, suffix)) = pack_id.rsplit_once('-')
+        && !prefix.is_empty()
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+    {
+        return prefix.to_owned();
+    }
+    pack_id.to_owned()
 }
 
 fn taxon_matches(doc_taxa: &[String], filter_taxon: &str) -> bool {

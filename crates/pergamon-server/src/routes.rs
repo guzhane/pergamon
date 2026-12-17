@@ -28,9 +28,10 @@ use pergamon_core::library::wiki::LocalSearchHit;
 use pergamon_core::models::{DetectedModel, scan_models_dir, verify_model_blake3};
 use pergamon_core::pack::reader::{PackReader, TopicQueryOptions, TopicSort};
 use pergamon_core::pack::types::{DocType, DocumentRecord};
-use pergamon_core::taxonomy::{CIVILIZATION_PILLARS, find_pillar};
+use pergamon_core::taxonomy::{CIVILIZATION_PILLARS, find_pillar, taxon_keywords};
 
 use crate::book_pager;
+use crate::wiki_article;
 use crate::keeper::client::KeeperClient;
 use crate::registry::{MountedPack, PackCatalogEntry, PackRegistry};
 use crate::search::{self, FederatedHit, SearchFilterOptions};
@@ -74,7 +75,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/", get(home_handler))
         .route("/search", get(search_handler))
         .route("/topic/{*slug}", get(topic_handler))
-        .route("/read/{pack_id}/{slug}", get(read_handler))
+        .route("/read/{pack_id}/{*slug}", get(read_handler))
         .route("/asset/{pack_id}/{*path}", get(asset_handler))
         .route("/export/{pack_id}/{slug}", get(export_handler))
         .route("/static/archival.css", get(archival_css_handler))
@@ -450,6 +451,8 @@ struct ReadTemplate {
     annotations: Vec<ReaderAnnotationView>,
     related: Vec<DocCardView>,
     is_book_mode: bool,
+    is_wiki_article: bool,
+    wiki_read_time: String,
     has_book_pages: bool,
     book_page: usize,
     book_total_pages: usize,
@@ -1063,6 +1066,114 @@ async fn search_handler(
     })
 }
 
+/// 50 hand-picked flagship Wikipedia articles shown on Pages 1 & 2 of
+/// Education -> Encyclopedias & Reference (Featured sort), followed by
+/// sampled rich non-list articles on Page 3+.
+const CURATED_ENCYCLOPEDIA_SLUGS: &[&str] = &[
+    // Sciences & Nature
+    "physics",
+    "chemistry",
+    "biology",
+    "mathematics",
+    "astronomy",
+    "earth",
+    "solar-system",
+    "water",
+    "dna",
+    "evolution",
+    "photosynthesis",
+    "periodic-table",
+    "quantum-mechanics",
+    "general-relativity",
+    "thermodynamics",
+    "plate-tectonics",
+    "climate",
+    "ecology",
+    // Medicine & Human Health
+    "medicine",
+    "human-body",
+    "immune-system",
+    "antibiotic",
+    "vaccine",
+    "surgery",
+    "nutrition",
+    "sanitation",
+    // Engineering, Energy & Computing
+    "electricity",
+    "engineering",
+    "agriculture",
+    "metallurgy",
+    "steam-engine",
+    "internal-combustion-engine",
+    "solar-energy",
+    "architecture",
+    "concrete",
+    "computer",
+    "internet",
+    "operating-system",
+    "printing-press",
+    "navigation",
+    // History, Civilization & Culture
+    "world-war-ii",
+    "world-war-i",
+    "roman-empire",
+    "ancient-greece",
+    "industrial-revolution",
+    "renaissance",
+    "albert-einstein",
+    "isaac-newton",
+    "charles-darwin",
+    "philosophy",
+    "economics",
+    "law",
+    "writing",
+    "music",
+    "literature",
+];
+
+fn load_curated_encyclopedia_featured(
+    registry: &PackRegistry,
+    entries: &[PackCatalogEntry],
+) -> Vec<DocCardView> {
+    let found_batches: Vec<Vec<(usize, DocCardView)>> = std::thread::scope(|s| {
+        let handles: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                s.spawn(move || {
+                    let Some(reader) = registry.get_reader(&entry.pack_id) else {
+                        return Vec::new();
+                    };
+                    let mut hits = Vec::new();
+                    for (idx, &slug) in CURATED_ENCYCLOPEDIA_SLUGS.iter().enumerate() {
+                        if let Ok(doc) = reader.get_document_by_slug(slug) {
+                            hits.push((idx, DocCardView::from_catalog_record(entry, doc)));
+                        }
+                    }
+                    hits
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    });
+
+    let mut ordered: Vec<(usize, DocCardView)> = found_batches.into_iter().flatten().collect();
+    ordered.sort_by_key(|(idx, _)| *idx);
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut cards = Vec::with_capacity(50);
+    for (_, card) in ordered {
+        if seen.insert(card.slug.clone()) {
+            cards.push(card);
+            if cards.len() >= 50 {
+                break;
+            }
+        }
+    }
+    cards
+}
+
 /// Classifies how strongly a pack belongs to `requested_pillar` using its precomputed
 /// `pillar_counts`:
 /// - `0`: Primary pack for this pillar (>=50% of its docs) OR general multi-pillar pack
@@ -1136,7 +1247,17 @@ fn featured_rank_key(card: &DocCardView) -> (u8, u8, std::cmp::Reverse<u64>) {
         || title_l.contains("complete works")
         || title_l.contains("works of ")
         || title_l.contains("world factbook");
-    let tier = if card.word_count >= 15_000
+    let is_list_or_meta = title_l.starts_with("list of ")
+        || title_l.starts_with("timeline of ")
+        || title_l.starts_with("index of ")
+        || title_l.starts_with("glossary of ")
+        || title_l.starts_with("outline of ")
+        || title_l.ends_with(" episodes")
+        || title_l.ends_with(" characters")
+        || title_l.ends_with(" season");
+    let tier = if is_list_or_meta {
+        3
+    } else if card.word_count >= 15_000
         && has_author
         && card.title.len() <= 80
         && starts_alpha
@@ -1286,9 +1407,11 @@ async fn topic_handler(
         let catalog = state_bg.registry.list_catalog();
 
         // Aggregate pillar/subtopic counts and available packs/languages for this pillar.
-        let use_filtered_counts = !search_bg.is_empty()
+        let has_meta_filters = !search_bg.is_empty()
             || !author_bg.is_empty()
             || !lang_bg.is_empty()
+            || !letter_bg.is_empty();
+        let use_filtered_counts = has_meta_filters
             || !pack_bg.is_empty()
             || filter != TopicFilter::Books;
         let mut pillar_doc_count: u64 = 0;
@@ -1299,6 +1422,10 @@ async fn topic_handler(
         let mut tier0_entries = Vec::new();
         let mut tier1_entries = Vec::new();
         for entry in catalog {
+            let edu_ref_only = entry.is_education_reference_encyclopedia();
+            if edu_ref_only && requested_pillar != "education" {
+                continue;
+            }
             let p_count = entry
                 .pillar_counts
                 .get(pillar_slug_bg.as_str())
@@ -1307,9 +1434,17 @@ async fn topic_handler(
             if entry.meta.document_count > 0 && p_count == 0 {
                 continue;
             }
+            let tier = topic_pack_tier(&entry, requested_pillar);
+            // Never let cross-pillar spillover (tier 1) pollute `/topic/local`.
+            if requested_pillar == "local" && tier == 1 {
+                continue;
+            }
             if !use_filtered_counts {
                 pillar_doc_count = pillar_doc_count.saturating_add(p_count);
                 for (&sub_slug, &cnt) in &entry.subtopic_counts {
+                    if edu_ref_only && sub_slug != "education/reference" {
+                        continue;
+                    }
                     if sub_slug.starts_with(pillar_slug_bg.as_str()) {
                         *subtopic_totals.entry(sub_slug.to_owned()).or_insert(0) += cnt;
                     }
@@ -1337,7 +1472,7 @@ async fn topic_handler(
             {
                 continue;
             }
-            if topic_pack_tier(&entry, requested_pillar) == 0 {
+            if tier == 0 {
                 tier0_entries.push(entry);
             } else {
                 tier1_entries.push(entry);
@@ -1353,40 +1488,231 @@ async fn topic_handler(
             sort,
         };
 
-        for entry in &tier0_entries {
-            let Some(reader) = state_bg.registry.get_reader(&entry.pack_id) else {
-                continue;
-            };
-            if use_filtered_counts
-                && let Ok(taxa_counts) =
-                    reader.count_taxa_under_pillar_filtered(&pillar_slug_bg, &query_opts)
+        // Helper: returns cached taxon count for `entry` when `entry` is homogeneous for
+        // `allowed_doc_types` and no text/author/lang/letter filter is active.
+        let cached_count_for = |entry: &PackCatalogEntry, t_slug: &str| -> Option<u64> {
+            if has_meta_filters {
+                return None;
+            }
+            if let Some(types) = allowed_doc_types
+                && !entry.all_doc_types_in(types)
             {
-                for (t_slug, cnt) in taxa_counts {
-                    if t_slug == pillar_slug_bg {
-                        pillar_doc_count = pillar_doc_count.saturating_add(cnt);
-                    } else {
-                        *subtopic_totals.entry(t_slug).or_insert(0) += cnt;
+                return None;
+            }
+            if t_slug == pillar_slug_bg {
+                entry.pillar_counts.get(t_slug).copied()
+            } else {
+                entry.subtopic_counts.get(t_slug).copied().or(Some(0))
+            }
+        };
+
+        // Accumulate filtered pillar/subtopic counts across BOTH tier0 and tier1 matching
+        // packs (so clicking "Browse Wiki Articles" on e.g. Medicine never resets counts to 0).
+        // Uses O(1) RAM cache for homogeneous packs (e.g. Wikipedia shards) and only queries
+        // SQLite in parallel for packs that actually need filtering.
+        if use_filtered_counts {
+            let count_entries: Vec<&PackCatalogEntry> = tier0_entries
+                .iter()
+                .chain(tier1_entries.iter())
+                .collect();
+            let mut need_sql_counts: Vec<&PackCatalogEntry> = Vec::new();
+            for entry in count_entries {
+                let edu_ref_only = entry.is_education_reference_encyclopedia();
+                if !has_meta_filters
+                    && (allowed_doc_types.is_none()
+                        || allowed_doc_types.is_some_and(|t| entry.all_doc_types_in(t)))
+                {
+                    let p_cnt = entry
+                        .pillar_counts
+                        .get(pillar_slug_bg.as_str())
+                        .copied()
+                        .unwrap_or(0);
+                    pillar_doc_count = pillar_doc_count.saturating_add(p_cnt);
+                    for (&sub_slug, &cnt) in &entry.subtopic_counts {
+                        if edu_ref_only && sub_slug != "education/reference" {
+                            continue;
+                        }
+                        if sub_slug.starts_with(pillar_slug_bg.as_str()) {
+                            *subtopic_totals.entry(sub_slug.to_owned()).or_insert(0) += cnt;
+                        }
+                    }
+                } else {
+                    need_sql_counts.push(entry);
+                }
+            }
+            if !need_sql_counts.is_empty() {
+                let sql_count_batches: Vec<HashMap<String, u64>> = std::thread::scope(|s| {
+                    let handles: Vec<_> = need_sql_counts
+                        .iter()
+                        .map(|entry| {
+                            let registry = &state_bg.registry;
+                            let p_slug = pillar_slug_bg.as_str();
+                            let opts_ref = &query_opts;
+                            s.spawn(move || {
+                                let Some(reader) = registry.get_reader(&entry.pack_id) else {
+                                    return HashMap::new();
+                                };
+                                reader
+                                    .count_taxa_under_pillar_filtered(p_slug, opts_ref)
+                                    .unwrap_or_default()
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .filter_map(|h| h.join().ok())
+                        .collect()
+                });
+                for taxa_counts in sql_count_batches {
+                    for (t_slug, cnt) in taxa_counts {
+                        if t_slug == pillar_slug_bg {
+                            pillar_doc_count = pillar_doc_count.saturating_add(cnt);
+                        } else {
+                            *subtopic_totals.entry(t_slug).or_insert(0) += cnt;
+                        }
                     }
                 }
             }
-            match reader.query_documents_by_taxon(&slug_bg, &query_opts, per_source_fetch, 0) {
-                Ok((docs, pack_total)) => {
-                    total_count = total_count.saturating_add(pack_total);
-                    for doc in docs {
-                        let is_qa = doc.doc_type == DocType::Qa;
-                        let card = DocCardView::from_catalog_record(entry, doc);
-                        let sort_key = clean_alpha_sort_key(&card.title);
-                        all_docs.push((0, is_qa, sort_key, card));
+        }
+
+        // Keep general-purpose reference encyclopedias (e.g. Wikipedia) strictly under
+        // `education` and `education/reference`, never inside `education/textbooks` or
+        // `education/pedagogy`.
+        if slug_bg != "education" && slug_bg != "education/reference" {
+            tier0_entries.retain(|e| !e.is_education_reference_encyclopedia());
+            tier1_entries.retain(|e| !e.is_education_reference_encyclopedia());
+        }
+
+        let kws_for_taxon = taxon_keywords(&slug_bg);
+        let can_use_fast_title_fts = !has_meta_filters
+            && sort == TopicSort::Featured
+            && !kws_for_taxon.is_empty();
+
+        // Query tier0 packs in parallel. When browsing a sharded encyclopedia (> 4 large
+        // article shards) with no text/meta filters in Featured mode, use the fast FTS5
+        // title-keyword index across up to 8 shards so page loads stay sub-second.
+        let large_shard_tier0 = tier0_entries.len() > 4
+            && tier0_entries
+                .iter()
+                .any(|e| e.is_education_reference_encyclopedia());
+        if !has_meta_filters && sort == TopicSort::Featured && large_shard_tier0 {
+            for entry in &tier0_entries {
+                total_count =
+                    total_count.saturating_add(cached_count_for(entry, &slug_bg).unwrap_or(0));
+            }
+            let curated_cards =
+                load_curated_encyclopedia_featured(&state_bg.registry, &tier0_entries);
+            let curated_count = curated_cards.len();
+            let mut seen_slugs: BTreeSet<String> = BTreeSet::new();
+            for card in curated_cards {
+                seen_slugs.insert(card.slug.clone());
+                let sort_key = clean_alpha_sort_key(&card.title);
+                all_docs.push((0, false, sort_key, card));
+            }
+
+            // If the requested page goes beyond the 2 curated pages (or some curated slugs
+            // aren't mounted), fill the rest with rich non-list articles sampled in parallel.
+            if all_docs.len() < per_source_fetch {
+                let extra_needed = per_source_fetch.saturating_sub(curated_count);
+                let per_shard_limit = (extra_needed / 4).clamp(8, 30);
+                let shard_offset = offset.saturating_sub(curated_count) / 6;
+                let mut sample_shards: Vec<&PackCatalogEntry> = tier0_entries.iter().collect();
+                sample_shards.sort_by(|a, b| b.meta.document_count.cmp(&a.meta.document_count));
+                sample_shards.truncate(8);
+                let batches: Vec<Vec<(u8, bool, String, DocCardView)>> = std::thread::scope(|s| {
+                    let handles: Vec<_> = sample_shards
+                        .into_iter()
+                        .map(|entry| {
+                            let registry = &state_bg.registry;
+                            s.spawn(move || {
+                                let Some(reader) = registry.get_reader(&entry.pack_id) else {
+                                    return Vec::new();
+                                };
+                                match reader.query_featured_encyclopedia_articles(
+                                    per_shard_limit,
+                                    shard_offset,
+                                ) {
+                                    Ok(docs) => docs
+                                        .into_iter()
+                                        .map(|doc| {
+                                            let card = DocCardView::from_catalog_record(entry, doc);
+                                            let sort_key = clean_alpha_sort_key(&card.title);
+                                            (1, false, sort_key, card)
+                                        })
+                                        .collect(),
+                                    Err(_) => Vec::new(),
+                                }
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .filter_map(|h| h.join().ok())
+                        .collect()
+                });
+                for batch in batches {
+                    for item in batch {
+                        if seen_slugs.insert(item.3.slug.clone()) {
+                            all_docs.push(item);
+                        }
                     }
                 }
-                Err(err) => {
-                    tracing::warn!(
-                        pack_id = %entry.pack_id,
-                        taxon = %slug_bg,
-                        error = %err,
-                        "failed to query documents by taxon; skipping pack"
-                    );
-                }
+            }
+        } else if !tier0_entries.is_empty() {
+            let batches: Vec<(u64, Vec<(u8, bool, String, DocCardView)>)> =
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = tier0_entries
+                        .iter()
+                        .map(|entry| {
+                            let registry = &state_bg.registry;
+                            let t_slug = slug_bg.as_str();
+                            let opts_ref = &query_opts;
+                            let known = cached_count_for(entry, t_slug);
+                            s.spawn(move || {
+                                let Some(reader) = registry.get_reader(&entry.pack_id) else {
+                                    return (0, Vec::new());
+                                };
+                                match reader.query_documents_by_taxon_with_known_total(
+                                    t_slug,
+                                    opts_ref,
+                                    per_source_fetch,
+                                    0,
+                                    known,
+                                ) {
+                                    Ok((docs, pack_total)) => {
+                                        let cards = docs
+                                            .into_iter()
+                                            .map(|doc| {
+                                                let is_qa = doc.doc_type == DocType::Qa;
+                                                let card =
+                                                    DocCardView::from_catalog_record(entry, doc);
+                                                let sort_key = clean_alpha_sort_key(&card.title);
+                                                (0, is_qa, sort_key, card)
+                                            })
+                                            .collect();
+                                        (pack_total, cards)
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            pack_id = %entry.pack_id,
+                                            taxon = %t_slug,
+                                            error = %err,
+                                            "failed to query documents by taxon; skipping pack"
+                                        );
+                                        (0, Vec::new())
+                                    }
+                                }
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .filter_map(|h| h.join().ok())
+                        .collect()
+                });
+            for (pack_total, cards) in batches {
+                total_count = total_count.saturating_add(pack_total);
+                all_docs.extend(cards);
             }
         }
 
@@ -1440,30 +1766,116 @@ async fn topic_handler(
         }
 
         // Only query cross-pillar spillover packs (tier 1) if primary packs didn't
-        // already fill the requested page.
-        if all_docs.len() < per_source_fetch {
-            for entry in &tier1_entries {
-                let Some(reader) = state_bg.registry.get_reader(&entry.pack_id) else {
-                    continue;
-                };
-                match reader.query_documents_by_taxon(&slug_bg, &query_opts, per_source_fetch, 0) {
-                    Ok((docs, pack_total)) => {
-                        total_count = total_count.saturating_add(pack_total);
-                        for doc in docs {
-                            let is_qa = doc.doc_type == DocType::Qa;
-                            let card = DocCardView::from_catalog_record(entry, doc);
-                            let sort_key = clean_alpha_sort_key(&card.title);
-                            all_docs.push((1, is_qa, sort_key, card));
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            pack_id = %entry.pack_id,
-                            taxon = %slug_bg,
-                            error = %err,
-                            "failed to query documents by taxon; skipping pack"
-                        );
-                    }
+        // already fill the requested page. For general encyclopedia spillover (e.g.
+        // Wikipedia under Medicine/Agriculture/Science), use fast FTS5 title-keyword
+        // lookup in parallel so results are genuinely on-topic and sub-second.
+        if all_docs.len() < per_source_fetch && !tier1_entries.is_empty() {
+            let large_shard_tier1 = tier1_entries
+                .iter()
+                .any(|e| e.meta.document_count >= 50_000 && e.all_doc_types_in(&[DocType::Article]));
+            if can_use_fast_title_fts && large_shard_tier1 {
+                for entry in &tier1_entries {
+                    total_count =
+                        total_count.saturating_add(cached_count_for(entry, &slug_bg).unwrap_or(0));
+                }
+                let per_shard_limit = (per_source_fetch / 4).clamp(8, 30);
+                let sample_shards: Vec<&PackCatalogEntry> = tier1_entries.iter().take(8).collect();
+                let batches: Vec<Vec<(u8, bool, String, DocCardView)>> = std::thread::scope(|s| {
+                    let handles: Vec<_> = sample_shards
+                        .into_iter()
+                        .map(|entry| {
+                            let registry = &state_bg.registry;
+                            let t_slug = slug_bg.as_str();
+                            let kws = &kws_for_taxon;
+                            s.spawn(move || {
+                                let Some(reader) = registry.get_reader(&entry.pack_id) else {
+                                    return Vec::new();
+                                };
+                                match reader.query_documents_by_title_keywords(
+                                    t_slug,
+                                    kws,
+                                    allowed_doc_types,
+                                    per_shard_limit,
+                                ) {
+                                    Ok(docs) => docs
+                                        .into_iter()
+                                        .map(|doc| {
+                                            let is_qa = doc.doc_type == DocType::Qa;
+                                            let card = DocCardView::from_catalog_record(entry, doc);
+                                            let sort_key = clean_alpha_sort_key(&card.title);
+                                            (1, is_qa, sort_key, card)
+                                        })
+                                        .collect(),
+                                    Err(_) => Vec::new(),
+                                }
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .filter_map(|h| h.join().ok())
+                        .collect()
+                });
+                for batch in batches {
+                    all_docs.extend(batch);
+                }
+            } else {
+                let batches: Vec<(u64, Vec<(u8, bool, String, DocCardView)>)> =
+                    std::thread::scope(|s| {
+                        let handles: Vec<_> = tier1_entries
+                            .iter()
+                            .map(|entry| {
+                                let registry = &state_bg.registry;
+                                let t_slug = slug_bg.as_str();
+                                let opts_ref = &query_opts;
+                                let known = cached_count_for(entry, t_slug);
+                                s.spawn(move || {
+                                    let Some(reader) = registry.get_reader(&entry.pack_id) else {
+                                        return (0, Vec::new());
+                                    };
+                                    match reader.query_documents_by_taxon_with_known_total(
+                                        t_slug,
+                                        opts_ref,
+                                        per_source_fetch,
+                                        0,
+                                        known,
+                                    ) {
+                                        Ok((docs, pack_total)) => {
+                                            let cards = docs
+                                                .into_iter()
+                                                .map(|doc| {
+                                                    let is_qa = doc.doc_type == DocType::Qa;
+                                                    let card = DocCardView::from_catalog_record(
+                                                        entry, doc,
+                                                    );
+                                                    let sort_key =
+                                                        clean_alpha_sort_key(&card.title);
+                                                    (1, is_qa, sort_key, card)
+                                                })
+                                                .collect();
+                                            (pack_total, cards)
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                pack_id = %entry.pack_id,
+                                                taxon = %t_slug,
+                                                error = %err,
+                                                "failed to query documents by taxon; skipping pack"
+                                            );
+                                            (0, Vec::new())
+                                        }
+                                    }
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .filter_map(|h| h.join().ok())
+                            .collect()
+                    });
+                for (pack_total, cards) in batches {
+                    total_count = total_count.saturating_add(pack_total);
+                    all_docs.extend(cards);
                 }
             }
         }
@@ -1601,6 +2013,7 @@ async fn topic_handler(
 
 enum ReadOutcome {
     RedirectVideo(String),
+    RedirectArticle(String),
     NotFound(&'static str),
     InternalErr(PergamonError),
     Ready(Box<ReadTemplate>),
@@ -1626,7 +2039,34 @@ async fn read_handler(
 
         let doc = match pack.reader.get_document_by_slug(&slug) {
             Ok(doc) => doc,
-            Err(PergamonError::NotFound(_)) => return ReadOutcome::NotFound("Document not found"),
+            Err(PergamonError::NotFound(_)) => {
+                if let Some((target_pack, target_slug)) =
+                    resolve_wiki_link_across_packs(&state_bg.registry, &pack_id, &slug)
+                {
+                    return ReadOutcome::RedirectArticle(format!(
+                        "/read/{}/{}",
+                        percent_encode(&target_pack),
+                        percent_encode(&target_slug)
+                    ));
+                }
+                // MediaWiki redirect alias (e.g. `Franco-Soviet_pact` -> `Franco-Soviet Treaty
+                // of Mutual Assistance`): when the raw path looks like an unnormalized wiki link
+                // (contains uppercase, underscores, or path segments), fall back to Search
+                // instead of showing a dead 404.
+                let normalized = normalize_wiki_target_slug(&slug);
+                if !normalized.is_empty() && normalized != slug {
+                    let query_text = slug
+                        .trim_start_matches('/')
+                        .trim_start_matches("A/")
+                        .trim_start_matches("wiki/")
+                        .replace('_', " ");
+                    return ReadOutcome::RedirectArticle(format!(
+                        "/search?q={}",
+                        percent_encode(query_text.trim())
+                    ));
+                }
+                return ReadOutcome::NotFound("Document not found");
+            }
             Err(err) => return ReadOutcome::InternalErr(err),
         };
 
@@ -1675,10 +2115,22 @@ async fn read_handler(
                 Vec::new()
             }
         };
+        let is_wiki_article = doc.doc_type == DocType::Article;
+        let mut wiki_auto_toc: Vec<wiki_article::WikiTocEntry> = Vec::new();
         let formatted_body_html = if doc.doc_type == DocType::Book {
             book_pager::format_book_html(&stripped_body_html)
+        } else if is_wiki_article {
+            let formatted = wiki_article::format_wiki_article_html(&stripped_body_html, &doc.title);
+            wiki_auto_toc = formatted.auto_toc;
+            formatted.body_html
         } else {
             stripped_body_html
+        };
+        let wiki_read_time = if is_wiki_article && doc.word_count > 0 {
+            let mins = doc.word_count.div_ceil(220).max(1);
+            format!("{mins} min read")
+        } else {
+            String::new()
         };
         let full_body_html = apply_inline_highlights(&formatted_body_html, &raw_annotations);
         let annotations = raw_annotations
@@ -1797,6 +2249,17 @@ async fn read_handler(
                     page_num: entry.page,
                 })
                 .collect();
+        } else if is_wiki_article && !wiki_auto_toc.is_empty() && wiki_auto_toc.len() >= toc.len() {
+            toc = wiki_auto_toc
+                .into_iter()
+                .map(|entry| TocItemView {
+                    level: entry.level,
+                    href: format!("#{}", entry.id),
+                    id: entry.id,
+                    title: unescape_html_entities(&entry.title),
+                    page_num: 0,
+                })
+                .collect();
         } else {
             for item in &mut toc {
                 item.title = unescape_html_entities(&item.title);
@@ -1877,6 +2340,8 @@ async fn read_handler(
             annotations,
             related,
             is_book_mode,
+            is_wiki_article,
+            wiki_read_time,
             has_book_pages,
             book_page,
             book_total_pages,
@@ -1896,7 +2361,9 @@ async fn read_handler(
 
     match res {
         Ok(ReadOutcome::Ready(tmpl)) => render_template(tmpl.as_ref()),
-        Ok(ReadOutcome::RedirectVideo(target)) => Redirect::to(&target).into_response(),
+        Ok(ReadOutcome::RedirectVideo(target)) | Ok(ReadOutcome::RedirectArticle(target)) => {
+            Redirect::to(&target).into_response()
+        }
         Ok(ReadOutcome::NotFound(msg)) => not_found_response(msg),
         Ok(ReadOutcome::InternalErr(err)) => internal_error_response(&err),
         Err(err) => {
@@ -1904,6 +2371,126 @@ async fn read_handler(
             (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
         }
     }
+}
+
+/// Normalizes a raw relative MediaWiki/ZIM link target (e.g. `General_relativity`,
+/// `Princeton,_New_Jersey`, `A/Pandemic_H1N1/09_virus`) into Pergamon's lowercase
+/// kebab-case slug format (matching `pergamon_build::builder::slugify`).
+fn normalize_wiki_target_slug(raw: &str) -> String {
+    let mut s = raw.trim();
+    loop {
+        if let Some(rest) = s.strip_prefix('/') {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix("../") {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix("./") {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix("A/") {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix("wiki/") {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    if let Some(stripped) = s.strip_suffix(".html").or_else(|| s.strip_suffix(".htm")) {
+        s = stripped;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut prev_dash = false;
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+fn wiki_pack_family(pack_id: &str) -> &str {
+    if let Some((prefix, suffix)) = pack_id.rsplit_once('-')
+        && !prefix.is_empty()
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+    {
+        return prefix;
+    }
+    pack_id
+}
+
+/// Resolves an unnormalized or cross-shard wiki link (`General_relativity`,
+/// `ETH_Zurich`, `Princeton,_New_Jersey`) across the current pack, its sibling
+/// shards (in parallel), and other mounted article packs using O(log N) slug
+/// index lookups.
+fn resolve_wiki_link_across_packs(
+    registry: &PackRegistry,
+    current_pack_id: &str,
+    raw_slug: &str,
+) -> Option<(String, String)> {
+    let cand_slug = normalize_wiki_target_slug(raw_slug);
+    if cand_slug.is_empty() {
+        return None;
+    }
+
+    // 1. Check current pack with normalized slug first.
+    if cand_slug != raw_slug
+        && let Some(reader) = registry.get_reader(current_pack_id)
+        && let Ok(doc) = reader.get_document_by_slug(&cand_slug)
+    {
+        return Some((current_pack_id.to_owned(), doc.slug));
+    }
+
+    let current_family = wiki_pack_family(current_pack_id);
+    let mut sibling_ids: Vec<String> = Vec::new();
+    let mut other_article_ids: Vec<String> = Vec::new();
+    for entry in registry.list_catalog() {
+        if entry.pack_id == current_pack_id {
+            continue;
+        }
+        if wiki_pack_family(&entry.pack_id) == current_family {
+            sibling_ids.push(entry.pack_id);
+        } else if entry.has_any_doc_type(&[DocType::Article]) {
+            other_article_ids.push(entry.pack_id);
+        }
+    }
+
+    let probe_parallel = |pack_ids: &[String]| -> Option<(String, String)> {
+        if pack_ids.is_empty() {
+            return None;
+        }
+        let slug_ref = cand_slug.as_str();
+        let found: Vec<Option<(String, String)>> = std::thread::scope(|s| {
+            let handles: Vec<_> = pack_ids
+                .iter()
+                .map(|pid| {
+                    s.spawn(move || {
+                        let reader = registry.get_reader(pid)?;
+                        let doc = reader.get_document_by_slug(slug_ref).ok()?;
+                        Some((pid.clone(), doc.slug))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect()
+        });
+        found.into_iter().flatten().next()
+    };
+
+    // 2. Check sibling shards in parallel (e.g. wikipedia-en-01..20).
+    if let Some(hit) = probe_parallel(&sibling_ids) {
+        return Some(hit);
+    }
+
+    // 3. Check other mounted article packs in parallel (e.g. wikimed -> wikipedia).
+    probe_parallel(&other_article_ids)
 }
 
 async fn asset_handler(

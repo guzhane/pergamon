@@ -21,6 +21,7 @@ pub mod security;
 pub mod sync_routes;
 pub mod theme;
 pub mod upload_routes;
+pub mod wiki_article;
 pub mod wiki_routes;
 
 /// Starts the Pergamon HTTP server with the given configuration and runs until `Ctrl+C`.

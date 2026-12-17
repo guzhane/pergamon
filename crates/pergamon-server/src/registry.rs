@@ -52,6 +52,34 @@ impl PackCatalogEntry {
     pub fn has_any_doc_type(&self, allowed: &[DocType]) -> bool {
         self.doc_types.iter().any(|dt| allowed.contains(dt))
     }
+
+    /// Returns `true` if this pack has known document types and every one of them is in `allowed`.
+    /// When `true`, cached `pillar_counts` and `subtopic_counts` are exact for `allowed` with no
+    /// SQLite scan needed.
+    #[must_use]
+    pub fn all_doc_types_in(&self, allowed: &[DocType]) -> bool {
+        !self.doc_types.is_empty() && self.doc_types.iter().all(|dt| allowed.contains(dt))
+    }
+
+    /// Returns `true` for general-purpose reference encyclopedias (e.g. `wikipedia-en-*`)
+    /// that should be scoped strictly to the `education` (`education/reference`) pillar
+    /// rather than spilling noisy keyword matches into Medicine, Agriculture, Local, etc.
+    #[must_use]
+    pub fn is_education_reference_encyclopedia(&self) -> bool {
+        if self.pack_id.starts_with("wikipedia-") {
+            return true;
+        }
+        let total = self.meta.document_count;
+        if total < 50_000 || !self.all_doc_types_in(&[DocType::Article]) {
+            return false;
+        }
+        let ref_count = self
+            .subtopic_counts
+            .get("education/reference")
+            .copied()
+            .unwrap_or(0);
+        ref_count.saturating_mul(100) >= total.saturating_mul(80)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -585,7 +613,11 @@ impl PackRegistry {
         }
         let guard = self.inner.catalog.read().unwrap_or_else(|e| e.into_inner());
         for record in guard.values() {
+            let edu_only = record.entry.is_education_reference_encyclopedia();
             for (&slug, &count) in &record.entry.pillar_counts {
+                if edu_only && slug != "education" {
+                    continue;
+                }
                 *totals.entry(slug).or_insert(0) += count;
             }
         }

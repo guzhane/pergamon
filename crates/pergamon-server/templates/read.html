@@ -167,6 +167,206 @@
 </div>
 <script src="/static/reader.js" defer></script>
 
+{% else if is_wiki_article %}
+<div class="ws-shell wiki-shell"
+     id="wiki-article-root"
+     data-pack-id="{{ pack_id }}"
+     data-slug="{{ slug }}">
+  <aside class="ws-sidebar wiki-sidebar" aria-label="Article Contents and Related">
+    <div class="sb-head">
+      <a class="btn btn-sm" href="/">&larr; Library</a>
+    </div>
+
+    <input type="checkbox" id="wiki-outline-toggle" class="sb-collapse-toggle sr-only">
+    <label for="wiki-outline-toggle" class="sb-collapse-btn">Contents &amp; Related</label>
+    <div class="sb-collapse-body">
+      {% if !toc.is_empty() %}
+      <div class="sb-section">
+        <div class="sb-label">Contents</div>
+        <ul class="sb-links wiki-toc-list">
+          <li><a class="sb-link wiki-toc-top" href="#top">(Top)</a></li>
+          {% for item in toc %}
+          <li>
+            <a class="sb-link{% if item.level >= 3 %} wiki-toc-sub{% endif %}" href="{{ item.href }}">{{ item.title }}</a>
+          </li>
+          {% endfor %}
+        </ul>
+      </div>
+      {% endif %}
+
+      <div class="sb-section">
+        <div class="sb-label">Related Articles</div>
+        {% if related.is_empty() %}
+        <p class="muted muted-sm">No related articles yet.</p>
+        {% else %}
+        <ul class="sb-links">
+          {% for r in related %}
+          <li>
+            <a class="sb-link" href="{{ r.href }}">
+              <span>{{ r.title }}</span>
+              <span class="sb-link-sub">{{ r.pack_title }} &middot; {{ r.doc_type }}</span>
+            </a>
+          </li>
+          {% endfor %}
+        </ul>
+        {% endif %}
+      </div>
+    </div>
+  </aside>
+
+  <div class="ws-main wiki-main">
+    <article class="wiki-sheet">
+      <div class="reader-top wiki-top-bar">
+        <span class="mono mono-xs">{{ pack_title }}</span>
+        <div class="reader-top-actions">
+          {% if is_signed_in %}
+          <form class="bookmark-inline-form" action="/bookmarks/add" method="post">
+            <input type="hidden" name="pack_id" value="{{ pack_id }}">
+            <input type="hidden" name="slug" value="{{ slug }}">
+            <input type="hidden" name="title" value="{{ title }}">
+            <input type="hidden" name="redirect_to" value="/read/{{ pack_id }}/{{ slug }}">
+            <label for="wiki-bookmark-list" class="sr-only">Reading list</label>
+            <input id="wiki-bookmark-list" type="text" name="list_name" class="text-input text-input-sm" list="wiki-reading-list-options" placeholder="Saved" maxlength="64">
+            <datalist id="wiki-reading-list-options">
+              <option value="Saved"></option>
+              {% for list in reading_lists %}
+              {% if list != "Saved" %}
+              <option value="{{ list }}"></option>
+              {% endif %}
+              {% endfor %}
+            </datalist>
+            <button type="submit" class="btn btn-sm">{% if is_bookmarked %}Bookmarked ✓{% else %}Bookmark{% endif %}</button>
+          </form>
+          {% else %}
+          <a class="btn btn-sm" href="/profiles">Sign in to Bookmark</a>
+          {% endif %}
+          <a class="btn btn-sm btn-primary" href="/export/{{ pack_id }}/{{ slug }}">Field Sheet</a>
+          <span class="pill">Print: Ctrl+P / &#8984;P</span>
+        </div>
+      </div>
+
+      <header class="wiki-header" id="top">
+        <h1 class="wiki-title">{{ title }}</h1>
+        <div class="wiki-subtitle">
+          <span class="wiki-source">From {{ pack_title }}</span>
+          {% if !wiki_read_time.is_empty() %}
+          <span class="wiki-dot" aria-hidden="true">&middot;</span>
+          <span class="wiki-read-time">{{ wiki_read_time }}</span>
+          {% endif %}
+          {% if !author.is_empty() %}
+          <span class="wiki-dot" aria-hidden="true">&middot;</span>
+          <span>{{ author }}</span>
+          {% endif %}
+          {% if !taxa.is_empty() %}
+          <div class="wiki-taxa">
+            {% for t in taxa %}
+            <a class="pill" href="/topic/{{ t }}?filter=articles">{{ t }}</a>
+            {% endfor %}
+          </div>
+          {% endif %}
+        </div>
+      </header>
+
+      <div class="prose wiki-prose">{{ body_html|safe }}</div>
+
+      <details class="reader-notes-panel"{% if !annotations.is_empty() %} open{% endif %}>
+        <summary class="reader-notes-summary">
+          <span>Margin Notes &amp; Highlights</span>
+          <span class="pill">{{ annotations.len() }}</span>
+        </summary>
+        <div class="reader-notes-body">
+          {% if annotations.is_empty() %}
+          <p class="muted muted-md">No highlights or margin notes on this article yet.</p>
+          {% else %}
+          <div class="reader-notes-list">
+            {% for ann in annotations %}
+            <div class="reader-note-item">
+              <div class="catalog-meta">
+                <span class="pill">{{ ann.color }}</span>
+                {% if ann.is_public %}
+                <span class="pill pill-ok">Public</span>
+                {% else %}
+                <span class="pill">Private</span>
+                {% endif %}
+                <time class="mono">{{ ann.updated_at }}</time>
+                {% if ann.is_owner %}
+                <details class="confirm-delete ml-auto">
+                  <summary class="btn btn-sm">Delete</summary>
+                  <div class="confirm-delete-menu">
+                    <span class="confirm-delete-text">Delete this note?</span>
+                    <form action="/notes/delete" method="post" class="form-inline">
+                      <input type="hidden" name="annotation_id" value="{{ ann.annotation_id }}">
+                      <input type="hidden" name="redirect_to" value="/read/{{ pack_id }}/{{ slug }}">
+                      <button type="submit" class="btn btn-sm btn-danger">Confirm Delete</button>
+                    </form>
+                  </div>
+                </details>
+                {% endif %}
+              </div>
+              {% if !ann.text_quote.is_empty() %}
+              <p class="reader-note-quote"><mark class="hl hl-{{ ann.color }}">{{ ann.text_quote }}</mark></p>
+              {% endif %}
+              {% if !ann.note_body.is_empty() %}
+              <p class="reader-note-text">{{ ann.note_body }}</p>
+              {% endif %}
+            </div>
+            {% endfor %}
+          </div>
+          {% endif %}
+
+          {% if is_signed_in %}
+          <form class="reader-notes-form profile-form" action="/notes/add" method="post">
+            <div class="section-label section-label-tight">Add Highlight / Note</div>
+            <input type="hidden" name="pack_id" value="{{ pack_id }}">
+            <input type="hidden" name="slug" value="{{ slug }}">
+            <input type="hidden" name="doc_title" value="{{ title }}">
+            <input type="hidden" name="redirect_to" value="/read/{{ pack_id }}/{{ slug }}">
+
+            <div class="form-field">
+              <label class="form-label" for="wiki-note-quote">Passage to Highlight (optional exact text)</label>
+              <input id="wiki-note-quote" type="text" name="text_quote" class="text-input" maxlength="2000" placeholder="Paste an exact phrase from the article to highlight inline...">
+            </div>
+
+            <div class="form-field">
+              <label class="form-label" for="wiki-note-body">Margin Note</label>
+              <textarea id="wiki-note-body" name="note_body" class="text-input" rows="3" maxlength="8000" placeholder="Add your field observation, dosage reminder, or cross-reference..."></textarea>
+            </div>
+
+            <div class="profile-grid">
+              <div class="form-field">
+                <label class="form-label" for="wiki-note-color">Highlight Color</label>
+                <select id="wiki-note-color" name="color" class="sb-select">
+                  <option value="yellow" selected>Yellow</option>
+                  <option value="green">Green</option>
+                  <option value="blue">Blue</option>
+                  <option value="rose">Rose</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <span class="form-label">Visibility</span>
+                <label class="reader-note-checkbox">
+                  <input type="checkbox" name="is_public" value="1">
+                  <span>Public (visible to all local readers)</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="reader-top-actions">
+              <button type="submit" class="btn btn-primary btn-sm">Save Highlight / Note</button>
+              <a class="btn btn-sm" href="/notes">All My Notes &rarr;</a>
+            </div>
+          </form>
+          {% else %}
+          <p class="reader-notes-signin">
+            <a href="/profiles">Sign in to a local profile</a> to save bookmarks, text highlights, and private or shared margin notes.
+          </p>
+          {% endif %}
+        </div>
+      </details>
+    </article>
+  </div>
+</div>
+
 {% else %}
 <div class="ws-shell"
      id="book-reader-root"
