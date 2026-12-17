@@ -31,7 +31,9 @@ use pergamon_core::pack::types::{DocType, DocumentRecord};
 use pergamon_core::taxonomy::{CIVILIZATION_PILLARS, find_pillar, taxon_keywords};
 
 use crate::book_pager;
+use crate::place_view;
 use crate::qa_thread;
+use crate::tech_doc;
 use crate::wiki_article;
 use crate::keeper::client::KeeperClient;
 use crate::registry::{MountedPack, PackCatalogEntry, PackRegistry};
@@ -227,6 +229,9 @@ struct DocCardView {
     qa_answer_count: usize,
     qa_has_accepted: bool,
     qa_tags: Vec<String>,
+    is_place: bool,
+    place_population: u64,
+    place_badge: String,
 }
 
 fn format_word_count(wc: u64) -> String {
@@ -300,6 +305,9 @@ impl From<FederatedHit> for DocCardView {
             qa_answer_count: 0,
             qa_has_accepted: false,
             qa_tags: Vec::new(),
+            is_place: hit.doc_type == DocType::Place,
+            place_population: 0,
+            place_badge: String::new(),
         }
     }
 }
@@ -332,6 +340,28 @@ impl DocCardView {
         } else {
             (0, 0, false, Vec::new())
         };
+        let is_place = doc.doc_type == DocType::Place;
+        let (place_population, place_badge) = if is_place {
+            if let Some(pm) = place_view::parse_place_metadata(doc.metadata_json.as_deref()) {
+                let mut parts = Vec::new();
+                if !pm.country.is_empty() {
+                    parts.push(pm.country.clone());
+                }
+                if let Some(pop) = pm.population
+                    && pop > 0
+                {
+                    parts.push(format!("Pop. {}", place_view::format_population_compact(pop)));
+                }
+                if let Some(elev) = pm.elevation_m {
+                    parts.push(format!("{elev} m"));
+                }
+                (pm.population.unwrap_or(0), parts.join(" · "))
+            } else {
+                (0, String::new())
+            }
+        } else {
+            (0, String::new())
+        };
         let toc_headings = search::extract_toc_heading_titles(doc.toc_json.as_deref());
         let heading_refs: Vec<&str> = toc_headings.iter().map(String::as_str).collect();
         let raw_summary = doc
@@ -362,6 +392,9 @@ impl DocCardView {
             qa_answer_count,
             qa_has_accepted,
             qa_tags,
+            is_place,
+            place_population,
+            place_badge,
         }
     }
 
@@ -406,6 +439,9 @@ impl DocCardView {
             qa_answer_count: 0,
             qa_has_accepted: false,
             qa_tags: Vec::new(),
+            is_place: false,
+            place_population: 0,
+            place_badge: String::new(),
         }
     }
 }
@@ -489,7 +525,21 @@ struct ReadTemplate {
     is_book_mode: bool,
     is_wiki_article: bool,
     is_qa_thread: bool,
+    is_tech_doc: bool,
+    is_place_view: bool,
     wiki_read_time: String,
+    tech_kind_label: String,
+    tech_kind_class: String,
+    tech_line_count: usize,
+    tech_back_href: String,
+    place_coords: String,
+    place_decimal_coords: String,
+    place_elevation: String,
+    place_population: String,
+    place_country: String,
+    place_feature_label: String,
+    place_map_href: String,
+    place_search_href: String,
     qa_score: i64,
     qa_answer_count: usize,
     qa_has_accepted: bool,
@@ -1338,6 +1388,8 @@ fn compare_topic_docs(
                     .cmp(&a.3.qa_has_accepted)
                     .then_with(|| b.3.qa_score.cmp(&a.3.qa_score))
                     .then_with(|| b.3.qa_answer_count.cmp(&a.3.qa_answer_count))
+            } else if a.3.is_place && b.3.is_place {
+                b.3.place_population.cmp(&a.3.place_population)
             } else {
                 featured_rank_key(&a.3).cmp(&featured_rank_key(&b.3))
             }
@@ -1718,6 +1770,12 @@ async fn topic_handler(
                 && author_bg.is_empty()
                 && letter_bg.is_empty()
                 && search_bg.is_empty();
+            let can_fast_place_browse = filter == TopicFilter::All
+                && sort == TopicSort::Featured
+                && lang_bg.is_empty()
+                && author_bg.is_empty()
+                && letter_bg.is_empty()
+                && search_bg.is_empty();
             let batches: Vec<(u64, Vec<(u8, bool, String, DocCardView)>)> =
                 std::thread::scope(|s| {
                     let handles: Vec<_> = tier0_entries
@@ -1731,6 +1789,10 @@ async fn topic_handler(
                                 && known.is_some()
                                 && entry.meta.document_count >= 50_000
                                 && entry.all_doc_types_in(&[DocType::Qa]);
+                            let use_fast_place = can_fast_place_browse
+                                && known.is_some()
+                                && entry.meta.document_count >= 50_000
+                                && entry.all_doc_types_in(&[DocType::Place]);
                             s.spawn(move || {
                                 let Some(reader) = registry.get_reader(&entry.pack_id) else {
                                     return (0, Vec::new());
@@ -1760,6 +1822,36 @@ async fn topic_handler(
                                                 taxon = %t_slug,
                                                 error = %err,
                                                 "failed to query featured Q&A documents; skipping pack"
+                                            );
+                                            (0, Vec::new())
+                                        }
+                                    };
+                                }
+                                if use_fast_place {
+                                    let pack_total = known.unwrap_or(0);
+                                    return match reader.query_featured_place_documents(
+                                        t_slug,
+                                        per_source_fetch,
+                                        0,
+                                    ) {
+                                        Ok(docs) => {
+                                            let cards = docs
+                                                .into_iter()
+                                                .map(|doc| {
+                                                    let card =
+                                                        DocCardView::from_catalog_record(entry, doc);
+                                                    let sort_key = clean_alpha_sort_key(&card.title);
+                                                    (0, false, sort_key, card)
+                                                })
+                                                .collect();
+                                            (pack_total, cards)
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                pack_id = %entry.pack_id,
+                                                taxon = %t_slug,
+                                                error = %err,
+                                                "failed to query featured place documents; skipping pack"
                                             );
                                             (0, Vec::new())
                                         }
@@ -2208,9 +2300,25 @@ async fn read_handler(
                 Vec::new()
             }
         };
-        let is_wiki_article = doc.doc_type == DocType::Article;
         let is_qa_thread = doc.doc_type == DocType::Qa;
+        let is_place_view = doc.doc_type == DocType::Place
+            && place_view::parse_place_metadata(doc.metadata_json.as_deref()).is_some();
+        let is_tech_doc = doc.doc_type == DocType::Article
+            && tech_doc::is_technical_doc(&pack.pack_id, &doc.slug, &stripped_body_html);
+        let is_wiki_article = doc.doc_type == DocType::Article && !is_tech_doc;
         let mut wiki_auto_toc: Vec<wiki_article::WikiTocEntry> = Vec::new();
+        let mut tech_auto_toc: Vec<tech_doc::TechTocEntry> = Vec::new();
+        let mut tech_kind_label = String::new();
+        let mut tech_kind_class = String::new();
+        let mut tech_line_count: usize = 0;
+        let mut place_coords = String::new();
+        let mut place_decimal_coords = String::new();
+        let mut place_elevation = String::new();
+        let mut place_population = String::new();
+        let mut place_country = String::new();
+        let mut place_feature_label = String::new();
+        let mut place_map_href = String::new();
+        let mut place_search_href = String::new();
         let mut qa_score: i64 = 0;
         let mut qa_answer_count: usize = 0;
         let mut qa_has_accepted = false;
@@ -2218,10 +2326,35 @@ async fn read_handler(
         let mut qa_toc: Vec<qa_thread::QaTocEntry> = Vec::new();
         let formatted_body_html = if doc.doc_type == DocType::Book {
             book_pager::format_book_html(&stripped_body_html)
+        } else if is_tech_doc {
+            let formatted = tech_doc::format_tech_doc_html(&doc.slug, &stripped_body_html);
+            tech_kind_label = formatted.kind_label;
+            tech_kind_class = formatted.kind_class;
+            tech_line_count = formatted.line_count;
+            tech_auto_toc = formatted.toc;
+            formatted.body_html
         } else if is_wiki_article {
             let formatted = wiki_article::format_wiki_article_html(&stripped_body_html, &doc.title);
             wiki_auto_toc = formatted.auto_toc;
             formatted.body_html
+        } else if is_place_view {
+            if let Some(pm) = place_view::parse_place_metadata(doc.metadata_json.as_deref()) {
+                place_coords = place_view::format_hemisphere_coords(pm.lat, pm.lon);
+                place_decimal_coords = format!("{:.5}, {:.5}", pm.lat, pm.lon);
+                if let Some(elev) = pm.elevation_m {
+                    place_elevation = format!("{elev} m");
+                }
+                if let Some(pop) = pm.population
+                    && pop > 0
+                {
+                    place_population = place_view::format_population(pop);
+                }
+                place_country = pm.country.clone();
+                place_feature_label = place_view::feature_class_label(&pm.feature_class);
+                place_map_href = place_view::build_map_href(&pm, &doc.slug);
+                place_search_href = format!("/search?q={}", percent_encode(&doc.title));
+            }
+            String::new()
         } else if is_qa_thread {
             let qa_meta = qa_thread::parse_qa_metadata(doc.metadata_json.as_deref());
             let formatted = qa_thread::format_qa_thread_html(&stripped_body_html, qa_meta.as_ref());
@@ -2369,6 +2502,17 @@ async fn read_handler(
                     page_num: entry.page,
                 })
                 .collect();
+        } else if is_tech_doc && !tech_auto_toc.is_empty() {
+            toc = tech_auto_toc
+                .into_iter()
+                .map(|entry| TocItemView {
+                    level: entry.level,
+                    href: format!("#{}", entry.id),
+                    id: entry.id,
+                    title: unescape_html_entities(&entry.title),
+                    page_num: 0,
+                })
+                .collect();
         } else if is_wiki_article && !wiki_auto_toc.is_empty() && wiki_auto_toc.len() >= toc.len() {
             toc = wiki_auto_toc
                 .into_iter()
@@ -2418,12 +2562,11 @@ async fn read_handler(
             .reader
             .list_document_taxa(doc.doc_id)
             .unwrap_or_default();
-        if is_qa_thread
-            && let Some(entry) = state_bg
-                .registry
-                .list_catalog()
-                .into_iter()
-                .find(|e| e.pack_id == pack.pack_id)
+        if let Some(entry) = state_bg
+            .registry
+            .list_catalog()
+            .into_iter()
+            .find(|e| e.pack_id == pack.pack_id)
         {
             taxa.retain(|t| {
                 let p = t.split('/').next().unwrap_or(t);
@@ -2446,6 +2589,11 @@ async fn read_handler(
             format!("/topic/{first_taxon}?filter=qa")
         } else {
             "/".to_owned()
+        };
+        let tech_back_href = if let Some(first_taxon) = taxa.first() {
+            format!("/topic/{first_taxon}?filter=all")
+        } else {
+            "/topic/computing?filter=all".to_owned()
         };
         let mut display_author = doc
             .author
@@ -2484,7 +2632,21 @@ async fn read_handler(
             is_book_mode,
             is_wiki_article,
             is_qa_thread,
+            is_tech_doc,
+            is_place_view,
             wiki_read_time,
+            tech_kind_label,
+            tech_kind_class,
+            tech_line_count,
+            tech_back_href,
+            place_coords,
+            place_decimal_coords,
+            place_elevation,
+            place_population,
+            place_country,
+            place_feature_label,
+            place_map_href,
+            place_search_href,
             qa_score,
             qa_answer_count,
             qa_has_accepted,

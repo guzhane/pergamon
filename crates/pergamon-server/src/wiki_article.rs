@@ -46,6 +46,7 @@ pub struct FormattedWikiArticle {
 #[must_use]
 pub fn format_wiki_article_html(raw_html: &str, doc_title: &str) -> FormattedWikiArticle {
     let cleaned = strip_leading_wiki_noise(raw_html, doc_title);
+    let cleaned = strip_trailing_hidden_categories(&cleaned);
     let (with_tables, has_infobox) = classify_wiki_tables(&cleaned);
     let with_figures = classify_wiki_figures(&with_tables);
     let (with_headings, auto_toc) = ensure_heading_ids_and_extract_toc(&with_figures);
@@ -57,6 +58,29 @@ pub fn format_wiki_article_html(raw_html: &str, doc_title: &str) -> FormattedWik
         auto_toc,
         has_infobox,
     }
+}
+
+/// Strips MediaWiki ZIM `Hidden categories:<ul>...</ul>` editor maintenance noise
+/// (e.g. "Articles with short description", "Use dmy dates from...") that Kiwix ZIMs
+/// append to WikiMed and MDWiki articles.
+fn strip_trailing_hidden_categories(html: &str) -> String {
+    let marker = "Hidden categories:";
+    let Some(start) = html.rfind(marker) else {
+        return html.to_owned();
+    };
+    let after = &html[start + marker.len()..];
+    let trimmed = after.trim_start();
+    if let Some(ul_end_rel) = trimmed.find("</ul>")
+        && trimmed.starts_with("<ul")
+    {
+        let ws_len = after.len() - trimmed.len();
+        let remove_end = start + marker.len() + ws_len + ul_end_rel + "</ul>".len();
+        let mut out = String::with_capacity(html.len());
+        out.push_str(&html[..start]);
+        out.push_str(&html[remove_end..]);
+        return out;
+    }
+    html.to_owned()
 }
 
 /// Strips leading empty `<a></a>` / `<p></p>` / whitespace noise and any

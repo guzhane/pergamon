@@ -4296,3 +4296,210 @@ body.theme-eink .wiki-prose table.wiki-infobox > tr:first-child > th[colspan="2"
     padding: 16px 14px;
   }
 }
+
+/* -------------------------------------------------------------------------
+   Dedicated Technical Reference View (Man Pages, Source Code, RFCs, Texinfo)
+   ------------------------------------------------------------------------- */
+
+.tech-header {
+  margin-bottom: 22px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--border-strong);
+  scroll-margin-top: 80px;
+}
+
+.tech-header-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 8px;
+}
+
+.tech-kind-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--accent);
+  background: var(--surface-subtle);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.tech-title {
+  font-family: var(--font-mono);
+  font-size: 1.6rem;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--ink);
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.tech-taxa {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.tech-prose {
+  max-width: none;
+  font-size: 0.96rem;
+  line-height: 1.65;
+}
+
+.tech-prose h2 {
+  font-size: 1.2rem;
+  font-weight: 600;
+  margin: 26px 0 10px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+  scroll-margin-top: 84px;
+}
+
+.tech-prose h3 {
+  font-size: 1.02rem;
+  font-weight: 600;
+  margin: 20px 0 8px;
+  scroll-margin-top: 84px;
+}
+
+.tech-prose var {
+  font-family: var(--font-mono);
+  font-style: italic;
+  color: var(--accent);
+}
+
+.tech-prose code {
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--surface-subtle);
+}
+
+.tech-code-frame {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+
+.tech-pre {
+  margin: 0;
+  padding: 14px 18px;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 0.84rem;
+  line-height: 1.55;
+  background: var(--surface-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.tech-pre code {
+  padding: 0;
+  background: transparent;
+  font-size: inherit;
+}
+
+.tech-man-section {
+  margin-bottom: 18px;
+  scroll-margin-top: 84px;
+}
+
+.tech-man-heading {
+  font-family: var(--font-mono);
+  font-size: 0.95rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--accent);
+  margin: 18px 0 8px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.tech-man-banner {
+  border: 1px solid var(--border);
+  margin-bottom: 16px;
+}
+
+/* -------------------------------------------------------------------------
+   Dedicated Gazetteer Place View (DocType::Place)
+   ------------------------------------------------------------------------- */
+
+.place-sidebar-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.place-header {
+  margin-bottom: 24px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--border-strong);
+}
+
+.place-kicker {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.place-title {
+  font-family: var(--font-sans);
+  font-size: 2rem;
+  font-weight: var(--weight-medium);
+  line-height: 1.18;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+  margin: 0 0 8px;
+}
+
+.place-coords-hero {
+  font-size: 0.95rem;
+  color: var(--ink-muted);
+  margin: 0;
+}
+
+.place-facts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 12px;
+  margin-bottom: 24px;
+}
+
+.place-fact-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+}
+
+.place-fact-label {
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink-muted);
+}
+
+.place-fact-value {
+  font-size: 1.05rem;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.place-cta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}

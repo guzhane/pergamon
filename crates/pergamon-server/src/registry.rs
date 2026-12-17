@@ -85,17 +85,18 @@ impl PackCatalogEntry {
     ///
     /// - General-purpose reference encyclopedias (e.g. `wikipedia-en-*`) are scoped strictly
     ///   to `"education"`.
-    /// - Domain-specific Q&A packs (e.g. Stack Exchange packs where `>= 80%` of threads belong
-    ///   to their configured pillar(s) such as `"computing"`) are scoped strictly to those
-    ///   dominant pillar(s) so keyword spillover in answers (e.g. "pipe", "root", "virus",
-    ///   "battery", "history") never pollutes Medicine, Agriculture, Local, etc.
+    /// - Domain-specific packs (`>= 100` docs, or any Q&A pack) where one or more pillars
+    ///   hold `>= 80%` of the pack's documents (e.g. `wikimed-clinical` -> `medicine`,
+    ///   `gardenology-botany` -> `agriculture` + `medicine`, `bootstrap-os-compilers` ->
+    ///   `computing`, `stackexchange-*` -> configured pillar(s)) are scoped strictly to those
+    ///   dominant pillar(s) so body-text keyword spillover never pollutes unrelated pillars.
     #[must_use]
     pub fn allows_pillar(&self, pillar: &str) -> bool {
         if self.is_education_reference_encyclopedia() {
             return pillar == "education";
         }
         let total = self.meta.document_count;
-        if total > 0 && self.all_doc_types_in(&[DocType::Qa]) {
+        if total >= 100 || (total > 0 && self.all_doc_types_in(&[DocType::Qa])) {
             let has_dominant = self
                 .pillar_counts
                 .values()

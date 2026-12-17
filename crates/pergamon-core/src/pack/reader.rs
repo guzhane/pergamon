@@ -1381,6 +1381,83 @@ impl PackReader {
         Ok(docs)
     }
 
+    /// Fast sampled browse for large gazetteer packs (`>= 50k` places such as GeoNames):
+    /// returns major populated places (`population >= 100_000`) first without a full-table
+    /// sort, falling back to any place in the taxon if fewer than `limit` match.
+    pub fn query_featured_place_documents(
+        &self,
+        taxon_slug: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<DocumentRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let (range_start, range_end) = taxon_range_bounds(taxon_slug);
+        let conn = self.lock_conn();
+        let limit_i64 = i64::try_from(limit).unwrap_or(25);
+        let offset_i64 = i64::try_from(offset).unwrap_or(0);
+
+        let sql_major = "SELECT d.doc_id, d.slug, d.parent_doc_id, d.doc_type, d.title, d.subtitle,
+                                d.author, d.published_year, d.language, d.summary, d.content_format,
+                                d.block_id, d.block_offset, d.block_length, d.toc_json,
+                                d.metadata_json, d.word_count
+                         FROM documents d
+                         WHERE d.doc_type = 'place'
+                           AND d.doc_id IN (
+                               SELECT dt.doc_id FROM document_taxonomy dt
+                               WHERE dt.taxon_slug = ?1 OR (dt.taxon_slug >= ?2 AND dt.taxon_slug < ?3)
+                           )
+                           AND CAST(COALESCE(json_extract(d.metadata_json, '$.population'), 0) AS INTEGER) >= 100000
+                         LIMIT ?4 OFFSET ?5";
+        let mut stmt = conn.prepare(sql_major)?;
+        let mut rows = stmt.query(params![
+            taxon_slug,
+            range_start.as_str(),
+            range_end.as_str(),
+            limit_i64,
+            offset_i64
+        ])?;
+        let mut docs = Vec::new();
+        while let Some(row) = rows.next()? {
+            docs.push(raw_document_from_row(row)?.into_record()?);
+        }
+        if docs.len() >= limit {
+            return Ok(docs);
+        }
+
+        let sql_any = "SELECT d.doc_id, d.slug, d.parent_doc_id, d.doc_type, d.title, d.subtitle,
+                              d.author, d.published_year, d.language, d.summary, d.content_format,
+                              d.block_id, d.block_offset, d.block_length, d.toc_json,
+                              d.metadata_json, d.word_count
+                       FROM documents d
+                       WHERE d.doc_type = 'place'
+                         AND d.doc_id IN (
+                             SELECT dt.doc_id FROM document_taxonomy dt
+                             WHERE dt.taxon_slug = ?1 OR (dt.taxon_slug >= ?2 AND dt.taxon_slug < ?3)
+                         )
+                       LIMIT ?4 OFFSET ?5";
+        let mut stmt2 = conn.prepare(sql_any)?;
+        let mut rows2 = stmt2.query(params![
+            taxon_slug,
+            range_start.as_str(),
+            range_end.as_str(),
+            limit_i64,
+            offset_i64
+        ])?;
+        let mut seen: std::collections::HashSet<i64> = docs.iter().map(|d| d.doc_id).collect();
+        while let Some(row) = rows2.next()? {
+            let rec = raw_document_from_row(row)?.into_record()?;
+            if seen.insert(rec.doc_id) {
+                docs.push(rec);
+                if docs.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(docs)
+    }
+
     /// Counts distinct matching documents for `pillar_slug` and every subtopic under it
     /// (`"{pillar_slug}/..."`), applying the same filters as [`Self::query_documents_by_taxon`].
     ///

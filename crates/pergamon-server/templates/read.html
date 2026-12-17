@@ -587,6 +587,202 @@
   </div>
 </div>
 
+{% else if is_tech_doc %}
+<div class="ws-shell wiki-shell tech-shell"
+     id="tech-doc-root"
+     data-pack-id="{{ pack_id }}"
+     data-slug="{{ slug }}">
+  <aside class="ws-sidebar wiki-sidebar tech-sidebar" aria-label="Document Outline and Related">
+    <div class="sb-head">
+      <a class="btn btn-sm" href="{{ tech_back_href }}">&larr; Back to Docs</a>
+    </div>
+
+    <input type="checkbox" id="tech-outline-toggle" class="sb-collapse-toggle sr-only">
+    <label for="tech-outline-toggle" class="sb-collapse-btn">Outline &amp; Related</label>
+    <div class="sb-collapse-body">
+      {% if !toc.is_empty() %}
+      <div class="sb-section">
+        <div class="sb-label">Sections</div>
+        <ul class="sb-links wiki-toc-list">
+          <li><a class="sb-link wiki-toc-top" href="#top">(Top)</a></li>
+          {% for item in toc %}
+          <li>
+            <a class="sb-link{% if item.level >= 3 %} wiki-toc-sub{% endif %}" href="{{ item.href }}">{{ item.title }}</a>
+          </li>
+          {% endfor %}
+        </ul>
+      </div>
+      {% endif %}
+
+      <div class="sb-section">
+        <div class="sb-label">Related</div>
+        {% if related.is_empty() %}
+        <p class="muted muted-sm">No related docs yet.</p>
+        {% else %}
+        <ul class="sb-links">
+          {% for r in related %}
+          <li>
+            <a class="sb-link" href="{{ r.href }}">
+              <span>{{ r.title }}</span>
+              <span class="sb-link-sub">{{ r.pack_title }} &middot; {{ r.doc_type }}</span>
+            </a>
+          </li>
+          {% endfor %}
+        </ul>
+        {% endif %}
+      </div>
+    </div>
+  </aside>
+
+  <div class="ws-main wiki-main tech-main">
+    <article class="wiki-sheet tech-sheet">
+      <div class="reader-top wiki-top-bar">
+        <span class="mono mono-xs">{{ pack_title }}</span>
+        <div class="reader-top-actions">
+          {% if is_signed_in %}
+          <form class="bookmark-inline-form" action="/bookmarks/add" method="post">
+            <input type="hidden" name="pack_id" value="{{ pack_id }}">
+            <input type="hidden" name="slug" value="{{ slug }}">
+            <input type="hidden" name="title" value="{{ title }}">
+            <input type="hidden" name="redirect_to" value="/read/{{ pack_id }}/{{ slug }}">
+            <button type="submit" class="btn btn-sm">{% if is_bookmarked %}Bookmarked ✓{% else %}Bookmark{% endif %}</button>
+          </form>
+          {% else %}
+          <a class="btn btn-sm" href="/profiles">Sign in to Bookmark</a>
+          {% endif %}
+          <a class="btn btn-sm btn-primary" href="/export/{{ pack_id }}/{{ slug }}">Field Sheet</a>
+        </div>
+      </div>
+
+      <header class="tech-header" id="top">
+        <div class="tech-header-badges">
+          <span class="tech-kind-badge {{ tech_kind_class }}">{{ tech_kind_label }}</span>
+          {% if tech_line_count > 0 %}
+          <span class="mono mono-xs muted">{{ tech_line_count }} lines</span>
+          {% endif %}
+          <span class="mono mono-xs muted">{{ slug }}</span>
+        </div>
+        <h1 class="tech-title">{{ title }}</h1>
+        {% if !taxa.is_empty() %}
+        <div class="tech-taxa">
+          {% for t in taxa %}
+          <a class="pill" href="/topic/{{ t }}?filter=all">{{ t }}</a>
+          {% endfor %}
+        </div>
+        {% endif %}
+      </header>
+
+      <div class="prose tech-prose">{{ body_html|safe }}</div>
+    </article>
+  </div>
+</div>
+
+{% else if is_place_view %}
+<div class="ws-shell wiki-shell place-shell"
+     id="place-view-root"
+     data-pack-id="{{ pack_id }}"
+     data-slug="{{ slug }}">
+  <aside class="ws-sidebar wiki-sidebar place-sidebar" aria-label="Map and Related">
+    <div class="sb-head">
+      <a class="btn btn-sm" href="/maps">&larr; Offline Maps</a>
+    </div>
+
+    <div class="sb-section">
+      <div class="sb-label">Quick Actions</div>
+      <div class="place-sidebar-actions">
+        <a class="btn btn-primary btn-sm" href="{{ place_map_href }}">Open on Offline Map &rarr;</a>
+        <a class="btn btn-sm" href="{{ place_search_href }}">Search Library</a>
+      </div>
+    </div>
+
+    <div class="sb-section">
+      <div class="sb-label">Related in Library</div>
+      {% if related.is_empty() %}
+      <p class="muted muted-sm">No related articles found yet.</p>
+      {% else %}
+      <ul class="sb-links">
+        {% for r in related %}
+        <li>
+          <a class="sb-link" href="{{ r.href }}">
+            <span>{{ r.title }}</span>
+            <span class="sb-link-sub">{{ r.pack_title }} &middot; {{ r.doc_type }}</span>
+          </a>
+        </li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </div>
+  </aside>
+
+  <div class="ws-main wiki-main place-main">
+    <article class="wiki-sheet place-sheet">
+      <div class="reader-top wiki-top-bar">
+        <span class="mono mono-xs">{{ pack_title }}</span>
+        <div class="reader-top-actions">
+          {% if is_signed_in %}
+          <form class="bookmark-inline-form" action="/bookmarks/add" method="post">
+            <input type="hidden" name="pack_id" value="{{ pack_id }}">
+            <input type="hidden" name="slug" value="{{ slug }}">
+            <input type="hidden" name="title" value="{{ title }}">
+            <input type="hidden" name="redirect_to" value="/read/{{ pack_id }}/{{ slug }}">
+            <button type="submit" class="btn btn-sm">{% if is_bookmarked %}Bookmarked ✓{% else %}Bookmark{% endif %}</button>
+          </form>
+          {% else %}
+          <a class="btn btn-sm" href="/profiles">Sign in to Bookmark</a>
+          {% endif %}
+          <a class="btn btn-sm btn-primary" href="{{ place_map_href }}">Open on Map &rarr;</a>
+        </div>
+      </div>
+
+      <header class="place-header" id="top">
+        <div class="place-kicker">
+          <span class="pill">{{ place_feature_label }}</span>
+          {% if !place_country.is_empty() %}
+          <span class="lang-badge">{{ place_country }}</span>
+          {% endif %}
+        </div>
+        <h1 class="place-title">{{ title }}</h1>
+        <p class="place-coords-hero mono">{{ place_coords }}</p>
+      </header>
+
+      <section class="place-facts-grid" aria-label="Geographic details">
+        <div class="place-fact-card">
+          <span class="place-fact-label">Coordinates (WGS84)</span>
+          <span class="place-fact-value mono">{{ place_decimal_coords }}</span>
+        </div>
+        {% if !place_population.is_empty() %}
+        <div class="place-fact-card">
+          <span class="place-fact-label">Population</span>
+          <span class="place-fact-value">{{ place_population }}</span>
+        </div>
+        {% endif %}
+        {% if !place_elevation.is_empty() %}
+        <div class="place-fact-card">
+          <span class="place-fact-label">Elevation</span>
+          <span class="place-fact-value mono">{{ place_elevation }}</span>
+        </div>
+        {% endif %}
+        {% if !place_country.is_empty() %}
+        <div class="place-fact-card">
+          <span class="place-fact-label">Country Code</span>
+          <span class="place-fact-value mono">{{ place_country }}</span>
+        </div>
+        {% endif %}
+        <div class="place-fact-card">
+          <span class="place-fact-label">Feature Type</span>
+          <span class="place-fact-value">{{ place_feature_label }}</span>
+        </div>
+      </section>
+
+      <div class="place-cta-row">
+        <a class="btn btn-primary" href="{{ place_map_href }}">View on Offline Map &rarr;</a>
+        <a class="btn" href="{{ place_search_href }}">Search Library for &ldquo;{{ title }}&rdquo;</a>
+        <a class="btn" href="/export/{{ pack_id }}/{{ slug }}">Export Field Sheet</a>
+      </div>
+    </article>
+  </div>
+</div>
+
 {% else %}
 <div class="ws-shell"
      id="book-reader-root"

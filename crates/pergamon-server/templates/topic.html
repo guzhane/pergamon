@@ -180,6 +180,8 @@
             <span class="qa-card-badge">{{ d.qa_score }} votes</span>
             <span class="qa-card-badge{% if d.qa_has_accepted %} is-accepted{% endif %}">{% if d.qa_has_accepted %}&#10003; {% endif %}{{ d.qa_answer_count }} {% if d.qa_answer_count == 1 %}answer{% else %}answers{% endif %}</span>
           </span>
+          {% else if d.is_place && !d.place_badge.is_empty() %}
+          <span class="qa-card-badge">{{ d.place_badge }}</span>
           {% else %}
           <span>&middot;</span>
           <span>{{ d.doc_type }}</span>
