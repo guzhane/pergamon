@@ -31,6 +31,7 @@ use pergamon_core::pack::types::{DocType, DocumentRecord};
 use pergamon_core::taxonomy::{CIVILIZATION_PILLARS, find_pillar, taxon_keywords};
 
 use crate::book_pager;
+use crate::qa_thread;
 use crate::wiki_article;
 use crate::keeper::client::KeeperClient;
 use crate::registry::{MountedPack, PackCatalogEntry, PackRegistry};
@@ -221,6 +222,11 @@ struct DocCardView {
     published_year: Option<i64>,
     word_count: u64,
     word_count_label: String,
+    is_qa: bool,
+    qa_score: i64,
+    qa_answer_count: usize,
+    qa_has_accepted: bool,
+    qa_tags: Vec<String>,
 }
 
 fn format_word_count(wc: u64) -> String {
@@ -289,6 +295,11 @@ impl From<FederatedHit> for DocCardView {
             published_year: None,
             word_count: 0,
             word_count_label: String::new(),
+            is_qa: hit.doc_type == DocType::Qa,
+            qa_score: 0,
+            qa_answer_count: 0,
+            qa_has_accepted: false,
+            qa_tags: Vec::new(),
         }
     }
 }
@@ -301,11 +312,26 @@ impl DocCardView {
             format!("/read/{}/{}", entry.pack_id, doc.slug)
         };
         let title = unescape_html_entities(&doc.title);
-        let author = doc
+        let mut author = doc
             .author
             .as_deref()
             .map(unescape_html_entities)
             .unwrap_or_default();
+        let is_qa = doc.doc_type == DocType::Qa;
+        let (qa_score, qa_answer_count, qa_has_accepted, qa_tags) = if is_qa {
+            if qa_thread::is_synthetic_se_author(&author) {
+                author.clear();
+            }
+            if let Some(meta) = qa_thread::parse_qa_metadata(doc.metadata_json.as_deref()) {
+                let mut tags = meta.tags;
+                tags.truncate(4);
+                (meta.score, meta.answer_count, meta.has_accepted_answer, tags)
+            } else {
+                (0, 0, false, Vec::new())
+            }
+        } else {
+            (0, 0, false, Vec::new())
+        };
         let toc_headings = search::extract_toc_heading_titles(doc.toc_json.as_deref());
         let heading_refs: Vec<&str> = toc_headings.iter().map(String::as_str).collect();
         let raw_summary = doc
@@ -331,6 +357,11 @@ impl DocCardView {
             published_year: doc.published_year,
             word_count,
             word_count_label,
+            is_qa,
+            qa_score,
+            qa_answer_count,
+            qa_has_accepted,
+            qa_tags,
         }
     }
 
@@ -370,6 +401,11 @@ impl DocCardView {
             published_year: None,
             word_count: 0,
             word_count_label: String::new(),
+            is_qa: false,
+            qa_score: 0,
+            qa_answer_count: 0,
+            qa_has_accepted: false,
+            qa_tags: Vec::new(),
         }
     }
 }
@@ -452,7 +488,15 @@ struct ReadTemplate {
     related: Vec<DocCardView>,
     is_book_mode: bool,
     is_wiki_article: bool,
+    is_qa_thread: bool,
     wiki_read_time: String,
+    qa_score: i64,
+    qa_answer_count: usize,
+    qa_has_accepted: bool,
+    qa_tags: Vec<String>,
+    qa_year: String,
+    qa_toc: Vec<qa_thread::QaTocEntry>,
+    qa_back_href: String,
     has_book_pages: bool,
     book_page: usize,
     book_total_pages: usize,
@@ -1288,7 +1332,16 @@ fn compare_topic_docs(
         return base;
     }
     let primary = match sort {
-        TopicSort::Featured => featured_rank_key(&a.3).cmp(&featured_rank_key(&b.3)),
+        TopicSort::Featured => {
+            if a.3.is_qa && b.3.is_qa {
+                b.3.qa_has_accepted
+                    .cmp(&a.3.qa_has_accepted)
+                    .then_with(|| b.3.qa_score.cmp(&a.3.qa_score))
+                    .then_with(|| b.3.qa_answer_count.cmp(&a.3.qa_answer_count))
+            } else {
+                featured_rank_key(&a.3).cmp(&featured_rank_key(&b.3))
+            }
+        }
         TopicSort::Relevance => {
             relevance_tier(&a.3, search_terms).cmp(&relevance_tier(&b.3, search_terms))
         }
@@ -1422,10 +1475,10 @@ async fn topic_handler(
         let mut tier0_entries = Vec::new();
         let mut tier1_entries = Vec::new();
         for entry in catalog {
-            let edu_ref_only = entry.is_education_reference_encyclopedia();
-            if edu_ref_only && requested_pillar != "education" {
+            if !entry.allows_pillar(requested_pillar) {
                 continue;
             }
+            let edu_ref_only = entry.is_education_reference_encyclopedia();
             let p_count = entry
                 .pillar_counts
                 .get(pillar_slug_bg.as_str())
@@ -1659,6 +1712,12 @@ async fn topic_handler(
                 }
             }
         } else if !tier0_entries.is_empty() {
+            let can_fast_qa_browse = filter == TopicFilter::Qa
+                && sort == TopicSort::Featured
+                && lang_bg.is_empty()
+                && author_bg.is_empty()
+                && letter_bg.is_empty()
+                && search_bg.is_empty();
             let batches: Vec<(u64, Vec<(u8, bool, String, DocCardView)>)> =
                 std::thread::scope(|s| {
                     let handles: Vec<_> = tier0_entries
@@ -1668,10 +1727,44 @@ async fn topic_handler(
                             let t_slug = slug_bg.as_str();
                             let opts_ref = &query_opts;
                             let known = cached_count_for(entry, t_slug);
+                            let use_fast_qa = can_fast_qa_browse
+                                && known.is_some()
+                                && entry.meta.document_count >= 50_000
+                                && entry.all_doc_types_in(&[DocType::Qa]);
                             s.spawn(move || {
                                 let Some(reader) = registry.get_reader(&entry.pack_id) else {
                                     return (0, Vec::new());
                                 };
+                                if use_fast_qa {
+                                    let pack_total = known.unwrap_or(0);
+                                    return match reader.query_featured_qa_documents(
+                                        t_slug,
+                                        per_source_fetch,
+                                        0,
+                                    ) {
+                                        Ok(docs) => {
+                                            let cards = docs
+                                                .into_iter()
+                                                .map(|doc| {
+                                                    let card =
+                                                        DocCardView::from_catalog_record(entry, doc);
+                                                    let sort_key = clean_alpha_sort_key(&card.title);
+                                                    (0, true, sort_key, card)
+                                                })
+                                                .collect();
+                                            (pack_total, cards)
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                pack_id = %entry.pack_id,
+                                                taxon = %t_slug,
+                                                error = %err,
+                                                "failed to query featured Q&A documents; skipping pack"
+                                            );
+                                            (0, Vec::new())
+                                        }
+                                    };
+                                }
                                 match reader.query_documents_by_taxon_with_known_total(
                                     t_slug,
                                     opts_ref,
@@ -2116,15 +2209,42 @@ async fn read_handler(
             }
         };
         let is_wiki_article = doc.doc_type == DocType::Article;
+        let is_qa_thread = doc.doc_type == DocType::Qa;
         let mut wiki_auto_toc: Vec<wiki_article::WikiTocEntry> = Vec::new();
+        let mut qa_score: i64 = 0;
+        let mut qa_answer_count: usize = 0;
+        let mut qa_has_accepted = false;
+        let mut qa_tags: Vec<String> = Vec::new();
+        let mut qa_toc: Vec<qa_thread::QaTocEntry> = Vec::new();
         let formatted_body_html = if doc.doc_type == DocType::Book {
             book_pager::format_book_html(&stripped_body_html)
         } else if is_wiki_article {
             let formatted = wiki_article::format_wiki_article_html(&stripped_body_html, &doc.title);
             wiki_auto_toc = formatted.auto_toc;
             formatted.body_html
+        } else if is_qa_thread {
+            let qa_meta = qa_thread::parse_qa_metadata(doc.metadata_json.as_deref());
+            let formatted = qa_thread::format_qa_thread_html(&stripped_body_html, qa_meta.as_ref());
+            qa_score = formatted.question_score;
+            qa_answer_count = qa_meta
+                .as_ref()
+                .map(|m| m.answer_count.max(formatted.rendered_answer_count))
+                .unwrap_or(formatted.rendered_answer_count);
+            qa_has_accepted = formatted.has_accepted_answer;
+            if let Some(m) = qa_meta {
+                qa_tags = m.tags;
+            }
+            qa_toc = formatted.toc;
+            formatted.body_html
         } else {
             stripped_body_html
+        };
+        let qa_year = if is_qa_thread {
+            doc.published_year
+                .map(|y| y.to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
         };
         let wiki_read_time = if is_wiki_article && doc.word_count > 0 {
             let mins = doc.word_count.div_ceil(220).max(1);
@@ -2294,10 +2414,22 @@ async fn read_handler(
 
         let (chapters, prev_chapter, next_chapter) = load_chapter_navigation(&pack, &doc);
 
-        let taxa = pack
+        let mut taxa = pack
             .reader
             .list_document_taxa(doc.doc_id)
             .unwrap_or_default();
+        if is_qa_thread
+            && let Some(entry) = state_bg
+                .registry
+                .list_catalog()
+                .into_iter()
+                .find(|e| e.pack_id == pack.pack_id)
+        {
+            taxa.retain(|t| {
+                let p = t.split('/').next().unwrap_or(t);
+                entry.allows_pillar(p)
+            });
+        }
 
         let related = search::find_related_across_packs(
             &state_bg.registry,
@@ -2309,6 +2441,20 @@ async fn read_handler(
         .into_iter()
         .map(DocCardView::from)
         .collect();
+
+        let qa_back_href = if let Some(first_taxon) = taxa.first() {
+            format!("/topic/{first_taxon}?filter=qa")
+        } else {
+            "/".to_owned()
+        };
+        let mut display_author = doc
+            .author
+            .as_deref()
+            .map(unescape_html_entities)
+            .unwrap_or_default();
+        if is_qa_thread && qa_thread::is_synthetic_se_author(&display_author) {
+            display_author.clear();
+        }
 
         let meta = pack.reader.meta();
 
@@ -2325,11 +2471,7 @@ async fn read_handler(
             pack_root_hash: meta.root_hash.clone(),
             slug: doc.slug,
             title: unescape_html_entities(&doc.title),
-            author: doc
-                .author
-                .as_deref()
-                .map(unescape_html_entities)
-                .unwrap_or_default(),
+            author: display_author,
             doc_type: doc.doc_type.to_string(),
             taxa,
             toc,
@@ -2341,7 +2483,15 @@ async fn read_handler(
             related,
             is_book_mode,
             is_wiki_article,
+            is_qa_thread,
             wiki_read_time,
+            qa_score,
+            qa_answer_count,
+            qa_has_accepted,
+            qa_tags,
+            qa_year,
+            qa_toc,
+            qa_back_href,
             has_book_pages,
             book_page,
             book_total_pages,

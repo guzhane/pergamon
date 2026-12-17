@@ -367,6 +367,226 @@
   </div>
 </div>
 
+{% else if is_qa_thread %}
+<div class="ws-shell wiki-shell qa-shell"
+     id="qa-thread-root"
+     data-pack-id="{{ pack_id }}"
+     data-slug="{{ slug }}">
+  <aside class="ws-sidebar wiki-sidebar qa-sidebar" aria-label="Thread Navigation and Related">
+    <div class="sb-head">
+      <a class="btn btn-sm" href="{{ qa_back_href }}">&larr; Back to Q&amp;A</a>
+    </div>
+
+    <input type="checkbox" id="qa-outline-toggle" class="sb-collapse-toggle sr-only">
+    <label for="qa-outline-toggle" class="sb-collapse-btn">Thread &amp; Related</label>
+    <div class="sb-collapse-body">
+      {% if !qa_toc.is_empty() %}
+      <div class="sb-section">
+        <div class="sb-label">In This Thread</div>
+        <ul class="sb-links qa-toc-list">
+          {% for item in qa_toc %}
+          <li>
+            <a class="sb-link{% if item.is_accepted %} qa-toc-accepted{% endif %}" href="#{{ item.id }}">
+              {% if item.is_accepted %}<span class="qa-toc-check" aria-hidden="true">&#10003;</span> {% endif %}{{ item.title }}
+            </a>
+          </li>
+          {% endfor %}
+        </ul>
+      </div>
+      {% endif %}
+
+      {% if !qa_tags.is_empty() %}
+      <div class="sb-section">
+        <div class="sb-label">Tags</div>
+        <div class="qa-tag-list">
+          {% for tag in qa_tags %}
+          <a class="qa-tag-pill" href="/search?q={{ tag }}&amp;doc_type=qa">{{ tag }}</a>
+          {% endfor %}
+        </div>
+      </div>
+      {% endif %}
+
+      <div class="sb-section">
+        <div class="sb-label">Related</div>
+        {% if related.is_empty() %}
+        <p class="muted muted-sm">No related threads yet.</p>
+        {% else %}
+        <ul class="sb-links">
+          {% for r in related %}
+          <li>
+            <a class="sb-link" href="{{ r.href }}">
+              <span>{{ r.title }}</span>
+              <span class="sb-link-sub">{{ r.pack_title }} &middot; {{ r.doc_type }}</span>
+            </a>
+          </li>
+          {% endfor %}
+        </ul>
+        {% endif %}
+      </div>
+    </div>
+  </aside>
+
+  <div class="ws-main wiki-main qa-main">
+    <article class="wiki-sheet qa-sheet">
+      <div class="reader-top wiki-top-bar">
+        <span class="mono mono-xs">{{ pack_title }}</span>
+        <div class="reader-top-actions">
+          {% if is_signed_in %}
+          <form class="bookmark-inline-form" action="/bookmarks/add" method="post">
+            <input type="hidden" name="pack_id" value="{{ pack_id }}">
+            <input type="hidden" name="slug" value="{{ slug }}">
+            <input type="hidden" name="title" value="{{ title }}">
+            <input type="hidden" name="redirect_to" value="/read/{{ pack_id }}/{{ slug }}">
+            <label for="qa-bookmark-list" class="sr-only">Reading list</label>
+            <input id="qa-bookmark-list" type="text" name="list_name" class="text-input text-input-sm" list="qa-reading-list-options" placeholder="Saved" maxlength="64">
+            <datalist id="qa-reading-list-options">
+              <option value="Saved"></option>
+              {% for list in reading_lists %}
+              {% if list != "Saved" %}
+              <option value="{{ list }}"></option>
+              {% endif %}
+              {% endfor %}
+            </datalist>
+            <button type="submit" class="btn btn-sm">{% if is_bookmarked %}Bookmarked ✓{% else %}Bookmark{% endif %}</button>
+          </form>
+          {% else %}
+          <a class="btn btn-sm" href="/profiles">Sign in to Bookmark</a>
+          {% endif %}
+          <a class="btn btn-sm btn-primary" href="/export/{{ pack_id }}/{{ slug }}">Field Sheet</a>
+          <span class="pill">Print: Ctrl+P / &#8984;P</span>
+        </div>
+      </div>
+
+      <header class="qa-header" id="top">
+        <h1 class="qa-title">{{ title }}</h1>
+        <div class="qa-meta-bar">
+          <span class="qa-stat-pill"><strong>{{ qa_score }}</strong> votes</span>
+          <span class="qa-stat-pill{% if qa_has_accepted %} is-accepted{% endif %}">
+            {% if qa_has_accepted %}&#10003; {% endif %}<strong>{{ qa_answer_count }}</strong> {% if qa_answer_count == 1 %}answer{% else %}answers{% endif %}
+          </span>
+          {% if !qa_year.is_empty() %}
+          <span class="qa-meta-item">Asked {{ qa_year }}</span>
+          {% endif %}
+          {% if !author.is_empty() %}
+          <span class="qa-meta-item">by {{ author }}</span>
+          {% endif %}
+          {% if !taxa.is_empty() %}
+          <div class="wiki-taxa">
+            {% for t in taxa %}
+            <a class="pill" href="/topic/{{ t }}?filter=qa">{{ t }}</a>
+            {% endfor %}
+          </div>
+          {% endif %}
+        </div>
+        {% if !qa_tags.is_empty() %}
+        <div class="qa-header-tags">
+          {% for tag in qa_tags %}
+          <a class="qa-tag-pill" href="/search?q={{ tag }}&amp;doc_type=qa">{{ tag }}</a>
+          {% endfor %}
+        </div>
+        {% endif %}
+      </header>
+
+      <div class="qa-thread-body">{{ body_html|safe }}</div>
+
+      <details class="reader-notes-panel"{% if !annotations.is_empty() %} open{% endif %}>
+        <summary class="reader-notes-summary">
+          <span>Margin Notes &amp; Highlights</span>
+          <span class="pill">{{ annotations.len() }}</span>
+        </summary>
+        <div class="reader-notes-body">
+          {% if annotations.is_empty() %}
+          <p class="muted muted-md">No highlights or margin notes on this thread yet.</p>
+          {% else %}
+          <div class="reader-notes-list">
+            {% for ann in annotations %}
+            <div class="reader-note-item">
+              <div class="catalog-meta">
+                <span class="pill">{{ ann.color }}</span>
+                {% if ann.is_public %}
+                <span class="pill pill-ok">Public</span>
+                {% else %}
+                <span class="pill">Private</span>
+                {% endif %}
+                <time class="mono">{{ ann.updated_at }}</time>
+                {% if ann.is_owner %}
+                <details class="confirm-delete ml-auto">
+                  <summary class="btn btn-sm">Delete</summary>
+                  <div class="confirm-delete-menu">
+                    <span class="confirm-delete-text">Delete this note?</span>
+                    <form action="/notes/delete" method="post" class="form-inline">
+                      <input type="hidden" name="annotation_id" value="{{ ann.annotation_id }}">
+                      <input type="hidden" name="redirect_to" value="/read/{{ pack_id }}/{{ slug }}">
+                      <button type="submit" class="btn btn-sm btn-danger">Confirm Delete</button>
+                    </form>
+                  </div>
+                </details>
+                {% endif %}
+              </div>
+              {% if !ann.text_quote.is_empty() %}
+              <p class="reader-note-quote"><mark class="hl hl-{{ ann.color }}">{{ ann.text_quote }}</mark></p>
+              {% endif %}
+              {% if !ann.note_body.is_empty() %}
+              <p class="reader-note-text">{{ ann.note_body }}</p>
+              {% endif %}
+            </div>
+            {% endfor %}
+          </div>
+          {% endif %}
+
+          {% if is_signed_in %}
+          <form class="reader-notes-form profile-form" action="/notes/add" method="post">
+            <div class="section-label section-label-tight">Add Highlight / Note</div>
+            <input type="hidden" name="pack_id" value="{{ pack_id }}">
+            <input type="hidden" name="slug" value="{{ slug }}">
+            <input type="hidden" name="doc_title" value="{{ title }}">
+            <input type="hidden" name="redirect_to" value="/read/{{ pack_id }}/{{ slug }}">
+
+            <div class="form-field">
+              <label class="form-label" for="qa-note-quote">Passage to Highlight (optional exact text)</label>
+              <input id="qa-note-quote" type="text" name="text_quote" class="text-input" maxlength="2000" placeholder="Paste an exact phrase from the thread to highlight inline...">
+            </div>
+
+            <div class="form-field">
+              <label class="form-label" for="qa-note-body">Margin Note</label>
+              <textarea id="qa-note-body" name="note_body" class="text-input" rows="3" maxlength="8000" placeholder="Add your field observation, command tweak, or cross-reference..."></textarea>
+            </div>
+
+            <div class="profile-grid">
+              <div class="form-field">
+                <label class="form-label" for="qa-note-color">Highlight Color</label>
+                <select id="qa-note-color" name="color" class="sb-select">
+                  <option value="yellow" selected>Yellow</option>
+                  <option value="green">Green</option>
+                  <option value="blue">Blue</option>
+                  <option value="rose">Rose</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <span class="form-label">Visibility</span>
+                <label class="reader-note-checkbox">
+                  <input type="checkbox" name="is_public" value="1">
+                  <span>Public (visible to all local readers)</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="reader-top-actions">
+              <button type="submit" class="btn btn-primary btn-sm">Save Highlight / Note</button>
+              <a class="btn btn-sm" href="/notes">All My Notes &rarr;</a>
+            </div>
+          </form>
+          {% else %}
+          <p class="reader-notes-signin">
+            <a href="/profiles">Sign in to a local profile</a> to save bookmarks, text highlights, and private or shared margin notes.
+          </p>
+          {% endif %}
+        </div>
+      </details>
+    </article>
+  </div>
+</div>
+
 {% else %}
 <div class="ws-shell"
      id="book-reader-root"

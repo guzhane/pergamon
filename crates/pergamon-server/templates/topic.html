@@ -175,8 +175,15 @@
       <article class="catalog-item">
         <div class="catalog-meta">
           <span>{{ d.pack_title }}</span>
+          {% if d.is_qa %}
+          <span class="qa-card-stats">
+            <span class="qa-card-badge">{{ d.qa_score }} votes</span>
+            <span class="qa-card-badge{% if d.qa_has_accepted %} is-accepted{% endif %}">{% if d.qa_has_accepted %}&#10003; {% endif %}{{ d.qa_answer_count }} {% if d.qa_answer_count == 1 %}answer{% else %}answers{% endif %}</span>
+          </span>
+          {% else %}
           <span>&middot;</span>
           <span>{{ d.doc_type }}</span>
+          {% endif %}
           {% if !d.language.is_empty() %}
           <span class="lang-badge">{{ d.language }}</span>
           {% endif %}
@@ -192,7 +199,7 @@
           <span>&middot;</span>
           <span>{{ year }}</span>
           {% endif %}
-          {% if !d.word_count_label.is_empty() %}
+          {% if !d.word_count_label.is_empty() && !d.is_qa %}
           <span>&middot;</span>
           <span>{{ d.word_count_label }}</span>
           {% endif %}
@@ -200,6 +207,13 @@
         <h2 class="catalog-title"><a href="{{ d.href }}">{{ d.title }}</a></h2>
         {% if !d.summary.is_empty() %}
         <p class="catalog-excerpt">{{ d.summary }}</p>
+        {% endif %}
+        {% if !d.qa_tags.is_empty() %}
+        <div class="qa-card-tags">
+          {% for tag in d.qa_tags %}
+          <a class="qa-tag-pill" href="/search?q={{ tag }}&amp;doc_type=qa">{{ tag }}</a>
+          {% endfor %}
+        </div>
         {% endif %}
       </article>
       {% endfor %}

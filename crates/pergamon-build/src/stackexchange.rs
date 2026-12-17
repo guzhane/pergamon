@@ -758,7 +758,8 @@ fn insert_bounded_comment(list: &mut Vec<Comment>, candidate: Comment) {
     list.truncate(MAX_COMMENTS_PER_POST);
 }
 
-/// Parses Stack Exchange tag strings in `<tag1><tag2>` or `|tag1|tag2|` format.
+/// Parses Stack Exchange tag strings in `<tag1><tag2>`, `|tag1|tag2|`, or mixed
+/// merged-dump `<site>|tag1|tag2|` formats.
 fn parse_tags(raw: &str) -> Vec<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -766,13 +767,11 @@ fn parse_tags(raw: &str) -> Vec<String> {
     }
 
     let mut tags = Vec::new();
-    let iter: Vec<&str> = if trimmed.contains('<') && trimmed.contains('>') {
+    let iter: Vec<&str> = if trimmed.contains('<') || trimmed.contains('>') || trimmed.contains('|') {
         trimmed
-            .split('>')
-            .map(|part| part.trim().trim_start_matches('<').trim())
+            .split(['<', '>', '|'])
+            .map(str::trim)
             .collect()
-    } else if trimmed.contains('|') {
-        trimmed.split('|').map(str::trim).collect()
     } else {
         trimmed
             .split(|c: char| c.is_whitespace() || c == ',')
@@ -965,23 +964,67 @@ fn infer_qa_taxonomy(
         }
     };
 
+    let mut allowed_pillars: Vec<&str> = Vec::new();
     for taxon in default_taxonomy {
-        push_unique(taxon);
+        let pillar = taxon.split('/').next().unwrap_or(taxon).trim();
+        if !pillar.is_empty() && !allowed_pillars.contains(&pillar) {
+            allowed_pillars.push(pillar);
+        }
     }
 
+    let is_allowed = |taxon: &str| -> bool {
+        if allowed_pillars.is_empty() {
+            return true;
+        }
+        let pillar = taxon.split('/').next().unwrap_or(taxon);
+        allowed_pillars.contains(&pillar)
+    };
+
+    // Always include top-level pillar(s) from default_taxonomy.
+    for pillar in &allowed_pillars {
+        push_unique(pillar);
+    }
+
+    let mut matched_subtopic = false;
     for tag in tags {
         let lower = tag.to_ascii_lowercase();
         for mapped in tag_heuristic_taxa(&lower) {
+            if !is_allowed(mapped) {
+                continue;
+            }
             push_unique(mapped);
             if let Some((pillar, _)) = mapped.split_once('/') {
                 push_unique(pillar);
+                matched_subtopic = true;
             }
         }
     }
 
+    // Classify from title + tags only (not full answer body text, which causes noisy
+    // cross-pillar spillover from common words like "pipe", "root", "virus", "battery").
     let hints: Vec<&str> = tags.iter().map(String::as_str).collect();
-    for taxon in classify_taxonomy(title, &hints, plain_text) {
+    for taxon in classify_taxonomy(title, &hints, "") {
+        if !is_allowed(&taxon) {
+            continue;
+        }
+        if taxon.contains('/') {
+            matched_subtopic = true;
+        }
         push_unique(&taxon);
+    }
+
+    // Fall back to default_taxonomy subtopics (or body classification when unconstrained)
+    // only if no specific subtopic matched from tags/title.
+    if !matched_subtopic {
+        if !default_taxonomy.is_empty() {
+            for taxon in default_taxonomy {
+                push_unique(taxon);
+            }
+        } else {
+            for taxon in classify_taxonomy(title, &hints, plain_text) {
+                push_unique(&taxon);
+            }
+        }
     }
 
     taxonomy
@@ -1189,6 +1232,10 @@ mod tests {
             vec!["arduino", "electronics", "circuit"]
         );
         assert_eq!(parse_tags("|rust|linux|c++|"), vec!["rust", "linux", "c++"]);
+        assert_eq!(
+            parse_tags("<serverfault>|networking|subnet|ipv4|"),
+            vec!["serverfault", "networking", "subnet", "ipv4"]
+        );
         assert!(parse_tags("   ").is_empty());
     }
 

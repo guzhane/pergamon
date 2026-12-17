@@ -80,6 +80,33 @@ impl PackCatalogEntry {
             .unwrap_or(0);
         ref_count.saturating_mul(100) >= total.saturating_mul(80)
     }
+
+    /// Returns `true` if `pillar` is an allowed top-level civilization pillar for this pack.
+    ///
+    /// - General-purpose reference encyclopedias (e.g. `wikipedia-en-*`) are scoped strictly
+    ///   to `"education"`.
+    /// - Domain-specific Q&A packs (e.g. Stack Exchange packs where `>= 80%` of threads belong
+    ///   to their configured pillar(s) such as `"computing"`) are scoped strictly to those
+    ///   dominant pillar(s) so keyword spillover in answers (e.g. "pipe", "root", "virus",
+    ///   "battery", "history") never pollutes Medicine, Agriculture, Local, etc.
+    #[must_use]
+    pub fn allows_pillar(&self, pillar: &str) -> bool {
+        if self.is_education_reference_encyclopedia() {
+            return pillar == "education";
+        }
+        let total = self.meta.document_count;
+        if total > 0 && self.all_doc_types_in(&[DocType::Qa]) {
+            let has_dominant = self
+                .pillar_counts
+                .values()
+                .any(|&count| count.saturating_mul(100) >= total.saturating_mul(80));
+            if has_dominant {
+                let req = self.pillar_counts.get(pillar).copied().unwrap_or(0);
+                return req.saturating_mul(100) >= total.saturating_mul(80);
+            }
+        }
+        true
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -613,9 +640,8 @@ impl PackRegistry {
         }
         let guard = self.inner.catalog.read().unwrap_or_else(|e| e.into_inner());
         for record in guard.values() {
-            let edu_only = record.entry.is_education_reference_encyclopedia();
             for (&slug, &count) in &record.entry.pillar_counts {
-                if edu_only && slug != "education" {
+                if !record.entry.allows_pillar(slug) {
                     continue;
                 }
                 *totals.entry(slug).or_insert(0) += count;
@@ -637,6 +663,7 @@ impl PackRegistry {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .values()
+                .filter(|r| r.entry.allows_pillar(pillar.slug))
                 .map(|r| r.entry.pillar_counts.get(pillar.slug).copied().unwrap_or(0))
                 .sum();
         }

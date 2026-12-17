@@ -14,6 +14,7 @@ pub mod maps_routes;
 pub mod media_routes;
 pub mod notes_routes;
 pub mod profiles_routes;
+pub mod qa_thread;
 pub mod registry;
 pub mod routes;
 pub mod search;

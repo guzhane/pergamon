@@ -590,12 +590,21 @@ pub fn find_related_across_packs(
     let mut hits: Vec<FederatedHit> = Vec::new();
 
     let fts_query = build_related_fts_query(&doc.title);
+    let title_fts_query = if fts_query.is_empty() {
+        String::new()
+    } else {
+        format!("title : ({fts_query})")
+    };
     if !fts_query.is_empty() {
         let per_pack: Vec<Vec<FederatedHit>> = std::thread::scope(|s| {
             let handles: Vec<_> = other_entries
                 .iter()
                 .map(|entry| {
-                    let fts_q = fts_query.as_str();
+                    let fts_q = if entry.meta.document_count >= 50_000 {
+                        title_fts_query.as_str()
+                    } else {
+                        fts_query.as_str()
+                    };
                     s.spawn(move || {
                         let Some(reader) = registry.get_reader(&entry.pack_id) else {
                             return Vec::new();
@@ -806,17 +815,98 @@ fn sort_hits_by_score(hits: &mut [FederatedHit]) {
     });
 }
 
+fn is_related_stop_word(lower: &str) -> bool {
+    matches!(
+        lower,
+        "about"
+            | "after"
+            | "also"
+            | "another"
+            | "around"
+            | "because"
+            | "before"
+            | "being"
+            | "between"
+            | "both"
+            | "cannot"
+            | "could"
+            | "does"
+            | "doing"
+            | "done"
+            | "each"
+            | "from"
+            | "have"
+            | "having"
+            | "here"
+            | "into"
+            | "just"
+            | "like"
+            | "make"
+            | "making"
+            | "many"
+            | "more"
+            | "most"
+            | "much"
+            | "need"
+            | "only"
+            | "other"
+            | "over"
+            | "possible"
+            | "same"
+            | "should"
+            | "some"
+            | "such"
+            | "than"
+            | "that"
+            | "their"
+            | "them"
+            | "then"
+            | "there"
+            | "these"
+            | "they"
+            | "this"
+            | "those"
+            | "through"
+            | "under"
+            | "used"
+            | "using"
+            | "very"
+            | "want"
+            | "were"
+            | "what"
+            | "when"
+            | "where"
+            | "which"
+            | "while"
+            | "will"
+            | "with"
+            | "without"
+            | "work"
+            | "working"
+            | "works"
+            | "would"
+            | "your"
+    )
+}
+
 fn build_related_fts_query(title: &str) -> String {
     let mut seen_terms = HashSet::new();
-    let mut quoted = Vec::new();
+    let mut candidates: Vec<&str> = Vec::new();
     for tok in title.split(|c: char| !c.is_alphanumeric()) {
         if tok.chars().count() >= RELATED_MIN_KEYWORD_CHARS {
             let lower = tok.to_lowercase();
-            if seen_terms.insert(lower) {
-                quoted.push(format!("\"{tok}\""));
+            if !is_related_stop_word(&lower) && seen_terms.insert(lower) {
+                candidates.push(tok);
             }
         }
     }
+    if candidates.is_empty() {
+        return String::new();
+    }
+    // Prefer the 4 most specific (longest) title keywords so related queries stay fast and focused.
+    candidates.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
+    candidates.truncate(4);
+    let quoted: Vec<String> = candidates.into_iter().map(|t| format!("\"{t}\"")).collect();
     quoted.join(" OR ")
 }
 
